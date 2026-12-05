@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include "fluxgate/BackendPool.h"
 #include "fluxgate/NonCopyable.h"
+#include "fluxgate/UniqueFd.h"
 
 namespace fluxgate {
 
@@ -55,6 +56,7 @@ private:
     std::size_t successThreshold_;
     std::unordered_map<const Backend*, ProbeState> probeStates_; //Backend 地址在进程生命周期内稳定。
     std::atomic<bool> running_;
+    UniqueFd cancelFd_;
     std::thread thread_;
     std::mutex mutex_;
     std::condition_variable condition_; //用于可中断等待，保证 stop() 能快速退出。

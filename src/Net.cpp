@@ -63,6 +63,15 @@ int pollTimeoutUntil(std::chrono::steady_clock::time_point deadline, int maximum
     return static_cast<int>(std::min<std::chrono::milliseconds::rep>(rounded, maximumMs));
 }
 
+bool notifyEventFd(int fd) {
+    const std::uint64_t signal = 1;
+    ssize_t result;
+    do {
+        result = ::write(fd, &signal, sizeof(signal));
+    } while (result < 0 && errno == EINTR);
+    return result == static_cast<ssize_t>(sizeof(signal)) || (result < 0 && errno == EAGAIN);
+}
+
 //使用AF_UNSPEC同时支持IPv4与IPv6，并缓存第一个可用地址。
 ResolvedEndpoint resolveTcpEndpoint(const std::string& host, std::uint16_t port) {
     addrinfo hints;
@@ -153,7 +162,8 @@ ConnectResult connectNonBlocking(const ResolvedEndpoint& endpoint) {
 }
 
 //健康检查不进入Worker epoll，使用poll + SO_ERROR在限定时间内确认连通性。
-bool waitForConnect(const ResolvedEndpoint& endpoint, int timeoutMs) {
+bool waitForConnect(const ResolvedEndpoint& endpoint, int timeoutMs, int cancelFd) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     try {
         ConnectResult result = connectNonBlocking(endpoint);
         UniqueFd socketFd(result.fd);
@@ -161,17 +171,14 @@ bool waitForConnect(const ResolvedEndpoint& endpoint, int timeoutMs) {
             return true;
         }
 
-        pollfd descriptor;
-        descriptor.fd = socketFd.get();
-        descriptor.events = POLLOUT;
-        descriptor.revents = 0;
+        pollfd descriptors[] = {{socketFd.get(), POLLOUT, 0}, {cancelFd, POLLIN, 0}};
 
         int pollResult = 0;
         do {
-            pollResult = ::poll(&descriptor, 1, timeoutMs);
+            pollResult = ::poll(descriptors, 2, pollTimeoutUntil(deadline, timeoutMs));
         } while (pollResult < 0 && errno == EINTR);
 
-        if (pollResult <= 0) {
+        if (pollResult <= 0 || descriptors[1].revents != 0) {
             return false;
         }
 

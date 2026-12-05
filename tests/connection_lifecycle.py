@@ -1,7 +1,7 @@
 """Exercise the gateway with two real TCP endpoints on loopback."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import hashlib
 from pathlib import Path
 import socket
@@ -27,13 +27,16 @@ def wait_until(check, message, timeout=IO_TIMEOUT):
 
 
 @contextmanager
-def gateway(binary, *, backend_backlog=socket.SOMAXCONN, **server_settings):
-    with tempfile.TemporaryDirectory(prefix="fluxgate-lifecycle-") as directory:
+def gateway(binary, *, backend_backlog=socket.SOMAXCONN, prefill_backend=False,
+            health_timeout_ms=100, **server_settings):
+    with tempfile.TemporaryDirectory(prefix="fluxgate-lifecycle-") as directory, ExitStack() as connections:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as backend:
             backend.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
             backend.bind((ADDRESS, 0))
             backend.listen(backend_backlog)
             backend.settimeout(IO_TIMEOUT)
+            if prefill_backend:
+                connections.enter_context(socket.create_connection(backend.getsockname(), timeout=IO_TIMEOUT))
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as port_reservation:
                 port_reservation.bind((ADDRESS, 0))
                 port = port_reservation.getsockname()[1]
@@ -53,7 +56,7 @@ def gateway(binary, *, backend_backlog=socket.SOMAXCONN, **server_settings):
             config.write_text(
                 "[server]\n"
                 + "\n".join(f"{key} = {value}" for key, value in settings.items())
-                + "\n[health_check]\ninterval_ms = 60000\ntimeout_ms = 100\n"
+                + f"\n[health_check]\ninterval_ms = 60000\ntimeout_ms = {health_timeout_ms}\n"
                 + f"\n[backend test]\nhost = {ADDRESS}\nport = {backend.getsockname()[1]}\n",
                 encoding="utf-8",
             )
@@ -69,11 +72,12 @@ def gateway(binary, *, backend_backlog=socket.SOMAXCONN, **server_settings):
                         lambda: "FluxGate listening" in log.read_text(encoding="utf-8"),
                         "gateway did not start listening",
                     )
-                    # The initial probe is the only backend connection before the test connects.
-                    probe, _ = backend.accept()
-                    with probe:
-                        probe.settimeout(IO_TIMEOUT)
-                        assert probe.recv(1) == b"", "health probe sent unexpected data"
+                    if not prefill_backend:
+                        # The initial probe is the only backend connection before the test connects.
+                        probe, _ = backend.accept()
+                        with probe:
+                            probe.settimeout(IO_TIMEOUT)
+                            assert probe.recv(1) == b"", "health probe sent unexpected data"
                     yield process, backend, port, log
                 except BaseException:
                     print(log.read_text(encoding="utf-8"), file=sys.stderr)
@@ -188,8 +192,27 @@ def test_idle_timeout(binary):
         print(f"idle timeout elapsed {elapsed:.3f} s", flush=True)
 
 
+def test_stop_with_pending_probe(binary):
+    with gateway(binary, backend_backlog=0, prefill_backend=True,
+                 health_timeout_ms=4000, stats_interval_seconds=60) as (process, _, _, _):
+        def probe_started():
+            socket_count = 0
+            for descriptor in Path(f"/proc/{process.pid}/fd").iterdir():
+                try:
+                    socket_count += str(descriptor.readlink()).startswith("socket:")
+                except FileNotFoundError:
+                    continue
+            return socket_count >= 2  # Gateway listener and the pending probe.
+
+        wait_until(probe_started, "the initial health probe did not start", timeout=2)
+        started = time.monotonic()
+        process.terminate()
+        assert process.wait(timeout=1.6) == 0
+        print(f"stop during four-second health probe took {time.monotonic() - started:.3f} s", flush=True)
+
+
 if __name__ == "__main__":
     for test in (test_client_half_close, test_backend_half_close, test_fd_reuse,
-                 test_connect_timeout, test_idle_timeout):
+                 test_connect_timeout, test_idle_timeout, test_stop_with_pending_probe):
         test(sys.argv[1])
         print(f"{test.__name__} passed", flush=True)

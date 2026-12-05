@@ -2,12 +2,14 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
-#include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <csignal>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <poll.h>
 #include <stdexcept>
 #include <sys/socket.h>
@@ -94,6 +96,54 @@ std::size_t selectWorker(const std::vector<std::unique_ptr<fluxgate::Worker> >& 
     return selected;
 }
 
+class StatsReporter {
+public:
+    StatsReporter(const fluxgate::Metrics& metrics, const fluxgate::BackendPool& pool, int intervalSeconds)
+        : stopping_(false) {
+        if (intervalSeconds > 0) {
+            thread_ = std::thread(&StatsReporter::report, this, std::cref(metrics), std::cref(pool),
+                                  std::chrono::seconds(intervalSeconds));
+        }
+    }
+
+    ~StatsReporter() {
+        stop();
+    }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+        }
+        condition_.notify_one();
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+private:
+    void report(const fluxgate::Metrics& metrics, const fluxgate::BackendPool& pool, std::chrono::seconds interval) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (!condition_.wait_for(lock, interval, [this]() { return stopping_; })) {
+            lock.unlock();
+            FG_LOG_INFO("metrics %s", metrics.snapshot().c_str());
+            for (const auto& backend : pool.all()) {
+                FG_LOG_INFO("backend=%s healthy=%s active=%zu total=%llu failed=%llu",
+                            backend->name().c_str(), backend->healthy() ? "yes" : "no",
+                            backend->activeConnections(),
+                            static_cast<unsigned long long>(backend->totalConnections()),
+                            static_cast<unsigned long long>(backend->failedConnections()));
+            }
+            lock.lock();
+        }
+    }
+
+    bool stopping_;
+    std::mutex mutex_;
+    std::condition_variable condition_;
+    std::thread thread_;
+};
+
 }
 
 //进程入口按“配置 -> 资源初始化 -> 启动线程 -> accept 循环 -> 反向停止”的顺序管理生命周期。
@@ -132,30 +182,7 @@ int main(int argc, char* argv[]) {
         }
         healthChecker.start();
 
-        //指标线程只负责周期读取原子计数和打印日志，不参与业务控制。
-        std::atomic<bool> statsRunning(true);
-        std::thread statsThread;
-        if (config.statsIntervalSeconds > 0) {
-            statsThread = std::thread([&]() {
-                while (statsRunning.load()) {
-                    for (int elapsed = 0; elapsed < config.statsIntervalSeconds * 10 && statsRunning.load(); ++elapsed) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                    }
-                    if (!statsRunning.load()) {
-                        break;
-                    }
-                    FG_LOG_INFO("metrics %s", metrics.snapshot().c_str());
-                    const std::vector<std::shared_ptr<fluxgate::Backend> >& backends = backendPool.all();
-                    for (std::size_t i = 0; i < backends.size(); ++i) {
-                        FG_LOG_INFO("backend=%s healthy=%s active=%zu total=%llu failed=%llu",
-                                    backends[i]->name().c_str(), backends[i]->healthy() ? "yes" : "no",
-                                    backends[i]->activeConnections(),
-                                    static_cast<unsigned long long>(backends[i]->totalConnections()),
-                                    static_cast<unsigned long long>(backends[i]->failedConnections()));
-                    }
-                }
-            });
-        }
+        StatsReporter statsReporter(metrics, backendPool, config.statsIntervalSeconds);
 
         FG_LOG_INFO("FluxGate listening on %s:%u with %zu worker(s) and %zu backend(s)",
                     config.listenHost.c_str(), static_cast<unsigned int>(config.listenPort),
@@ -225,10 +252,7 @@ int main(int argc, char* argv[]) {
             workers[i]->join();
         }
 
-        statsRunning.store(false);
-        if (statsThread.joinable()) {
-            statsThread.join();
-        }
+        statsReporter.stop();
         FG_LOG_INFO("FluxGate stopped; final metrics %s", metrics.snapshot().c_str());
         return 0;
     } catch (const std::exception& error) {

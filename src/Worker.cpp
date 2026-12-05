@@ -75,12 +75,7 @@ void Worker::join() {
 }
 
 void Worker::wake() {
-    const std::uint64_t signal = 1;
-    ssize_t result;
-    do {
-        result = ::write(wakeFd_.get(), &signal, sizeof(signal));
-    } while (result < 0 && errno == EINTR);
-    if (result < 0 && errno != EAGAIN) {
+    if (!notifyEventFd(wakeFd_.get())) {
         FG_LOG_ERROR("worker=%zu eventfd write failed: %s", index_, std::strerror(errno));
     }
 }

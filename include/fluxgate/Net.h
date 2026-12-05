@@ -28,6 +28,9 @@ void setTcpNoDelay(int fd);  // 设置 TCP_NODELAY，降低小包交互延迟。
 /** @brief 将单调时钟截止时间换算为 poll 的毫秒等待值。 */
 int pollTimeoutUntil(std::chrono::steady_clock::time_point deadline, int maximumMs);
 
+/** @brief 向非阻塞 eventfd 发通知，已有待处理通知也视为成功。 */
+bool notifyEventFd(int fd);
+
 /** @brief 创建、绑定并监听非阻塞 TCP Socket，返回值由调用者负责关闭。 */
 int createListenSocket(const std::string& host, std::uint16_t port, int backlog);
 
@@ -37,8 +40,8 @@ ResolvedEndpoint resolveTcpEndpoint(const std::string& host, std::uint16_t port)
 /** @brief 发起非阻塞后端连接；立即成功或 EINPROGRESS 都视为正常结果。 */
 ConnectResult connectNonBlocking(const ResolvedEndpoint& endpoint);
 
-/** @brief 健康检查专用：在 timeoutMs 内等待非阻塞连接完成。 */
-bool waitForConnect(const ResolvedEndpoint& endpoint, int timeoutMs);
+/** @brief 等待非阻塞连接完成，直到超时或取消描述符变为可读。 */
+bool waitForConnect(const ResolvedEndpoint& endpoint, int timeoutMs, int cancelFd = -1);
 
 /** @brief 将 accept 得到的客户端 sockaddr 转换为 ip:port 文本。 */
 std::string peerAddress(const sockaddr_storage& address);
