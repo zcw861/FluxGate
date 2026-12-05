@@ -27,12 +27,12 @@ def wait_until(check, message, timeout=IO_TIMEOUT):
 
 
 @contextmanager
-def gateway(binary, **server_settings):
+def gateway(binary, *, backend_backlog=socket.SOMAXCONN, **server_settings):
     with tempfile.TemporaryDirectory(prefix="fluxgate-lifecycle-") as directory:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as backend:
             backend.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
             backend.bind((ADDRESS, 0))
-            backend.listen()
+            backend.listen(backend_backlog)
             backend.settimeout(IO_TIMEOUT)
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as port_reservation:
                 port_reservation.bind((ADDRESS, 0))
@@ -157,7 +157,39 @@ def test_fd_reuse(binary):
             )
 
 
+def test_connect_timeout(binary):
+    with gateway(binary, backend_backlog=0, connect_timeout_ms=200) as (_, backend, port, log):
+        # Keep the loopback listener's single pending connection in its accept queue.
+        with socket.create_connection(backend.getsockname(), timeout=IO_TIMEOUT):
+            with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as client:
+                started = time.monotonic()
+                client.settimeout(2)
+                assert client.recv(1) == b"", "expected EOF after upstream connect timeout"
+                elapsed = time.monotonic() - started
+        wait_until(lambda: "closed: connect timeout" in log.read_text(encoding="utf-8"),
+                   "gateway did not record a connect timeout")
+        assert 0.10 <= elapsed < 0.90, f"200 ms connect timeout took {elapsed:.3f} s"
+        print(f"connect timeout elapsed {elapsed:.3f} s", flush=True)
+
+
+def test_idle_timeout(binary):
+    with gateway(binary, idle_timeout_seconds=1) as (process, backend, port, log):
+        descriptors = Path(f"/proc/{process.pid}/fd")
+        baseline_count = len(list(descriptors.iterdir()))
+        with connection(backend, port) as (client, _):
+            started = time.monotonic()
+            client.settimeout(3)
+            assert client.recv(1) == b"", "expected EOF after idle timeout"
+            elapsed = time.monotonic() - started
+        wait_until(lambda: len(list(descriptors.iterdir())) == baseline_count,
+                   "idle timeout left descriptors open")
+        assert "closed: idle timeout" in log.read_text(encoding="utf-8")
+        assert 0.7 <= elapsed < 1.8, f"one-second idle timeout took {elapsed:.3f} s"
+        print(f"idle timeout elapsed {elapsed:.3f} s", flush=True)
+
+
 if __name__ == "__main__":
-    for test in (test_client_half_close, test_backend_half_close, test_fd_reuse):
+    for test in (test_client_half_close, test_backend_half_close, test_fd_reuse,
+                 test_connect_timeout, test_idle_timeout):
         test(sys.argv[1])
         print(f"{test.__name__} passed", flush=True)

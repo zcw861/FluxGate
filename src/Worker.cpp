@@ -1,6 +1,7 @@
 //Worker.cpp：实现独立epoll Reactor、跨线程连接投递和会话生命周期管理。
 #include "fluxgate/Worker.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <limits>
@@ -33,7 +34,8 @@ Worker::Worker(std::size_t index, const AppConfig& config, BackendPool& backendP
       running_(false),
       queue_(static_cast<std::size_t>(config.backlog) * 4U),
       activeSessions_(0),
-      nextSessionId_(1) {
+      nextSessionId_(1),
+      nextSessionDeadline_(Clock::time_point::max()) {
     if (!epollFd_.valid()) {
         throw epollError("epoll_create1 failed");
     }
@@ -96,22 +98,27 @@ bool Worker::enqueue(UniqueFd clientFd, std::string address) {
     return true;
 }
 
-//Worker主循环：处理 eventfd、新会话 I/O、延迟关闭和周期超时扫描。
+//Worker 在 I/O 就绪或最近截止时间到达时继续执行。
 void Worker::run() {
     FG_LOG_INFO("worker=%zu started", index_);
     std::vector<epoll_event> events(config_.maxEvents);
-    std::chrono::steady_clock::time_point lastSweep = std::chrono::steady_clock::now();
+    nextSessionDeadline_ = Clock::time_point::max();
     bool moreAdmissions = false;
 
     while (running_.load()) {
         const int count = ::epoll_wait(epollFd_.get(), events.data(), static_cast<int>(events.size()),
-                                       moreAdmissions ? 0 : 1000);
+                                       moreAdmissions ? 0 : pollTimeoutUntil(nextSessionDeadline_, 1000));
         if (count < 0) {
             if (errno == EINTR) {
                 continue;
             }
             FG_LOG_ERROR("worker=%zu epoll_wait failed: %s", index_, std::strerror(errno));
             break;
+        }
+
+        const auto now = Clock::now();
+        if (now >= nextSessionDeadline_) {
+            expireSessions(now);
         }
 
         for (int i = 0; i < count; ++i) {
@@ -160,11 +167,6 @@ void Worker::run() {
         }
 
         moreAdmissions = drainQueue();
-        const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
-        if (now - lastSweep >= std::chrono::seconds(1)) {
-            sweepIdleSessions();
-            lastSweep = now;
-        }
     }
 
     running_.store(false);
@@ -238,6 +240,7 @@ void Worker::createSession(AcceptedClient client) {
     metrics_.onOpened();
 
     const auto& session = *created->second.session;
+    nextSessionDeadline_ = std::min(nextSessionDeadline_, sessionDeadline(session));
     FG_LOG_DEBUG("worker=%zu session=%llu client=%s backend=%s(%s)",
                  index_, static_cast<unsigned long long>(sessionId), session.clientAddress().c_str(),
                  session.backend().name().c_str(), session.backend().endpoint().text.c_str());
@@ -265,27 +268,31 @@ void Worker::closeSession(std::uint64_t id, const char* reason) {
     FG_LOG_DEBUG("worker=%zu session=%llu closed: %s", index_, static_cast<unsigned long long>(id), reason);
 }
 
-//统一扫描连接建立超时和空闲超时；扫描周期为1秒，避免每个会话单独创建定时器。
-void Worker::sweepIdleSessions() {
-    std::vector<std::uint64_t> expired;
-    const std::chrono::seconds idleTimeout(config_.idleTimeoutSeconds);
-    const std::chrono::milliseconds connectTimeout(config_.connectTimeoutMs);
+Worker::Clock::time_point Worker::sessionDeadline(const ProxySession& session) const {
+    return session.deadline(std::chrono::milliseconds(config_.connectTimeoutMs),
+                            std::chrono::seconds(config_.idleTimeoutSeconds));
+}
 
-    for (const auto& entry : sessions_) {
-        auto& session = *entry.second.session;
-        if (session.connectTimedOut(connectTimeout)) {
-            //连接超时可能是瞬时拥塞，不在数据面直接摘除后端。
-            //HealthChecker 会通过独立探测决定节点是否进入UNHEALTHY状态。
+//有 I/O 活动时空闲截止时间只会后移，到点后再核对实际活动时间。
+void Worker::expireSessions(Clock::time_point now) {
+    nextSessionDeadline_ = Clock::time_point::max();
+    for (auto it = sessions_.begin(); it != sessions_.end();) {
+        auto& session = *it->second.session;
+        const auto deadline = sessionDeadline(session);
+        const auto id = it->first;
+        ++it;
+        if (deadline > now) {
+            nextSessionDeadline_ = std::min(nextSessionDeadline_, deadline);
+            continue;
+        }
+        if (session.connectTimedOut(std::chrono::milliseconds(config_.connectTimeoutMs), now)) {
+            //单次建连超时归入数据面指标，由主动探测独立决定后端状态。
             session.backend().recordConnectFailure();
             metrics_.onConnectFailure();
-            expired.push_back(entry.first);
-        } else if (session.idleFor(idleTimeout)) {
-            expired.push_back(entry.first);
+            closeSession(id, "connect timeout");
+        } else {
+            closeSession(id, "idle timeout");
         }
-    }
-
-    for (std::size_t i = 0; i < expired.size(); ++i) {
-        closeSession(expired[i], "timeout");
     }
 }
 

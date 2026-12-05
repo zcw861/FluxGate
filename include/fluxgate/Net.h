@@ -1,6 +1,7 @@
 #ifndef FLUXGATE_NET_H
 #define FLUXGATE_NET_H
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <sys/socket.h>
@@ -23,6 +24,9 @@ struct ConnectResult {
 void setNonBlocking(int fd); // 设置 O_NONBLOCK，保证系统调用不会阻塞 Worker。
 void setCloseOnExec(int fd); // 设置 FD_CLOEXEC，防止未来 exec 时泄漏描述符。
 void setTcpNoDelay(int fd);  // 设置 TCP_NODELAY，降低小包交互延迟。
+
+/** @brief 将单调时钟截止时间换算为 poll 的毫秒等待值。 */
+int pollTimeoutUntil(std::chrono::steady_clock::time_point deadline, int maximumMs);
 
 /** @brief 创建、绑定并监听非阻塞 TCP Socket，返回值由调用者负责关闭。 */
 int createListenSocket(const std::string& host, std::uint16_t port, int backlog);

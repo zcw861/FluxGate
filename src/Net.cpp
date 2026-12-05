@@ -1,6 +1,7 @@
 //Net.cpp：封装地址解析、Socket 属性、监听创建、非阻塞连接和健康探测。
 #include "fluxgate/Net.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <cstring>
@@ -49,6 +50,17 @@ void setTcpNoDelay(int fd) {
     if (::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled)) < 0) {
         throw systemError("setsockopt(TCP_NODELAY) failed");
     }
+}
+
+int pollTimeoutUntil(std::chrono::steady_clock::time_point deadline, int maximumMs) {
+    const auto now = std::chrono::steady_clock::now();
+    if (deadline <= now) {
+        return 0;
+    }
+    const auto remaining = deadline - now;
+    const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(remaining);
+    const auto rounded = milliseconds.count() + (milliseconds < remaining ? 1 : 0);
+    return static_cast<int>(std::min<std::chrono::milliseconds::rep>(rounded, maximumMs));
 }
 
 //使用AF_UNSPEC同时支持IPv4与IPv6，并缓存第一个可用地址。

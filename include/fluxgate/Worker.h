@@ -2,6 +2,7 @@
 #define FLUXGATE_WORKER_H
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -57,6 +58,7 @@ private:
     };
 
     using Sessions = std::unordered_map<std::uint64_t, RegisteredSession>;
+    using Clock = std::chrono::steady_clock;
 
     void wake(); //通过 eventfd 通知事件循环。
     void run(); //epoll事件循环和退出清理流程。
@@ -64,7 +66,8 @@ private:
     void createSession(AcceptedClient client); //选择后端、发起连接并注册两个Socket。
     void updateInterests(RegisteredSession& entry); //根据会话状态修改 epoll 注册。
     void closeSession(std::uint64_t id, const char* reason);
-    void sweepIdleSessions(); //每秒检查连接建立超时和会话空闲超时。
+    void expireSessions(Clock::time_point now); //检查到期会话并安排下一次唤醒。
+    Clock::time_point sessionDeadline(const ProxySession& session) const;
     void setFdEvents(int fd, int operation, std::uint32_t events, std::uint64_t key);
     void updateFdInterest(int fd, std::uint32_t events, std::uint64_t key, bool& registered);
     void removeSessionInterests(const RegisteredSession& entry);
@@ -81,6 +84,7 @@ private:
     Sessions sessions_; //以会话编号索引，事件不依赖可能复用的 fd 数字。
     std::atomic<std::size_t> activeSessions_;
     std::uint64_t nextSessionId_;        //仅由 Worker 线程访问，无需原子变量。
+    Clock::time_point nextSessionDeadline_;
 };
 
 }

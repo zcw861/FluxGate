@@ -57,8 +57,9 @@ public:
     /** @brief 根据连接阶段和缓冲区状态计算后端 Socket 当前应关注的 epoll 事件。 */
     std::uint32_t upstreamEvents() const;
 
-    bool idleFor(std::chrono::seconds timeout) const;
-    bool connectTimedOut(std::chrono::milliseconds timeout) const;
+    std::chrono::steady_clock::time_point deadline(std::chrono::milliseconds connectTimeout,
+                                                  std::chrono::seconds idleTimeout) const;
+    bool connectTimedOut(std::chrono::milliseconds timeout, std::chrono::steady_clock::time_point now) const;
     void markClosing() { closing_ = true; }
     bool closing() const { return closing_; }
 

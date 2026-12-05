@@ -1,6 +1,7 @@
 //ProxySession.cpp：实现客户端与后端之间的非阻塞双向转发状态机。
 #include "fluxgate/ProxySession.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <sys/epoll.h>
@@ -162,12 +163,14 @@ std::uint32_t ProxySession::upstreamEvents() const {
     return events;
 }
 
-bool ProxySession::idleFor(std::chrono::seconds timeout) const {
-    return std::chrono::steady_clock::now() - lastActivity_ >= timeout;
+std::chrono::steady_clock::time_point ProxySession::deadline(std::chrono::milliseconds connectTimeout,
+                                                           std::chrono::seconds idleTimeout) const {
+    const auto idleDeadline = lastActivity_ + idleTimeout;
+    return upstreamConnecting_ ? std::min(idleDeadline, createdAt_ + connectTimeout) : idleDeadline;
 }
 
-bool ProxySession::connectTimedOut(std::chrono::milliseconds timeout) const {
-    return upstreamConnecting_ && std::chrono::steady_clock::now() - createdAt_ >= timeout;
+bool ProxySession::connectTimedOut(std::chrono::milliseconds timeout, std::chrono::steady_clock::time_point now) const {
+    return upstreamConnecting_ && now >= createdAt_ + timeout;
 }
 
 bool ProxySession::finishUpstreamConnect(Metrics& metrics) {
