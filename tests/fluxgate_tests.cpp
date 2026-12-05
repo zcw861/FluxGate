@@ -1,17 +1,40 @@
 // fluxgate_tests.cpp：验证配置、节点选择及单生产者单消费者队列。
 #include <atomic>
+#include <arpa/inet.h>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <fcntl.h>
 #include <iostream>
 #include <memory>
+#include <poll.h>
 #include <stdexcept>
 #include <string>
+#include <sys/socket.h>
 #include <thread>
 #include <utility>
 #include <vector>
 #include "fluxgate/BackendPool.h"
 #include "fluxgate/Config.h"
+#include "fluxgate/Net.h"
 #include "fluxgate/SpscQueue.h"
+#include "fluxgate/Worker.h"
+
+namespace {
+thread_local bool failNextWrite = false;
+}
+
+extern "C" ssize_t __real_write(int fd, const void* data, std::size_t size);
+
+//仅测试程序模拟一次生产者写通知失败。
+extern "C" ssize_t __wrap_write(int fd, const void* data, std::size_t size) {
+    if (failNextWrite) {
+        failNextWrite = false;
+        errno = EIO;
+        return -1;
+    }
+    return __real_write(fd, data, size);
+}
 
 namespace {
 
@@ -111,6 +134,48 @@ void testConcurrentQueue() {
     require(received == count, "concurrent queue lost or reordered entries");
 }
 
+void testWorkerAdmissionOwnership() {
+    fluxgate::UniqueFd listener(fluxgate::createListenSocket("127.0.0.1", 0, 16));
+    sockaddr_in address{};
+    socklen_t length = sizeof(address);
+    require(::getsockname(listener.get(), reinterpret_cast<sockaddr*>(&address), &length) == 0,
+            "could not discover backend port");
+    fluxgate::BackendPool pool({{"test", "127.0.0.1", ntohs(address.sin_port), 1U}});
+    fluxgate::Metrics metrics;
+    fluxgate::AppConfig config;
+    fluxgate::Worker worker(0, config, pool, metrics);
+
+    int pair[2];
+    require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0, "socketpair failed");
+    fluxgate::UniqueFd rejected(pair[0]);
+    fluxgate::UniqueFd stoppedPeer(pair[1]);
+    const int rejectedFd = rejected.get();
+    require(!worker.enqueue(std::move(rejected), "test"), "stopped worker accepted a connection");
+    require(::fcntl(rejectedFd, F_GETFD) == -1 && errno == EBADF, "rejected socket was left open");
+
+    require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) == 0,
+            "socketpair failed");
+    fluxgate::UniqueFd accepted(pair[0]);
+    fluxgate::UniqueFd peer(pair[1]);
+    const int acceptedFd = accepted.get();
+    worker.start();
+    failNextWrite = true;
+    const bool queued = worker.enqueue(std::move(accepted), "test");
+    const bool notificationFailed = !failNextWrite;
+    failNextWrite = false;
+    require(queued && notificationFailed, "notification failure changed the admission result");
+
+    pollfd ready = {listener.get(), POLLIN, 0};
+    require(::poll(&ready, 1, 3000) == 1 && (ready.revents & POLLIN) != 0,
+            "queued connection was not processed after notification failure");
+    fluxgate::UniqueFd upstream(::accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC));
+    require(upstream.valid(), "backend did not receive the queued connection");
+    worker.stop();
+    worker.join();
+    require(::fcntl(acceptedFd, F_GETFD) == -1 && errno == EBADF, "worker left the admitted socket open");
+    require(worker.activeSessions() == 0 && pool.all().front()->activeConnections() == 0, "session lease was not released");
+}
+
 //权重 1:2 的两个空闲节点获得 6 个租约后，期望分配为 2:4。
 void testWeightedLeastConnections() {
     std::vector<fluxgate::BackendConfig> configs;
@@ -158,6 +223,7 @@ int main() {
         testBackendResolutionError();
         testQueueOwnership();
         testConcurrentQueue();
+        testWorkerAdmissionOwnership();
         testWeightedLeastConnections();
         testUnhealthyBackendIsSkipped();
         std::cout << "all FluxGate tests passed\n";

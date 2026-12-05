@@ -61,6 +61,7 @@ if(FLUXGATE_BUILD_TESTS)
     enable_testing()
     add_executable(fluxgate_tests tests/fluxgate_tests.cpp)
     target_link_libraries(fluxgate_tests PRIVATE fluxgate_core)
+    target_link_options(fluxgate_tests PRIVATE "LINKER:--wrap=write")
 
     # 测试通过该宏定位源码目录中的 tests/test.conf。
     target_compile_definitions(fluxgate_tests PRIVATE FLUXGATE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")

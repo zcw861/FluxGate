@@ -3,6 +3,7 @@
 
 #include <cerrno>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -39,7 +40,7 @@ Worker::Worker(std::size_t index, const AppConfig& config, BackendPool& backendP
     if (!wakeFd_.valid()) {
         throw epollError("eventfd failed");
     }
-    registerFd(wakeFd_.get(), EPOLLIN);
+    setFdEvents(wakeFd_.get(), EPOLL_CTL_ADD, EPOLLIN, 0);
 }
 
 Worker::~Worker() {
@@ -114,38 +115,44 @@ void Worker::run() {
         }
 
         for (int i = 0; i < count; ++i) {
-            const int fd = events[static_cast<std::size_t>(i)].data.fd;
-            if (fd == wakeFd_.get()) {
+            const epoll_event& event = events[static_cast<std::size_t>(i)];
+            const std::uint64_t key = event.data.u64;
+            if (key == 0) {
                 std::uint64_t value = 0;
                 while (::read(wakeFd_.get(), &value, sizeof(value)) < 0 && errno == EINTR) {}
                 continue;
             }
 
-            std::unordered_map<int, std::shared_ptr<ProxySession> >::iterator found = fdToSession_.find(fd);
-            if (found == fdToSession_.end() || found->second->closing()) {
+            const auto found = sessions_.find(key >> 1U);
+            if (found == sessions_.end() || found->second.session->closing()) {
                 continue;
             }
 
-            const std::shared_ptr<ProxySession> session = found->second;
-            if (!session->handleEvent(fd, events[static_cast<std::size_t>(i)].events, metrics_)) {
-                session->markClosing();
+            auto& entry = found->second;
+            auto& session = *entry.session;
+            const bool upstream = (key & 1U) != 0U;
+            if (upstream ? !entry.upstreamRegistered : !entry.clientRegistered) {
+                continue;
+            }
+            const int fd = upstream ? session.upstreamFd() : session.clientFd();
+            if (!session.handleEvent(fd, event.events, metrics_)) {
+                session.markClosing();
             } else {
                 try {
-                    updateInterests(session);
+                    updateInterests(entry);
                 } catch (const std::exception& error) {
                     FG_LOG_WARN("worker=%zu session=%llu epoll update failed: %s",
-                                index_, static_cast<unsigned long long>(session->id()), error.what());
-                    session->markClosing();
+                                index_, static_cast<unsigned long long>(session.id()), error.what());
+                    session.markClosing();
                 }
             }
         }
 
         //先收集closing会话，再统一删除，避免同一epoll批次中的另一个fd事件访问已释放对象。
-        std::vector<std::shared_ptr<ProxySession> > closing;
-        for (std::unordered_map<std::uint64_t, std::shared_ptr<ProxySession> >::const_iterator it = sessions_.begin();
-             it != sessions_.end(); ++it) {
-            if (it->second->closing()) {
-                closing.push_back(it->second);
+        std::vector<std::uint64_t> closing;
+        for (const auto& entry : sessions_) {
+            if (entry.second.session->closing()) {
+                closing.push_back(entry.first);
             }
         }
         for (std::size_t i = 0; i < closing.size(); ++i) {
@@ -162,13 +169,8 @@ void Worker::run() {
 
     running_.store(false);
 
-    std::vector<std::shared_ptr<ProxySession> > remaining;
-    for (std::unordered_map<std::uint64_t, std::shared_ptr<ProxySession> >::const_iterator it = sessions_.begin();
-         it != sessions_.end(); ++it) {
-        remaining.push_back(it->second);
-    }
-    for (std::size_t i = 0; i < remaining.size(); ++i) {
-        closeSession(remaining[i], "worker stopping");
+    while (!sessions_.empty()) {
+        closeSession(sessions_.begin()->first, "worker stopping");
     }
     FG_LOG_INFO("worker=%zu stopped", index_);
 }
@@ -185,7 +187,7 @@ bool Worker::drainQueue() {
     return true;
 }
 
-//会话创建顺序：选后端 -> 非阻塞 connect -> 构造会话 -> 注册两个 fd -> 发布到映射。
+//会话构造、索引和 epoll 注册使用同一条异常回收路径。
 void Worker::createSession(AcceptedClient client) {
     BackendLease backend = backendPool_.acquire();
     if (!backend.valid()) {
@@ -207,51 +209,56 @@ void Worker::createSession(AcceptedClient client) {
         return;
     }
 
-    const std::uint64_t sessionId = nextSessionId_++;
-    std::shared_ptr<ProxySession> session = std::make_shared<ProxySession>(
-        sessionId, std::move(client.fd), UniqueFd(result.fd), result.connecting,
-        std::move(backend), config_.bufferSize, std::move(client.address));
-
+    UniqueFd upstreamFd(result.fd);
+    const std::uint64_t sessionId = nextSessionId_;
+    nextSessionId_ = sessionId == (std::numeric_limits<std::uint64_t>::max() >> 1U) ? 1U : sessionId + 1;
+    auto created = sessions_.end();
     try {
-        registerFd(session->clientFd(), session->clientEvents());
-        registerFd(session->upstreamFd(), session->upstreamEvents());
+        std::unique_ptr<ProxySession> session(new ProxySession(
+            sessionId, std::move(client.fd), std::move(upstreamFd), result.connecting,
+            std::move(backend), config_.bufferSize, std::move(client.address)));
+        const auto inserted = sessions_.emplace(sessionId, RegisteredSession{std::move(session), false, false});
+        if (!inserted.second) {
+            throw std::runtime_error("session id still in use");
+        }
+        created = inserted.first;
+        updateInterests(created->second);
     } catch (const std::exception& error) {
-        unregisterFd(session->clientFd());
-        unregisterFd(session->upstreamFd());
+        if (created != sessions_.end()) {
+            removeSessionInterests(created->second);
+            sessions_.erase(created);
+        }
         metrics_.onRejected();
-        FG_LOG_ERROR("worker=%zu cannot register session=%llu: %s",
+        FG_LOG_ERROR("worker=%zu cannot create session=%llu: %s",
                      index_, static_cast<unsigned long long>(sessionId), error.what());
         return;
     }
 
-    fdToSession_[session->clientFd()] = session;
-    fdToSession_[session->upstreamFd()] = session;
-    sessions_[sessionId] = session;
     activeSessions_.fetch_add(1, std::memory_order_relaxed);
     metrics_.onOpened();
 
+    const auto& session = *created->second.session;
     FG_LOG_DEBUG("worker=%zu session=%llu client=%s backend=%s(%s)",
-                 index_, static_cast<unsigned long long>(sessionId), session->clientAddress().c_str(),
-                 session->backend().name().c_str(), session->backend().endpoint().text.c_str());
+                 index_, static_cast<unsigned long long>(sessionId), session.clientAddress().c_str(),
+                 session.backend().name().c_str(), session.backend().endpoint().text.c_str());
 }
 
-void Worker::updateInterests(const std::shared_ptr<ProxySession>& session) {
-    modifyFd(session->clientFd(), session->clientEvents());
-    modifyFd(session->upstreamFd(), session->upstreamEvents());
+void Worker::updateInterests(RegisteredSession& entry) {
+    const auto& session = *entry.session;
+    const std::uint64_t key = session.id() << 1U;
+    updateFdInterest(session.clientFd(), session.clientEvents(), key, entry.clientRegistered);
+    updateFdInterest(session.upstreamFd(), session.upstreamEvents(), key | 1U, entry.upstreamRegistered);
 }
 
-//先从epoll和索引中移除，再释放 sessions_ 中的shared_ptr所有权。
-void Worker::closeSession(const std::shared_ptr<ProxySession>& session, const char* reason) {
-    const std::uint64_t id = session->id();
-    if (sessions_.find(id) == sessions_.end()) {
+//先移除 epoll 注册，再释放会话持有的 fd 和租约。
+void Worker::closeSession(std::uint64_t id, const char* reason) {
+    const auto found = sessions_.find(id);
+    if (found == sessions_.end()) {
         return;
     }
 
-    unregisterFd(session->clientFd());
-    unregisterFd(session->upstreamFd());
-    fdToSession_.erase(session->clientFd());
-    fdToSession_.erase(session->upstreamFd());
-    sessions_.erase(id);
+    removeSessionInterests(found->second);
+    sessions_.erase(found);
     activeSessions_.fetch_sub(1, std::memory_order_relaxed);
     metrics_.onClosed();
 
@@ -260,20 +267,20 @@ void Worker::closeSession(const std::shared_ptr<ProxySession>& session, const ch
 
 //统一扫描连接建立超时和空闲超时；扫描周期为1秒，避免每个会话单独创建定时器。
 void Worker::sweepIdleSessions() {
-    std::vector<std::shared_ptr<ProxySession> > expired;
+    std::vector<std::uint64_t> expired;
     const std::chrono::seconds idleTimeout(config_.idleTimeoutSeconds);
     const std::chrono::milliseconds connectTimeout(config_.connectTimeoutMs);
 
-    for (std::unordered_map<std::uint64_t, std::shared_ptr<ProxySession> >::const_iterator it = sessions_.begin();
-         it != sessions_.end(); ++it) {
-        if (it->second->connectTimedOut(connectTimeout)) {
+    for (const auto& entry : sessions_) {
+        auto& session = *entry.second.session;
+        if (session.connectTimedOut(connectTimeout)) {
             //连接超时可能是瞬时拥塞，不在数据面直接摘除后端。
             //HealthChecker 会通过独立探测决定节点是否进入UNHEALTHY状态。
-            it->second->backend().recordConnectFailure();
+            session.backend().recordConnectFailure();
             metrics_.onConnectFailure();
-            expired.push_back(it->second);
-        } else if (it->second->idleFor(idleTimeout)) {
-            expired.push_back(it->second);
+            expired.push_back(entry.first);
+        } else if (session.idleFor(idleTimeout)) {
+            expired.push_back(entry.first);
         }
     }
 
@@ -282,29 +289,32 @@ void Worker::sweepIdleSessions() {
     }
 }
 
-void Worker::registerFd(int fd, std::uint32_t events) {
-    epoll_event event;
-    std::memset(&event, 0, sizeof(event));
-    event.data.fd = fd;
+void Worker::setFdEvents(int fd, int operation, std::uint32_t events, std::uint64_t key) {
+    epoll_event event{};
+    event.data.u64 = key;
     event.events = events;
-    if (::epoll_ctl(epollFd_.get(), EPOLL_CTL_ADD, fd, &event) < 0) {
-        throw epollError("epoll_ctl(ADD) failed");
+    if (::epoll_ctl(epollFd_.get(), operation, fd, operation == EPOLL_CTL_DEL ? nullptr : &event) < 0) {
+        throw epollError("epoll_ctl failed");
     }
 }
 
-void Worker::modifyFd(int fd, std::uint32_t events) {
-    epoll_event event;
-    std::memset(&event, 0, sizeof(event));
-    event.data.fd = fd;
-    event.events = events;
-    if (::epoll_ctl(epollFd_.get(), EPOLL_CTL_MOD, fd, &event) < 0) {
-        throw epollError("epoll_ctl(MOD) failed");
+void Worker::updateFdInterest(int fd, std::uint32_t events, std::uint64_t key, bool& registered) {
+    if (events != 0) {
+        setFdEvents(fd, registered ? EPOLL_CTL_MOD : EPOLL_CTL_ADD, events, key);
+        registered = true;
+    } else if (registered) {
+        // 无可读写工作时暂停注册，避免已半关闭的描述符持续上报 HUP。
+        setFdEvents(fd, EPOLL_CTL_DEL, 0, key);
+        registered = false;
     }
 }
 
-void Worker::unregisterFd(int fd) {
-    if (fd >= 0) {
-        ::epoll_ctl(epollFd_.get(), EPOLL_CTL_DEL, fd, NULL);
+void Worker::removeSessionInterests(const RegisteredSession& entry) {
+    if (entry.clientRegistered) {
+        ::epoll_ctl(epollFd_.get(), EPOLL_CTL_DEL, entry.session->clientFd(), nullptr);
+    }
+    if (entry.upstreamRegistered) {
+        ::epoll_ctl(epollFd_.get(), EPOLL_CTL_DEL, entry.session->upstreamFd(), nullptr);
     }
 }
 

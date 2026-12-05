@@ -71,7 +71,9 @@ def gateway(binary, **server_settings):
                     )
                     # The initial probe is the only backend connection before the test connects.
                     probe, _ = backend.accept()
-                    probe.close()
+                    with probe:
+                        probe.settimeout(IO_TIMEOUT)
+                        assert probe.recv(1) == b"", "health probe sent unexpected data"
                     yield process, backend, port, log
                 except BaseException:
                     print(log.read_text(encoding="utf-8"), file=sys.stderr)
@@ -140,7 +142,22 @@ def test_backend_half_close(binary):
             transfer_and_half_close(client, upstream, REQUEST)
 
 
+def test_fd_reuse(binary):
+    with gateway(binary) as (process, backend, port, _):
+        descriptors = Path(f"/proc/{process.pid}/fd")
+        baseline_count = len(list(descriptors.iterdir()))
+        for index in range(12):
+            request = f"request-{index}".encode("ascii")
+            with connection(backend, port) as (client, upstream):
+                transfer_and_half_close(client, upstream, request)
+                transfer_and_half_close(upstream, client, request[::-1])
+            wait_until(
+                lambda: len(list(descriptors.iterdir())) == baseline_count,
+                "connections were not reclaimed before descriptor reuse",
+            )
+
+
 if __name__ == "__main__":
-    for test in (test_client_half_close, test_backend_half_close):
+    for test in (test_client_half_close, test_backend_half_close, test_fd_reuse):
         test(sys.argv[1])
         print(f"{test.__name__} passed", flush=True)

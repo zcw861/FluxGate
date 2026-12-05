@@ -50,16 +50,24 @@ private:
         std::string address;
     };
 
+    struct RegisteredSession {
+        std::unique_ptr<ProxySession> session;
+        bool clientRegistered;
+        bool upstreamRegistered;
+    };
+
+    using Sessions = std::unordered_map<std::uint64_t, RegisteredSession>;
+
     void wake(); //通过 eventfd 通知事件循环。
     void run(); //epoll事件循环和退出清理流程。
     bool drainQueue(); //处理一批接入任务，达到批次上限时请求立即处理下一轮。
     void createSession(AcceptedClient client); //选择后端、发起连接并注册两个Socket。
-    void updateInterests(const std::shared_ptr<ProxySession>& session); //根据会话状态修改epoll兴趣集合。
-    void closeSession(const std::shared_ptr<ProxySession>& session, const char* reason); //延迟统一删除会话。
+    void updateInterests(RegisteredSession& entry); //根据会话状态修改 epoll 注册。
+    void closeSession(std::uint64_t id, const char* reason);
     void sweepIdleSessions(); //每秒检查连接建立超时和会话空闲超时。
-    void registerFd(int fd, std::uint32_t events);
-    void modifyFd(int fd, std::uint32_t events);
-    void unregisterFd(int fd);
+    void setFdEvents(int fd, int operation, std::uint32_t events, std::uint64_t key);
+    void updateFdInterest(int fd, std::uint32_t events, std::uint64_t key, bool& registered);
+    void removeSessionInterests(const RegisteredSession& entry);
 
     std::size_t index_;                  //Worker 编号，用于日志定位。
     AppConfig config_;                   //Worker 使用的配置快照，运行期间不修改。
@@ -70,8 +78,7 @@ private:
     std::atomic<bool> running_;
     std::thread thread_;
     SpscQueue<AcceptedClient> queue_;
-    std::unordered_map<int, std::shared_ptr<ProxySession> > fdToSession_; // 根据 epoll 返回 fd 定位会话。
-    std::unordered_map<std::uint64_t, std::shared_ptr<ProxySession> > sessions_; // 会话所有权和遍历入口。
+    Sessions sessions_; //以会话编号索引，事件不依赖可能复用的 fd 数字。
     std::atomic<std::size_t> activeSessions_;
     std::uint64_t nextSessionId_;        //仅由 Worker 线程访问，无需原子变量。
 };
