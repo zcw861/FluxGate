@@ -11,7 +11,9 @@
 #include <memory>
 #include <mutex>
 #include <poll.h>
+#include <pthread.h>
 #include <stdexcept>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -28,24 +30,22 @@
 
 namespace {
 
-//信号处理器只能安全修改sig_atomic_t标志，复杂清理留给主循环执行。
-volatile std::sig_atomic_t stopRequested = 0;
-
-void signalHandler(int) {
-    stopRequested = 1;
-}
-
-//SIGINT/SIGTERM请求优雅退出；忽略SIGPIPE，实际写错误由send()返回值处理。
-void installSignals() {
-    struct sigaction action;
-    std::memset(&action, 0, sizeof(action));
-    action.sa_handler = signalHandler;
-    sigemptyset(&action.sa_mask);
-    action.sa_flags = 0;
-    if (::sigaction(SIGINT, &action, NULL) < 0 || ::sigaction(SIGTERM, &action, NULL) < 0) {
-        throw std::runtime_error("sigaction failed");
+//在启动线程前设置掩码，所有线程继承，退出信号统一送到主线程的 poll。
+fluxgate::UniqueFd createShutdownFd() {
+    sigset_t signals;
+    ::sigemptyset(&signals);
+    ::sigaddset(&signals, SIGINT);
+    ::sigaddset(&signals, SIGTERM);
+    const int status = ::pthread_sigmask(SIG_BLOCK, &signals, nullptr);
+    if (status != 0) {
+        throw std::runtime_error(std::string("pthread_sigmask failed: ") + std::strerror(status));
     }
     ::signal(SIGPIPE, SIG_IGN);
+    fluxgate::UniqueFd descriptor(::signalfd(-1, &signals, SFD_NONBLOCK | SFD_CLOEXEC));
+    if (!descriptor.valid()) {
+        throw std::runtime_error(std::string("signalfd failed: ") + std::strerror(errno));
+    }
+    return descriptor;
 }
 
 void printUsage(const char* program) {
@@ -157,6 +157,10 @@ int main(int argc, char* argv[]) {
 
         const fluxgate::AppConfig config = fluxgate::ConfigLoader::load(options.configPath);
         fluxgate::Logger::instance().setLevel(fluxgate::Logger::parseLevel(config.logLevel));
+        fluxgate::UniqueFd shutdownFd;
+        if (!options.checkOnly) {
+            shutdownFd = createShutdownFd();
+        }
         fluxgate::BackendPool backendPool(config.backends);
 
         if (options.checkOnly) {
@@ -165,7 +169,6 @@ int main(int argc, char* argv[]) {
             return 0;
         }
 
-        installSignals();
         fluxgate::UniqueFd listenFd(fluxgate::createListenSocket(config.listenHost, config.listenPort, config.backlog));
         fluxgate::Metrics metrics;
         fluxgate::HealthChecker healthChecker(backendPool,
@@ -188,27 +191,30 @@ int main(int argc, char* argv[]) {
                     config.listenHost.c_str(), static_cast<unsigned int>(config.listenPort),
                     config.workers, config.backends.size());
 
-        pollfd listener;
-        listener.fd = listenFd.get();
-        listener.events = POLLIN;
-        listener.revents = 0;
+        pollfd descriptors[] = {{shutdownFd.get(), POLLIN, 0}, {listenFd.get(), POLLIN, 0}};
         std::size_t dispatchCursor = 0;
+        constexpr int acceptedPerPoll = 64;
 
-        //主线程使用 poll 等待监听 Socket，500ms 超时用于定期观察退出标志。
-        while (stopRequested == 0) {
-            const int ready = ::poll(&listener, 1, 500);
+        for (;;) {
+            const int ready = ::poll(descriptors, 2, -1);
             if (ready < 0) {
                 if (errno == EINTR) {
                     continue;
                 }
                 throw std::runtime_error(std::string("poll failed: ") + std::strerror(errno));
             }
-            if (ready == 0 || (listener.revents & POLLIN) == 0) {
+            if ((descriptors[0].revents & POLLIN) != 0) {
+                break;
+            }
+            if (((descriptors[0].revents | descriptors[1].revents) & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                throw std::runtime_error("shutdown or listener descriptor failed");
+            }
+            if ((descriptors[1].revents & POLLIN) == 0) {
                 continue;
             }
 
-            //一次可读事件可能包含多个已完成连接，循环 accept4 直到 EAGAIN。
-            for (;;) {
+            //每批接入后重新检查信号，持续有新连接时也能进入排空。
+            for (int accepted = 0; accepted < acceptedPerPoll; ++accepted) {
                 sockaddr_storage address;
                 std::memset(&address, 0, sizeof(address));
                 socklen_t length = sizeof(address);
@@ -241,15 +247,16 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        //按依赖关系停止：先阻止健康检查和Worker继续工作，再join，最后停止指标线程。
-        FG_LOG_INFO("shutdown requested");
-        healthChecker.stop();
-        for (std::size_t i = 0; i < workers.size(); ++i) {
-            workers[i]->stop();
+        listenFd.reset();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(config.shutdownTimeoutMs);
+        for (const auto& worker : workers) {
+            worker->drainUntil(deadline);
         }
+        FG_LOG_INFO("shutdown requested drain_timeout_ms=%d", config.shutdownTimeoutMs);
+        healthChecker.stop();
         healthChecker.join();
-        for (std::size_t i = 0; i < workers.size(); ++i) {
-            workers[i]->join();
+        for (const auto& worker : workers) {
+            worker->join();
         }
 
         statsReporter.stop();

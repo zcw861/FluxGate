@@ -3,7 +3,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
 import hashlib
+import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -109,9 +111,9 @@ def connection(backend, port):
             yield client, upstream
 
 
-def transfer_and_half_close(sender, receiver, payload):
+def transfer_and_half_close(sender, receiver, payload, *, sent_prefix=0):
     def send():
-        sender.sendall(payload)
+        sender.sendall(payload[sent_prefix:])
         sender.shutdown(socket.SHUT_WR)
 
     with ThreadPoolExecutor(max_workers=1) as threads:
@@ -199,7 +201,7 @@ def test_stop_with_pending_probe(binary):
             socket_count = 0
             for descriptor in Path(f"/proc/{process.pid}/fd").iterdir():
                 try:
-                    socket_count += str(descriptor.readlink()).startswith("socket:")
+                    socket_count += os.readlink(descriptor).startswith("socket:")
                 except FileNotFoundError:
                     continue
             return socket_count >= 2  # Gateway listener and the pending probe.
@@ -211,8 +213,64 @@ def test_stop_with_pending_probe(binary):
         print(f"stop during four-second health probe took {time.monotonic() - started:.3f} s", flush=True)
 
 
+def test_graceful_shutdown(binary):
+    with gateway(binary, shutdown_timeout_ms=2500) as (process, backend, port, log):
+        with connection(backend, port) as (client, upstream):
+            client_prefix = 8192
+            backend_prefix = 2048
+            client.sendall(REQUEST[:client_prefix])
+            upstream.sendall(RESPONSE[:backend_prefix])
+            started = time.monotonic()
+            process.terminate()
+
+            wait_until(lambda: "shutdown requested drain_timeout_ms=2500" in log.read_text(encoding="utf-8"),
+                       "gateway did not begin draining", timeout=1)
+            try:
+                with socket.create_connection((ADDRESS, port), timeout=0.5):
+                    raise AssertionError("listener accepted a new connection after shutdown started")
+            except ConnectionRefusedError:
+                pass
+
+            transfer_and_half_close(client, upstream, REQUEST, sent_prefix=client_prefix)
+            transfer_and_half_close(upstream, client, RESPONSE, sent_prefix=backend_prefix)
+            assert process.wait(timeout=2.5) == 0
+            elapsed = time.monotonic() - started
+        output = log.read_text(encoding="utf-8")
+        assert "drain deadline reached" not in output, output
+        assert "final metrics accepted=1 active=0 rejected=0" in output, output
+        assert elapsed < 2.5, f"drained connections took {elapsed:.3f} s to exit"
+        print(f"SIGTERM drained {len(REQUEST)} and {len(RESPONSE)} bytes in {elapsed:.3f} s", flush=True)
+
+
+def test_shutdown_deadline(binary):
+    for timeout_ms in (300, 0):
+        with gateway(binary, shutdown_timeout_ms=timeout_ms) as (process, backend, port, log):
+            with ExitStack() as sockets:
+                peers = []
+                for _ in range(2):
+                    client, upstream = sockets.enter_context(connection(backend, port))
+                    client.sendall(b"x")
+                    assert upstream.recv(1) == b"x", "connection was not established before shutdown"
+                    peers.extend((client, upstream))
+
+                started = time.monotonic()
+                process.send_signal(signal.SIGINT)
+                for peer in peers:
+                    peer.settimeout(1.5)
+                    assert peer.recv(1) == b"", "forced shutdown left a socket open"
+                assert process.wait(timeout=1.5) == 0
+                elapsed = time.monotonic() - started
+            output = log.read_text(encoding="utf-8")
+            assert output.count("drain deadline reached forced_sessions=1") == 2, output
+            assert "final metrics accepted=2 active=0 rejected=0" in output, output
+            seconds = timeout_ms / 1000
+            assert seconds * 0.8 <= elapsed < seconds + 1.0, f"{timeout_ms} ms deadline took {elapsed:.3f} s"
+            print(f"SIGINT closed both workers' sessions at {timeout_ms} ms deadline in {elapsed:.3f} s", flush=True)
+
+
 if __name__ == "__main__":
     for test in (test_client_half_close, test_backend_half_close, test_fd_reuse,
-                 test_connect_timeout, test_idle_timeout, test_stop_with_pending_probe):
+                 test_connect_timeout, test_idle_timeout, test_stop_with_pending_probe,
+                 test_graceful_shutdown, test_shutdown_deadline):
         test(sys.argv[1])
         print(f"{test.__name__} passed", flush=True)

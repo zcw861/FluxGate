@@ -53,6 +53,7 @@ void testConfigParser() {
     require(config.listenPort == 18080, "listen port was not parsed");
     require(config.workers == 2U, "worker count was not parsed");
     require(config.bufferSize == 8192U, "buffer size was not parsed");
+    require(config.shutdownTimeoutMs == 5000, "missing shutdown timeout did not use the default");
     require(config.healthCheckFailureThreshold == 3U, "health failure threshold was not parsed");
     require(config.healthCheckSuccessThreshold == 2U, "health success threshold was not parsed");
     require(config.backends.size() == 2U, "backend count was not parsed");

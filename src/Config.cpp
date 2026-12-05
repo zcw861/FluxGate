@@ -85,6 +85,8 @@ void assignServerValue(AppConfig& config, const std::string& key, const std::str
         config.connectTimeoutMs = static_cast<int>(parseLong(value, key, 50, 60000));
     } else if (key == "idle_timeout_seconds") {
         config.idleTimeoutSeconds = static_cast<int>(parseLong(value, key, 1, 86400));
+    } else if (key == "shutdown_timeout_ms") {
+        config.shutdownTimeoutMs = static_cast<int>(parseLong(value, key, 0, 60000));
     } else if (key == "stats_interval_seconds") {
         config.statsIntervalSeconds = static_cast<int>(parseLong(value, key, 0, 3600));
     } else if (key == "log_level") {
@@ -121,6 +123,7 @@ AppConfig::AppConfig()
       bufferSize(64 * 1024),
       connectTimeoutMs(3000),
       idleTimeoutSeconds(60),
+      shutdownTimeoutMs(5000),
       statsIntervalSeconds(10),
       healthCheckIntervalMs(3000),
       healthCheckTimeoutMs(800),
