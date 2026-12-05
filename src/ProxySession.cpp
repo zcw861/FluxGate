@@ -5,21 +5,22 @@
 #include <cstring>
 #include <sys/epoll.h>
 #include <sys/socket.h>
+#include <utility>
 #include "fluxgate/Logger.h"
 
 namespace fluxgate {
 
 //接管两个Socket和后端租约，并为双向转发各创建一个固定容量缓冲区。
 ProxySession::ProxySession(std::uint64_t id,
-                           int clientFd,
-                           int upstreamFd,
+                           UniqueFd clientFd,
+                           UniqueFd upstreamFd,
                            bool upstreamConnecting,
                            BackendLease backend,
                            std::size_t bufferSize,
-                           const std::string& clientAddress)
+                           std::string clientAddress)
     : id_(id),
-      clientFd_(clientFd),
-      upstreamFd_(upstreamFd),
+      clientFd_(std::move(clientFd)),
+      upstreamFd_(std::move(upstreamFd)),
       upstreamConnecting_(upstreamConnecting),
       backend_(std::move(backend)),
       clientToUpstream_(bufferSize),
@@ -29,7 +30,7 @@ ProxySession::ProxySession(std::uint64_t id,
       clientWriteShutdown_(false),
       upstreamWriteShutdown_(false),
       closing_(false),
-      clientAddress_(clientAddress),
+      clientAddress_(std::move(clientAddress)),
       createdAt_(std::chrono::steady_clock::now()),
       lastActivity_(createdAt_) {
     if (!upstreamConnecting_) {

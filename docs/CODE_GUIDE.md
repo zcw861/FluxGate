@@ -86,13 +86,13 @@
 
 #### `AcceptedClient`
 
-主线程传入 Worker 的最小数据：客户端 fd 和日志显示地址。成功 `enqueue()` 后 fd 所有权转移给 Worker。
+`AcceptedClient` 持有客户端的 `UniqueFd` 和地址。入队与出队均通过移动转移 fd 所有权。
 
 #### 关键成员
 
 - `epollFd_`：本 Worker 独占 epoll；
 - `wakeFd_`：接收新连接/停止通知的 eventfd；
-- `queue_`：主线程投递的新连接；
+- `queue_` 由主线程投递，由所属 Worker 消费。
 - `fdToSession_`：根据 epoll 返回 fd 定位会话；
 - `sessions_`：持有全部会话所有权；
 - `activeSessions_`：供主线程进行 Worker 负载选择。
@@ -109,28 +109,27 @@
 
 #### `enqueue()`
 
-1. 检查 Worker 是否运行；
-2. 在短临界区内检查队列上限并压入连接；
-3. 写 eventfd 唤醒 Worker；
-4. 返回是否成功接管 fd。
+1. 接管 `UniqueFd`，检查 Worker 运行状态和队列容量。
+2. 将连接移入环形队列，用 release 更新写下标。
+3. 写 eventfd 唤醒 Worker。返回值表示是否成功入队。
 
-若返回 false，主线程仍负责关闭客户端 fd。
+拒绝接入时由 `UniqueFd` 关闭连接。成功入队后由队列持有客户端 fd。
 
 #### `run()`
 
 Worker 主循环：
 
 1. `epoll_wait()` 等待事件；
-2. eventfd 可读时清空计数并调用 `drainQueue()`；
+2. eventfd 可读时清空通知计数；
 3. 普通 fd 事件交给对应 `ProxySession::handleEvent()`；
 4. 根据新状态调用 `updateInterests()` 修改 epoll 事件；
 5. 当前批次结束后统一删除 closing 会话；
-6. 每秒调用 `sweepIdleSessions()`；
-7. 停止时清理队列和全部剩余会话。
+6. 处理一批新连接任务。每秒调用 `sweepIdleSessions()`。
+7. 停止时清理剩余会话，由主线程在 `join()` 后回收队列中的 fd。
 
 #### `drainQueue()`
 
-把共享队列与局部队列交换后立即释放锁，再逐个创建会话，减少 Acceptor 被阻塞的时间。
+最多处理 `max_events` 条接入任务。达到上限时下一轮立即获取 epoll 事件，再继续处理队列。
 
 #### `createSession()`
 

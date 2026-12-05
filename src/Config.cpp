@@ -6,11 +6,28 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <sched.h>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 namespace fluxgate {
 namespace {
+
+const unsigned int maxWorkers = 128;
+
+std::size_t automaticWorkerCount() {
+    unsigned int count = std::thread::hardware_concurrency();
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (::sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+        const auto available = static_cast<unsigned int>(CPU_COUNT(&allowed));
+        if (available > 0) {
+            count = count == 0 ? available : std::min(count, available);
+        }
+    }
+    return std::max(1U, std::min(count, maxWorkers));
+}
 
 //去除行首行尾空白，便于容忍常见INI排版。
 std::string trim(const std::string& value) {
@@ -55,7 +72,9 @@ void assignServerValue(AppConfig& config, const std::string& key, const std::str
     } else if (key == "listen_port") {
         config.listenPort = static_cast<std::uint16_t>(parseLong(value, key, 1, 65535));
     } else if (key == "workers") {
-        config.workers = static_cast<std::size_t>(parseLong(value, key, 1, 128));
+        config.workers = lower(value) == "auto"
+            ? automaticWorkerCount()
+            : static_cast<std::size_t>(parseLong(value, key, 1, maxWorkers));
     } else if (key == "backlog") {
         config.backlog = static_cast<int>(parseLong(value, key, 16, 65535));
     } else if (key == "max_events") {

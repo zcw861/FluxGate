@@ -85,6 +85,8 @@ BASELINE_ONLY=1 BACKEND_MODE=nginx bash tools/stress_test.sh ./build-baseline/fl
 
 基准脚本自动启动独立网关和两个 Nginx 后端，每个场景的 ApacheBench 并发数为 32。默认连续运行三轮，每轮依次执行 100,000 次 keep-alive 请求、带 256 条额外空闲连接的 100,000 次 keep-alive 请求，以及 5,000 次短连接请求。固定端口发生冲突时可以设置 `LISTEN_PORT`、`BACKEND1_PORT` 和 `BACKEND2_PORT`。
 
+对照 Worker 数量时可用 `STRESS_WORKERS=4`、`STRESS_WORKERS=8` 或 `STRESS_WORKERS=auto`。需要延长每轮时，可显式设置 `BASELINE_REQUESTS` 和 `SHORT_REQUESTS`。
+
 - `baseline/manifest.json` 记录构建提交、实际二进制 SHA-256、机器、CPU 亲和性和进程限制。若使用其他提交的二进制，运行时用 `BASELINE_COMMIT` 标明它的构建提交。
 - `baseline/fluxgate.conf`、两份 `nginx-*.conf`、版本文件和网关日志记录拓扑与执行环境。每个场景保留 ApacheBench 原始输出和包含 P99、CPU 时间、RSS、fd 样本的 JSON。
 - `baseline/summary.json` 汇总三轮的中位数、最小值和最大值，并保存失败、非 2xx 和长连接复用计数。CPU、RSS 和 fd 指标来自网关进程，RSS 和 fd 峰值以采样时刻为准。

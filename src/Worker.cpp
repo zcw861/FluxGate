@@ -7,6 +7,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
+#include <utility>
 #include "fluxgate/Logger.h"
 #include "fluxgate/Net.h"
 
@@ -29,6 +30,7 @@ Worker::Worker(std::size_t index, const AppConfig& config, BackendPool& backendP
       epollFd_(::epoll_create1(EPOLL_CLOEXEC)),
       wakeFd_(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)),
       running_(false),
+      queue_(static_cast<std::size_t>(config.backlog) * 4U),
       activeSessions_(0),
       nextSessionId_(1) {
     if (!epollFd_.valid()) {
@@ -53,38 +55,44 @@ void Worker::start() {
 }
 
 void Worker::stop() {
-    if (!running_.exchange(false)) {
-        return;
+    if (running_.exchange(false)) {
+        wake();
     }
-    const std::uint64_t signal = 1;
-    const ssize_t ignored = ::write(wakeFd_.get(), &signal, sizeof(signal));
-    (void)ignored;
 }
 
 void Worker::join() {
     if (thread_.joinable()) {
         thread_.join();
     }
+    //事件循环退出后由主线程回收剩余入队连接。
+    AcceptedClient client;
+    while (queue_.tryPop(client)) {
+        client.fd.reset();
+    }
 }
 
-//主线程只在这里短暂持锁投递 fd；eventfd用于把阻塞在epoll_wait的Worker唤醒。
-bool Worker::enqueue(int clientFd, const std::string& address) {
+void Worker::wake() {
+    const std::uint64_t signal = 1;
+    ssize_t result;
+    do {
+        result = ::write(wakeFd_.get(), &signal, sizeof(signal));
+    } while (result < 0 && errno == EINTR);
+    if (result < 0 && errno != EAGAIN) {
+        FG_LOG_ERROR("worker=%zu eventfd write failed: %s", index_, std::strerror(errno));
+    }
+}
+
+//成功发布后队列持有 fd，唤醒结果独立于所有权转移。
+bool Worker::enqueue(UniqueFd clientFd, std::string address) {
     if (!running_.load()) {
         return false;
     }
-    {
-        std::lock_guard<std::mutex> lock(queueMutex_);
-        const std::size_t queueLimit = static_cast<std::size_t>(config_.backlog) * 4U;
-        if (queue_.size() >= queueLimit) {
-            return false;
-        }
-        AcceptedClient client = { clientFd, address };
-        queue_.push(client);
+    AcceptedClient client = { std::move(clientFd), std::move(address) };
+    if (!queue_.tryPush(std::move(client))) {
+        return false;
     }
-
-    const std::uint64_t signal = 1;
-    const ssize_t result = ::write(wakeFd_.get(), &signal, sizeof(signal));
-    return result == static_cast<ssize_t>(sizeof(signal)) || errno == EAGAIN;
+    wake();
+    return true;
 }
 
 //Worker主循环：处理 eventfd、新会话 I/O、延迟关闭和周期超时扫描。
@@ -92,9 +100,11 @@ void Worker::run() {
     FG_LOG_INFO("worker=%zu started", index_);
     std::vector<epoll_event> events(config_.maxEvents);
     std::chrono::steady_clock::time_point lastSweep = std::chrono::steady_clock::now();
+    bool moreAdmissions = false;
 
     while (running_.load()) {
-        const int count = ::epoll_wait(epollFd_.get(), &events[0], static_cast<int>(events.size()), 1000);
+        const int count = ::epoll_wait(epollFd_.get(), events.data(), static_cast<int>(events.size()),
+                                       moreAdmissions ? 0 : 1000);
         if (count < 0) {
             if (errno == EINTR) {
                 continue;
@@ -107,8 +117,7 @@ void Worker::run() {
             const int fd = events[static_cast<std::size_t>(i)].data.fd;
             if (fd == wakeFd_.get()) {
                 std::uint64_t value = 0;
-                while (::read(wakeFd_.get(), &value, sizeof(value)) > 0) {}
-                drainQueue();
+                while (::read(wakeFd_.get(), &value, sizeof(value)) < 0 && errno == EINTR) {}
                 continue;
             }
 
@@ -143,6 +152,7 @@ void Worker::run() {
             closeSession(closing[i], "connection completed or failed");
         }
 
+        moreAdmissions = drainQueue();
         const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
         if (now - lastSweep >= std::chrono::seconds(1)) {
             sweepIdleSessions();
@@ -150,11 +160,7 @@ void Worker::run() {
         }
     }
 
-    drainQueue();
-    while (!queue_.empty()) {
-        ::close(queue_.front().fd);
-        queue_.pop();
-    }
+    running_.store(false);
 
     std::vector<std::shared_ptr<ProxySession> > remaining;
     for (std::unordered_map<std::uint64_t, std::shared_ptr<ProxySession> >::const_iterator it = sessions_.begin();
@@ -167,32 +173,24 @@ void Worker::run() {
     FG_LOG_INFO("worker=%zu stopped", index_);
 }
 
-//交换到局部队列后立即释放互斥锁，耗时的后端连接创建不会阻塞Acceptor入队。
-void Worker::drainQueue() {
-    std::queue<AcceptedClient> local;
-    {
-        std::lock_guard<std::mutex> lock(queueMutex_);
-        local.swap(queue_);
-    }
-
-    while (!local.empty()) {
-        AcceptedClient client = local.front();
-        local.pop();
-        if (!running_.load()) {
-            ::close(client.fd);
-            continue;
+//每次最多处理 maxEvents 条接入任务，让已建立会话也能及时获得 I/O 处理。
+bool Worker::drainQueue() {
+    AcceptedClient client;
+    for (std::size_t handled = 0; handled < config_.maxEvents; ++handled) {
+        if (!running_.load() || !queue_.tryPop(client)) {
+            return false;
         }
-        createSession(client);
+        createSession(std::move(client));
     }
+    return true;
 }
 
 //会话创建顺序：选后端 -> 非阻塞 connect -> 构造会话 -> 注册两个 fd -> 发布到映射。
-void Worker::createSession(const AcceptedClient& client) {
+void Worker::createSession(AcceptedClient client) {
     BackendLease backend = backendPool_.acquire();
     if (!backend.valid()) {
         FG_LOG_WARN("worker=%zu rejected client=%s because no backend is healthy", index_, client.address.c_str());
         metrics_.onRejected();
-        ::close(client.fd);
         return;
     }
 
@@ -206,13 +204,13 @@ void Worker::createSession(const AcceptedClient& client) {
         metrics_.onConnectFailure();
         metrics_.onRejected();
         FG_LOG_WARN("worker=%zu backend=%s connect failed: %s", index_, backend->name().c_str(), error.what());
-        ::close(client.fd);
         return;
     }
 
     const std::uint64_t sessionId = nextSessionId_++;
     std::shared_ptr<ProxySession> session = std::make_shared<ProxySession>(
-        sessionId, client.fd, result.fd, result.connecting, std::move(backend), config_.bufferSize, client.address);
+        sessionId, std::move(client.fd), UniqueFd(result.fd), result.connecting,
+        std::move(backend), config_.bufferSize, std::move(client.address));
 
     try {
         registerFd(session->clientFd(), session->clientEvents());
@@ -229,11 +227,11 @@ void Worker::createSession(const AcceptedClient& client) {
     fdToSession_[session->clientFd()] = session;
     fdToSession_[session->upstreamFd()] = session;
     sessions_[sessionId] = session;
-    activeSessions_.fetch_add(1);
+    activeSessions_.fetch_add(1, std::memory_order_relaxed);
     metrics_.onOpened();
 
     FG_LOG_DEBUG("worker=%zu session=%llu client=%s backend=%s(%s)",
-                 index_, static_cast<unsigned long long>(sessionId), client.address.c_str(),
+                 index_, static_cast<unsigned long long>(sessionId), session->clientAddress().c_str(),
                  session->backend().name().c_str(), session->backend().endpoint().text.c_str());
 }
 
@@ -254,7 +252,7 @@ void Worker::closeSession(const std::shared_ptr<ProxySession>& session, const ch
     fdToSession_.erase(session->clientFd());
     fdToSession_.erase(session->upstreamFd());
     sessions_.erase(id);
-    activeSessions_.fetch_sub(1);
+    activeSessions_.fetch_sub(1, std::memory_order_relaxed);
     metrics_.onClosed();
 
     FG_LOG_DEBUG("worker=%zu session=%llu closed: %s", index_, static_cast<unsigned long long>(id), reason);

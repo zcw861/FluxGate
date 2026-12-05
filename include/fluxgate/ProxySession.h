@@ -27,12 +27,12 @@ namespace fluxgate {
 class ProxySession : private NonCopyable {
 public:
     ProxySession(std::uint64_t id,
-                 int clientFd,
-                 int upstreamFd,
+                 UniqueFd clientFd,
+                 UniqueFd upstreamFd,
                  bool upstreamConnecting,
                  BackendLease backend,
                  std::size_t bufferSize,
-                 const std::string& clientAddress);
+                 std::string clientAddress);
     ~ProxySession();
 
     std::uint64_t id() const { return id_; }

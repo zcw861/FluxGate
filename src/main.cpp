@@ -13,6 +13,7 @@
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 #include "fluxgate/BackendPool.h"
 #include "fluxgate/Config.h"
@@ -109,7 +110,8 @@ int main(int argc, char* argv[]) {
         fluxgate::BackendPool backendPool(config.backends);
 
         if (options.checkOnly) {
-            std::cout << "configuration is valid; resolved " << backendPool.all().size() << " backend(s)\n";
+            std::cout << "configuration is valid; resolved " << backendPool.all().size() << " backend(s); "
+                      << config.workers << " worker(s)\n";
             return 0;
         }
 
@@ -183,9 +185,9 @@ int main(int argc, char* argv[]) {
                 sockaddr_storage address;
                 std::memset(&address, 0, sizeof(address));
                 socklen_t length = sizeof(address);
-                const int clientFd = ::accept4(listenFd.get(), reinterpret_cast<sockaddr*>(&address), &length,
-                                               SOCK_NONBLOCK | SOCK_CLOEXEC);
-                if (clientFd < 0) {
+                fluxgate::UniqueFd clientFd(::accept4(listenFd.get(), reinterpret_cast<sockaddr*>(&address), &length,
+                                                      SOCK_NONBLOCK | SOCK_CLOEXEC));
+                if (!clientFd.valid()) {
                     if (errno == EAGAIN || errno == EWOULDBLOCK) {
                         break;
                     }
@@ -198,17 +200,15 @@ int main(int argc, char* argv[]) {
 
                 metrics.onAccepted();
                 try {
-                    fluxgate::setTcpNoDelay(clientFd);
+                    fluxgate::setTcpNoDelay(clientFd.get());
                 } catch (const std::exception& error) {
                     FG_LOG_WARN("cannot configure client socket: %s", error.what());
-                    ::close(clientFd);
                     metrics.onRejected();
                     continue;
                 }
 
                 const std::size_t workerIndex = selectWorker(workers, dispatchCursor++);
-                if (!workers[workerIndex]->enqueue(clientFd, fluxgate::peerAddress(address))) {
-                    ::close(clientFd);
+                if (!workers[workerIndex]->enqueue(std::move(clientFd), fluxgate::peerAddress(address))) {
                     metrics.onRejected();
                 }
             }

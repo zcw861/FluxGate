@@ -14,11 +14,11 @@ namespace fluxgate {
  */
 class UniqueFd : private NonCopyable {
 public:
-    explicit UniqueFd(int fd = -1) : fd_(fd) {}
+    explicit UniqueFd(int fd = -1) noexcept : fd_(fd) {}
 
-    UniqueFd(UniqueFd&& other) : fd_(other.release()) {}
+    UniqueFd(UniqueFd&& other) noexcept : fd_(other.release()) {}
 
-    UniqueFd& operator=(UniqueFd&& other) {
+    UniqueFd& operator=(UniqueFd&& other) noexcept {
         if (this != &other) {
             reset(other.release());
         }
@@ -31,14 +31,14 @@ public:
     bool valid() const { return fd_ >= 0; }
 
     /** @brief 放弃管理并返回 fd；调用者从此负责关闭。 */
-    int release() {
+    int release() noexcept {
         const int value = fd_;
         fd_ = -1;
         return value;
     }
 
     /** @brief 关闭旧 fd 后接管新 fd，默认参数表示只关闭不接管。 */
-    void reset(int fd = -1) {
+    void reset(int fd = -1) noexcept {
         if (fd_ >= 0) {
             ::close(fd_);
         }

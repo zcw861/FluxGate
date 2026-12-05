@@ -126,7 +126,7 @@ weight = 2
 
 | 参数 | 作用 |
 |---|---|
-| `workers` | Worker Reactor 线程数量 |
+| `workers` | Worker Reactor 线程数量。可填 1–128 或 `auto`，后者参考硬件并行度和进程 CPU 亲和性。用 `--check` 查看生效值 |
 | `max_events` | 单次 `epoll_wait()` 可返回的最大事件数 |
 | `buffer_size` | 每个会话每个方向的固定缓冲区大小 |
 | `connect_timeout_ms` | 连接后端的最长等待时间 |

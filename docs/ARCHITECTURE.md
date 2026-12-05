@@ -33,14 +33,18 @@ FluxGate 是四层代理，不解析 HTTP 等应用层协议。数据面只关�
 
 - 一个独立 epoll 实例；
 - 一个用于跨线程通知的 `eventfd`；
-- 一个受互斥锁保护的新连接队列；
+- 一个有界 SPSC 新连接队列，由 Acceptor 投递、所属 Worker 消费；
 - `fd -> ProxySession` 映射；
 - `session_id -> ProxySession` 所有权映射；
 - 一个独立事件循环线程。
 
-主线程只在入队时短暂持有队列锁。Worker 被唤醒后把共享队列整体交换到局部队列，再释放锁并创建会话，因此 DNS 以外的连接操作不会阻塞 Acceptor。
+队列在启动时预分配 `backlog × 4 + 1` 个槽位，额外一个槽位用于区分空和满。生产者和消费者分别更新各自的原子下标。写完槽位后用 release 发布写下标，消费者用 acquire 读取。取走槽位后用 release 发布读下标，生产者用 acquire 确认它可复用。每批接入任务最多处理 `max_events` 条，之后继续处理已建立会话的 I/O。 [SPSC 队列](../include/fluxgate/SpscQueue.h)
+
+`workers = auto` 参考 `std::thread::hardware_concurrency()`，再用 Linux CPU 亲和范围收窄，取值在 1–128 之间。可用显式数值按部署 CPU 配额和实测负载配置。
 
 同一会话的客户端与后端 Socket 均由同一 Worker 处理，数据面不需要给 `ProxySession` 加锁。
+
+有多个后端使用主机名时，启动线程与至多一个 `std::async` 后台任务分批解析，由 `future.get()` 汇合结果及传播异常。解析完成后再启动监听。 [后端池构造](../src/BackendPool.cpp)
 
 ## 3. 新连接建立流程
 
@@ -230,8 +234,8 @@ Worker 每秒执行一次统一扫描：
 1. 停止接收新连接；
 2. 停止健康检查；
 3. 请求全部 Worker 停止并通过 eventfd 唤醒；
-4. Worker 清理排队 fd 和活动会话；
-5. join 健康检查与 Worker；
+4. Worker 清理活动会话；
+5. 等待健康检查与 Worker 退出，再由主线程回收排队的 fd；
 6. 停止指标线程；
 7. 输出最终指标并退出。
 

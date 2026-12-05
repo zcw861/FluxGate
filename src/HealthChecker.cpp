@@ -32,10 +32,13 @@ void HealthChecker::start() {
     thread_ = std::thread(&HealthChecker::run, this);
 }
 
-// notify_all 让 wait_for 不必等完整个 intervalMs_ 才能退出。
+//在条件变量使用的锁内更新谓词，避免线程进入等待前错过停止通知。
 void HealthChecker::stop() {
-    running_.store(false);
-    condition_.notify_all();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        running_.store(false);
+    }
+    condition_.notify_one();
 }
 
 void HealthChecker::join() {

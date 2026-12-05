@@ -12,8 +12,10 @@ RESULT_DIR="${RESULT_DIR:-${ROOT_DIR}/benchmark-results/$(date +%Y%m%d-%H%M%S)}"
 PYTHON="${PYTHON:-python3}"
 AB="${AB:-ab}"
 BACKEND_MODE="${BACKEND_MODE:-auto}"
+STRESS_WORKERS="${STRESS_WORKERS:-4}"
 AB_TIMEOUT_SECONDS="${AB_TIMEOUT_SECONDS:-60}"
 BASELINE_ONLY="${BASELINE_ONLY:-0}"
+BASELINE_REQUESTS="${BASELINE_REQUESTS:-100000}"
 IDLE_TIMEOUT_SECONDS=30
 if [[ "$BASELINE_ONLY" == "1" ]]; then
     IDLE_TIMEOUT_SECONDS=180
@@ -135,7 +137,7 @@ cat >"${TMP_DIR}/stress.conf" <<EOF
 [server]
 listen_host = 127.0.0.1
 listen_port = ${LISTEN_PORT}
-workers = 4
+workers = ${STRESS_WORKERS}
 backlog = 4096
 max_events = 8192
 buffer_size = 65536
@@ -236,6 +238,7 @@ if [[ "$BASELINE_ONLY" == "1" ]]; then
     "$PYTHON" "${ROOT_DIR}/tools/baseline.py" \
         --pid "$FLUXGATE_PID" --url "http://127.0.0.1:${LISTEN_PORT}/benchmark" \
         --config "${TMP_DIR}/stress.conf" --commit "$BASELINE_COMMIT" \
+        --requests "$BASELINE_REQUESTS" --short-requests "$SHORT_REQUESTS" \
         --output "${RESULT_DIR}/baseline" --ab "$AB" --timeout "$AB_TIMEOUT_SECONDS"
     exit 0
 fi
