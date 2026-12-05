@@ -89,7 +89,7 @@ void testBackendResolutionError() {
 void testQueueOwnership() {
     fluxgate::SpscQueue<std::unique_ptr<int> > queue(2);
     std::unique_ptr<int> output;
-    require(!queue.tryPop(output), "an empty queue returned an entry");
+    require(queue.empty() && !queue.tryPop(output), "an empty queue returned an entry");
     require(queue.tryPush(std::unique_ptr<int>(new int(1))), "first entry was rejected");
     require(queue.tryPush(std::unique_ptr<int>(new int(2))), "second entry was rejected");
     std::unique_ptr<int> third(new int(3));
@@ -98,7 +98,7 @@ void testQueueOwnership() {
     require(queue.tryPush(std::move(third)) && !third, "queue did not reuse the freed slot");
     require(queue.tryPop(output) && *output == 2, "unexpected second entry");
     require(queue.tryPop(output) && *output == 3, "unexpected entry after wraparound");
-    require(!queue.tryPop(output), "queue did not become empty");
+    require(queue.empty() && !queue.tryPop(output), "queue did not become empty");
 }
 
 void testConcurrentQueue() {
@@ -174,6 +174,40 @@ void testWorkerAdmissionOwnership() {
     worker.join();
     require(::fcntl(acceptedFd, F_GETFD) == -1 && errno == EBADF, "worker left the admitted socket open");
     require(worker.activeSessions() == 0 && pool.all().front()->activeConnections() == 0, "session lease was not released");
+
+    require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) == 0,
+            "socketpair for draining failed");
+    fluxgate::UniqueFd pending(pair[0]);
+    fluxgate::UniqueFd drainingPeer(pair[1]);
+    const int pendingFd = pending.get();
+    worker.start();
+    failNextWrite = true;
+    const bool pendingQueued = worker.enqueue(std::move(pending), "test");
+    failNextWrite = false;
+    require(pendingQueued, "worker did not admit the connection before draining");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    worker.drainUntil(deadline);
+
+    require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0, "socketpair failed");
+    fluxgate::UniqueFd refused(pair[0]);
+    fluxgate::UniqueFd refusedPeer(pair[1]);
+    require(!worker.enqueue(std::move(refused), "test"), "draining worker accepted a new connection");
+    pollfd refusedReady = {refusedPeer.get(), POLLIN, 0};
+    char byte;
+    require(::poll(&refusedReady, 1, 1000) == 1 && ::recv(refusedPeer.get(), &byte, 1, MSG_DONTWAIT) == 0,
+            "draining worker leaked the rejected socket");
+
+    require(::poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN) != 0,
+            "draining worker did not open the previously queued connection");
+    fluxgate::UniqueFd drainingUpstream(::accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC));
+    require(drainingUpstream.valid(), "failed to accept the previously queued connection");
+    require(::shutdown(drainingPeer.get(), SHUT_WR) == 0 && ::shutdown(drainingUpstream.get(), SHUT_WR) == 0,
+            "failed to half-close the draining connection");
+    worker.join();
+    require(std::chrono::steady_clock::now() < deadline, "the drained worker waited for its deadline");
+    require(::fcntl(pendingFd, F_GETFD) == -1 && errno == EBADF, "worker leaked a drained descriptor");
+    require(worker.activeSessions() == 0 && pool.all().front()->activeConnections() == 0,
+            "draining worker left an open session or active lease");
 }
 
 //权重 1:2 的两个空闲节点获得 6 个租约后，期望分配为 2:4。

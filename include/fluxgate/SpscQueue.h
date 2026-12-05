@@ -42,6 +42,11 @@ public:
         return true;
     }
 
+    //由消费者查询，生产者完成发布后可用于判断排空。
+    bool empty() const noexcept {
+        return readIndex_.load(std::memory_order_relaxed) == writeIndex_.load(std::memory_order_acquire);
+    }
+
 private:
     static std::size_t slotCount(std::size_t capacity) {
         if (capacity == 0 || capacity == std::numeric_limits<std::size_t>::max()) {

@@ -25,7 +25,7 @@ namespace fluxgate {
  *
  * 每个 Worker 拥有一个线程、一个 epoll、一个 eventfd 和自己的全部 ProxySession。
  * 主线程通过 SPSC 队列投递新连接，再写 eventfd 唤醒 Worker。会话状态由所属 Worker
- * 独占。主线程负责 start、enqueue、stop 和 join。
+ * 独占。主线程负责 start、enqueue、drainUntil、stop 和 join。
  */
 class Worker : private NonCopyable {
 public:
@@ -33,11 +33,12 @@ public:
     ~Worker();
 
     void start(); //启动事件循环线程。
-    void stop();  //设置停止标志并写eventfd立即唤醒线程。
+    void drainUntil(std::chrono::steady_clock::time_point deadline); //停止接入，限时处理已接管连接。
+    void stop();  //立即停止事件循环并回收连接。
     void join();  //等待线程完整清理队列和活动会话后退出。
 
     /**
-     * @brief 接管客户端连接。队列满或 Worker 停止时关闭连接。
+     * @brief 接管客户端连接。队列满、排空或停止时关闭连接。
      * @return 是否成功入队。
      */
     bool enqueue(UniqueFd clientFd, std::string address);
@@ -62,6 +63,8 @@ private:
 
     void wake(); //通过 eventfd 通知事件循环。
     void run(); //epoll事件循环和退出清理流程。
+    Clock::time_point drainDeadline() const;
+    bool drainExpired() const;
     bool drainQueue(); //处理一批接入任务，达到批次上限时请求立即处理下一轮。
     void createSession(AcceptedClient client); //选择后端、发起连接并注册两个Socket。
     void updateInterests(RegisteredSession& entry); //根据会话状态修改 epoll 注册。
@@ -79,6 +82,8 @@ private:
     UniqueFd epollFd_;                   //本 Worker 独占的 epoll 实例。
     UniqueFd wakeFd_;                    //主线程通知新连接或停止事件的 eventfd。
     std::atomic<bool> running_;
+    std::atomic<bool> draining_;
+    Clock::time_point drainDeadline_;   //仅由主线程写一次，随后发布 draining_。
     std::thread thread_;
     SpscQueue<AcceptedClient> queue_;
     Sessions sessions_; //以会话编号索引，事件不依赖可能复用的 fd 数字。

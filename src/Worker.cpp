@@ -32,6 +32,8 @@ Worker::Worker(std::size_t index, const AppConfig& config, BackendPool& backendP
       epollFd_(::epoll_create1(EPOLL_CLOEXEC)),
       wakeFd_(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)),
       running_(false),
+      draining_(false),
+      drainDeadline_(Clock::time_point::max()),
       queue_(static_cast<std::size_t>(config.backlog) * 4U),
       activeSessions_(0),
       nextSessionId_(1),
@@ -51,10 +53,27 @@ Worker::~Worker() {
 }
 
 void Worker::start() {
-    if (running_.exchange(true)) {
+    if (thread_.joinable()) {
         return;
     }
-    thread_ = std::thread(&Worker::run, this);
+    draining_.store(false, std::memory_order_relaxed);
+    running_.store(true);
+    try {
+        thread_ = std::thread(&Worker::run, this);
+    } catch (...) {
+        running_.store(false);
+        throw;
+    }
+}
+
+void Worker::drainUntil(Clock::time_point deadline) {
+    if (!running_.load() || draining_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    //主线程先结束入队，再向 Worker 发布截止时间和此前的接入任务。
+    drainDeadline_ = deadline;
+    draining_.store(true, std::memory_order_release);
+    wake();
 }
 
 void Worker::stop() {
@@ -69,8 +88,14 @@ void Worker::join() {
     }
     //事件循环退出后由主线程回收剩余入队连接。
     AcceptedClient client;
+    std::size_t discarded = 0;
     while (queue_.tryPop(client)) {
         client.fd.reset();
+        metrics_.onRejected();
+        ++discarded;
+    }
+    if (discarded > 0) {
+        FG_LOG_INFO("worker=%zu shutdown discarded_pending=%zu", index_, discarded);
     }
 }
 
@@ -82,7 +107,7 @@ void Worker::wake() {
 
 //成功发布后队列持有 fd，唤醒结果独立于所有权转移。
 bool Worker::enqueue(UniqueFd clientFd, std::string address) {
-    if (!running_.load()) {
+    if (!running_.load() || draining_.load(std::memory_order_relaxed)) {
         return false;
     }
     AcceptedClient client = { std::move(clientFd), std::move(address) };
@@ -93,16 +118,30 @@ bool Worker::enqueue(UniqueFd clientFd, std::string address) {
     return true;
 }
 
+Worker::Clock::time_point Worker::drainDeadline() const {
+    return draining_.load(std::memory_order_acquire) ? drainDeadline_ : Clock::time_point::max();
+}
+
+bool Worker::drainExpired() const {
+    const auto deadline = drainDeadline();
+    return deadline != Clock::time_point::max() && Clock::now() >= deadline;
+}
+
 //Worker 在 I/O 就绪或最近截止时间到达时继续执行。
 void Worker::run() {
     FG_LOG_INFO("worker=%zu started", index_);
     std::vector<epoll_event> events(config_.maxEvents);
     nextSessionDeadline_ = Clock::time_point::max();
     bool moreAdmissions = false;
+    bool deadlineReached = false;
 
     while (running_.load()) {
+        const auto deadline = drainDeadline();
+        if (deadline != Clock::time_point::max() && sessions_.empty() && queue_.empty()) {
+            break;
+        }
         const int count = ::epoll_wait(epollFd_.get(), events.data(), static_cast<int>(events.size()),
-                                       moreAdmissions ? 0 : pollTimeoutUntil(nextSessionDeadline_, 1000));
+                                       moreAdmissions ? 0 : pollTimeoutUntil(std::min(nextSessionDeadline_, deadline), 1000));
         if (count < 0) {
             if (errno == EINTR) {
                 continue;
@@ -112,11 +151,18 @@ void Worker::run() {
         }
 
         const auto now = Clock::now();
+        deadlineReached = now >= drainDeadline();
+        if (deadlineReached || !running_.load()) {
+            break;
+        }
         if (now >= nextSessionDeadline_) {
             expireSessions(now);
         }
 
         for (int i = 0; i < count; ++i) {
+            if (drainExpired()) {
+                break;
+            }
             const epoll_event& event = events[static_cast<std::size_t>(i)];
             const std::uint64_t key = event.data.u64;
             if (key == 0) {
@@ -166,8 +212,11 @@ void Worker::run() {
 
     running_.store(false);
 
+    if (deadlineReached) {
+        FG_LOG_INFO("worker=%zu drain deadline reached forced_sessions=%zu", index_, sessions_.size());
+    }
     while (!sessions_.empty()) {
-        closeSession(sessions_.begin()->first, "worker stopping");
+        closeSession(sessions_.begin()->first, deadlineReached ? "drain deadline" : "worker stopping");
     }
     FG_LOG_INFO("worker=%zu stopped", index_);
 }
@@ -176,7 +225,7 @@ void Worker::run() {
 bool Worker::drainQueue() {
     AcceptedClient client;
     for (std::size_t handled = 0; handled < config_.maxEvents; ++handled) {
-        if (!running_.load() || !queue_.tryPop(client)) {
+        if (!running_.load() || drainExpired() || !queue_.tryPop(client)) {
             return false;
         }
         createSession(std::move(client));
