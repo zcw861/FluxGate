@@ -1,0 +1,80 @@
+name: Linux validation
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      capture_baseline:
+        description: Run three baseline rounds and retain the raw reports
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [g++, clang++]
+    env:
+      CXX: ${{ matrix.compiler }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build --parallel 2
+      - run: ctest --test-dir build --output-on-failure
+      - run: ./build/fluxgate -c config/fluxgate.conf --check
+      - run: bash tools/smoke_test.sh ./build/fluxgate
+
+  sanitizers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CXX: clang++
+      ASAN_OPTIONS: detect_leaks=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DFLUXGATE_ENABLE_SANITIZERS=ON
+      - run: cmake --build build-asan --parallel 2
+      - run: ctest --test-dir build-asan --output-on-failure
+      - run: ./build-asan/fluxgate -c config/fluxgate.conf --check
+      - run: bash tools/smoke_test.sh ./build-asan/fluxgate
+
+  baseline:
+    if: github.event_name == 'workflow_dispatch' && inputs.capture_baseline
+    needs: [build, sanitizers]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CXX: g++
+      BASELINE_ONLY: '1'
+      BASELINE_COMMIT: ${{ github.sha }}
+      BACKEND_MODE: nginx
+      RESULT_DIR: benchmark-results/ci-baseline
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends apache2-utils nginx
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build --parallel 2
+      - run: |
+          mkdir -p "$RESULT_DIR"
+          cp build/CMakeCache.txt build/compile_commands.json "$RESULT_DIR/"
+          bash tools/stress_test.sh ./build/fluxgate
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: fluxgate-linux-baseline
+          path: benchmark-results/ci-baseline/
+          if-no-files-found: warn

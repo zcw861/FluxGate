@@ -8,12 +8,27 @@ BINARY="${1:-$ROOT_DIR/build/fluxgate}"
 LISTEN_PORT="${FLUXGATE_SMOKE_PORT:-28080}"
 BACKEND1_PORT="${FLUXGATE_SMOKE_BACKEND1_PORT:-29001}"
 BACKEND2_PORT="${FLUXGATE_SMOKE_BACKEND2_PORT:-29002}"
-TEMP_CONFIG="$(mktemp)"
+TEMP_DIR="$(mktemp -d)"
+TEMP_CONFIG="$TEMP_DIR/fluxgate.conf"
 
-# 无论正常退出还是测试失败，都终止子进程并删除临时配置。
+# 回收本轮启动的子进程，失败时打印这一轮的日志。
 cleanup() {
-    kill "${GATEWAY_PID:-}" "${BACKEND1_PID:-}" "${BACKEND2_PID:-}" 2>/dev/null || true
-    rm -f "$TEMP_CONFIG"
+    local status=$?
+    local pid log
+    for pid in "${GATEWAY_PID:-}" "${BACKEND1_PID:-}" "${BACKEND2_PID:-}"; do
+        if [[ -n "$pid" ]]; then
+            kill "$pid" 2>/dev/null || true
+        fi
+    done
+    wait
+    if ((status != 0)); then
+        for log in "$TEMP_DIR"/*.log; do
+            printf '%s\n' "--- ${log##*/} ---" >&2
+            cat "$log" >&2
+        done
+    fi
+    rm -f "$TEMP_CONFIG" "$TEMP_DIR"/*.log
+    rmdir "$TEMP_DIR"
 }
 trap cleanup EXIT
 
@@ -49,12 +64,12 @@ weight = 2
 CONFIG
 
 # 启动两个带节点标识的本地 HTTP 后端。
-python3 -u "$ROOT_DIR/tools/demo_upstream.py" --port "$BACKEND1_PORT" --name app-1 >/tmp/fluxgate-app1.log 2>&1 &
+python3 -u "$ROOT_DIR/tools/demo_upstream.py" --port "$BACKEND1_PORT" --name app-1 >"$TEMP_DIR/app-1.log" 2>&1 &
 BACKEND1_PID=$!
-python3 -u "$ROOT_DIR/tools/demo_upstream.py" --port "$BACKEND2_PORT" --name app-2 >/tmp/fluxgate-app2.log 2>&1 &
+python3 -u "$ROOT_DIR/tools/demo_upstream.py" --port "$BACKEND2_PORT" --name app-2 >"$TEMP_DIR/app-2.log" 2>&1 &
 BACKEND2_PID=$!
 # 启动被测 FluxGate，并将日志写入 /tmp 供失败时诊断。
-"$BINARY" -c "$TEMP_CONFIG" >/tmp/fluxgate.log 2>&1 &
+"$BINARY" -c "$TEMP_CONFIG" >"$TEMP_DIR/fluxgate.log" 2>&1 &
 GATEWAY_PID=$!
 
 # 轮询网关直到首次请求成功，避免固定 sleep 带来的机器差异。
@@ -69,13 +84,12 @@ done
 
 if [[ -z "$response" ]]; then
     echo "gateway did not become ready" >&2
-    cat /tmp/fluxgate.log >&2 || true
     exit 1
 fi
 
 # 连续请求用于观察两个后端均能被调度。
 for _ in $(seq 1 5); do
-    curl --fail --silent --show-error "http://127.0.0.1:$LISTEN_PORT/demo"
+    curl --fail --silent --show-error --max-time 1 "http://127.0.0.1:$LISTEN_PORT/demo"
     echo
 done
 
@@ -97,8 +111,17 @@ done
 
 if [[ "$failover_response" != *'"backend": "app-2"'* ]]; then
     echo "backend failover test failed" >&2
-    cat /tmp/fluxgate.log >&2 || true
     exit 1
+fi
+
+# 等待网关退出，检查清理阶段的退出码，包括 LeakSanitizer 报告。
+kill -TERM "$GATEWAY_PID"
+gateway_status=0
+wait "$GATEWAY_PID" || gateway_status=$?
+GATEWAY_PID=""
+if ((gateway_status != 0)); then
+    printf 'gateway exited with status %s\n' "$gateway_status" >&2
+    exit "$gateway_status"
 fi
 
 echo "smoke test passed"

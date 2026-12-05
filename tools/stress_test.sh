@@ -13,6 +13,11 @@ PYTHON="${PYTHON:-python3}"
 AB="${AB:-ab}"
 BACKEND_MODE="${BACKEND_MODE:-auto}"
 AB_TIMEOUT_SECONDS="${AB_TIMEOUT_SECONDS:-60}"
+BASELINE_ONLY="${BASELINE_ONLY:-0}"
+IDLE_TIMEOUT_SECONDS=30
+if [[ "$BASELINE_ONLY" == "1" ]]; then
+    IDLE_TIMEOUT_SECONDS=180
+fi
 BACKEND_DRIVER=""
 DIRECT_REQUESTS="${DIRECT_REQUESTS:-30000}"
 PROXY_C50_REQUESTS="${PROXY_C50_REQUESTS:-30000}"
@@ -135,7 +140,7 @@ backlog = 4096
 max_events = 8192
 buffer_size = 65536
 connect_timeout_ms = 1000
-idle_timeout_seconds = 30
+idle_timeout_seconds = ${IDLE_TIMEOUT_SECONDS}
 stats_interval_seconds = 60
 log_level = warn
 
@@ -173,7 +178,7 @@ http {
     server {
         listen 127.0.0.1:${port} backlog=8192;
         default_type application/json;
-        keepalive_timeout 30s;
+        keepalive_timeout ${IDLE_TIMEOUT_SECONDS}s;
         location / {
             return 200 '{"backend":"${name}","path":"\$uri"}';
         }
@@ -219,6 +224,21 @@ FLUXGATE_PID=$!
 PIDS+=("$FLUXGATE_PID")
 wait_port 127.0.0.1 "$LISTEN_PORT"
 sleep 1
+
+if [[ "$BASELINE_ONLY" == "1" ]]; then
+    BASELINE_COMMIT="${BASELINE_COMMIT:-$(git -C "$ROOT_DIR" rev-parse HEAD)}"
+    if [[ "$BACKEND_DRIVER" == "nginx" ]]; then
+        nginx -V >"${RESULT_DIR}/backend-version.txt" 2>&1
+        cp "${TMP_DIR}/app-1/nginx.conf" "${RESULT_DIR}/nginx-app-1.conf"
+        cp "${TMP_DIR}/app-2/nginx.conf" "${RESULT_DIR}/nginx-app-2.conf"
+    fi
+    "$AB" -V >"${RESULT_DIR}/load-tool-version.txt" 2>&1
+    "$PYTHON" "${ROOT_DIR}/tools/baseline.py" \
+        --pid "$FLUXGATE_PID" --url "http://127.0.0.1:${LISTEN_PORT}/benchmark" \
+        --config "${TMP_DIR}/stress.conf" --commit "$BASELINE_COMMIT" \
+        --output "${RESULT_DIR}/baseline" --ab "$AB" --timeout "$AB_TIMEOUT_SECONDS"
+    exit 0
+fi
 
 # 预热，避免首次连接和页缓存影响正式结果。
 "$AB" -r -s 10 -k -n 1000 -c 20 "http://127.0.0.1:${LISTEN_PORT}/warmup" >/dev/null 2>&1
