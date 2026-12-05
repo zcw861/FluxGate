@@ -66,4 +66,12 @@ if(FLUXGATE_BUILD_TESTS)
     target_compile_definitions(fluxgate_tests PRIVATE FLUXGATE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     fluxgate_set_warnings(fluxgate_tests)
     add_test(NAME fluxgate_tests COMMAND fluxgate_tests)
+
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME fluxgate_lifecycle
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/connection_lifecycle.py"
+                    "$<TARGET_FILE:fluxgate>")
+        set_tests_properties(fluxgate_lifecycle PROPERTIES TIMEOUT 45)
+    endif()
 endif()

@@ -26,6 +26,7 @@ public:
     std::size_t writableBytes() const { return storage_.size() - writeIndex_; }
 
     bool empty() const { return readableBytes() == 0; }
+    bool full() const { return readableBytes() == storage_.size(); }
 
     /** @brief 返回待发送数据起始地址，供 send() 使用。 */
     const char* readData() const { return &storage_[readIndex_]; }

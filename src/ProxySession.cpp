@@ -9,6 +9,17 @@
 #include "fluxgate/Logger.h"
 
 namespace fluxgate {
+namespace {
+
+bool shutdownWrite(int fd) {
+    int result;
+    do {
+        result = ::shutdown(fd, SHUT_WR);
+    } while (result < 0 && errno == EINTR);
+    return result == 0;
+}
+
+}
 
 //接管两个Socket和后端租约，并为双向转发各创建一个固定容量缓冲区。
 ProxySession::ProxySession(std::uint64_t id,
@@ -76,20 +87,18 @@ bool ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& metrics) {
         return false;
     }
 
-    const bool peerHangup = (events & (EPOLLRDHUP | EPOLLHUP)) != 0U;
-
     if (fd == clientFd_.get()) {
-        if (!clientReadClosed_ && (events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0U) {
+        if (!clientReadClosed_ && !clientToUpstream_.full() && (events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0U) {
             const IoResult result = readInto(clientFd_.get(), clientToUpstream_, metrics, true);
             if (result == IoResult::Error) {
                 closing_ = true;
                 return false;
             }
-            if (result == IoResult::Closed || (peerHangup && result == IoResult::WouldBlock)) {
+            if (result == IoResult::Closed) {
                 clientReadClosed_ = true;
             }
         }
-        if ((events & EPOLLOUT) != 0U && !upstreamToClient_.empty()) {
+        if ((events & (EPOLLOUT | EPOLLHUP)) != 0U && !upstreamToClient_.empty()) {
             const IoResult result = writeFrom(clientFd_.get(), upstreamToClient_);
             if (result == IoResult::Error || result == IoResult::Closed) {
                 closing_ = true;
@@ -97,17 +106,17 @@ bool ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& metrics) {
             }
         }
     } else if (fd == upstreamFd_.get()) {
-        if (!upstreamReadClosed_ && (events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0U) {
+        if (!upstreamReadClosed_ && !upstreamToClient_.full() && (events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0U) {
             const IoResult result = readInto(upstreamFd_.get(), upstreamToClient_, metrics, false);
             if (result == IoResult::Error) {
                 closing_ = true;
                 return false;
             }
-            if (result == IoResult::Closed || (peerHangup && result == IoResult::WouldBlock)) {
+            if (result == IoResult::Closed) {
                 upstreamReadClosed_ = true;
             }
         }
-        if ((events & EPOLLOUT) != 0U && !clientToUpstream_.empty()) {
+        if ((events & (EPOLLOUT | EPOLLHUP)) != 0U && !clientToUpstream_.empty()) {
             const IoResult result = writeFrom(upstreamFd_.get(), clientToUpstream_);
             if (result == IoResult::Error || result == IoResult::Closed) {
                 closing_ = true;
@@ -119,8 +128,7 @@ bool ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& metrics) {
         return false;
     }
 
-    updateHalfClose();
-    if (completed()) {
+    if (!updateHalfClose() || completed()) {
         closing_ = true;
         return false;
     }
@@ -129,9 +137,9 @@ bool ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& metrics) {
 
 //只有来源缓冲区还有空间时才继续读客户端；有响应待发送时才关注EPOLLOUT。
 std::uint32_t ProxySession::clientEvents() const {
-    std::uint32_t events = EPOLLRDHUP;
-    if (!clientReadClosed_ && clientToUpstream_.writableBytes() > 0U) {
-        events |= EPOLLIN;
+    std::uint32_t events = 0;
+    if (!clientReadClosed_ && !clientToUpstream_.full()) {
+        events |= EPOLLIN | EPOLLRDHUP;
     }
     if (!upstreamToClient_.empty()) {
         events |= EPOLLOUT;
@@ -141,13 +149,12 @@ std::uint32_t ProxySession::clientEvents() const {
 
 //连接阶段只等待EPOLLOUT；连接完成后按双向缓冲区状态动态启停读写事件。
 std::uint32_t ProxySession::upstreamEvents() const {
-    std::uint32_t events = EPOLLRDHUP;
     if (upstreamConnecting_) {
-        events |= EPOLLOUT;
-        return events;
+        return EPOLLOUT;
     }
-    if (!upstreamReadClosed_ && upstreamToClient_.writableBytes() > 0U) {
-        events |= EPOLLIN;
+    std::uint32_t events = 0;
+    if (!upstreamReadClosed_ && !upstreamToClient_.full()) {
+        events |= EPOLLIN | EPOLLRDHUP;
     }
     if (!clientToUpstream_.empty()) {
         events |= EPOLLOUT;
@@ -247,20 +254,24 @@ ProxySession::IoResult ProxySession::writeFrom(int fd, ByteBuffer& buffer) {
 }
 
 //一侧读EOF后先排空该方向缓存，再关闭目标侧写方向，保证已接收数据不丢失。
-void ProxySession::updateHalfClose() {
+bool ProxySession::updateHalfClose() {
     if (clientReadClosed_ && clientToUpstream_.empty() && !upstreamWriteShutdown_ && !upstreamConnecting_) {
-        ::shutdown(upstreamFd_.get(), SHUT_WR);
+        if (!shutdownWrite(upstreamFd_.get())) {
+            return false;
+        }
         upstreamWriteShutdown_ = true;
     }
     if (upstreamReadClosed_ && upstreamToClient_.empty() && !clientWriteShutdown_) {
-        ::shutdown(clientFd_.get(), SHUT_WR);
+        if (!shutdownWrite(clientFd_.get())) {
+            return false;
+        }
         clientWriteShutdown_ = true;
     }
+    return true;
 }
 
 bool ProxySession::completed() const {
-    //后端已经结束响应且待发送数据已清空时，继续保留客户端连接已无意义。
-    return upstreamReadClosed_ && upstreamToClient_.empty();
+    return clientWriteShutdown_ && upstreamWriteShutdown_;
 }
 
 void ProxySession::touch() {

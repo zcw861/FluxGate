@@ -1,0 +1,146 @@
+"""Exercise the gateway with two real TCP endpoints on loopback."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import hashlib
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+
+ADDRESS = "127.0.0.1"
+IO_TIMEOUT = 5
+REQUEST = bytes(range(251)) * 4096
+RESPONSE = bytes(range(250, -1, -1)) * 3072
+
+
+def wait_until(check, message, timeout=IO_TIMEOUT):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if check():
+            return
+        time.sleep(0.01)
+    raise AssertionError(message)
+
+
+@contextmanager
+def gateway(binary, **server_settings):
+    with tempfile.TemporaryDirectory(prefix="fluxgate-lifecycle-") as directory:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as backend:
+            backend.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+            backend.bind((ADDRESS, 0))
+            backend.listen()
+            backend.settimeout(IO_TIMEOUT)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as port_reservation:
+                port_reservation.bind((ADDRESS, 0))
+                port = port_reservation.getsockname()[1]
+
+            settings = dict(
+                listen_host=ADDRESS,
+                listen_port=port,
+                workers=2,
+                backlog=16,
+                buffer_size=4096,
+                idle_timeout_seconds=30,
+                stats_interval_seconds=0,
+                log_level="debug",
+            )
+            settings.update(server_settings)
+            config = Path(directory, "gateway.conf")
+            config.write_text(
+                "[server]\n"
+                + "\n".join(f"{key} = {value}" for key, value in settings.items())
+                + "\n[health_check]\ninterval_ms = 60000\ntimeout_ms = 100\n"
+                + f"\n[backend test]\nhost = {ADDRESS}\nport = {backend.getsockname()[1]}\n",
+                encoding="utf-8",
+            )
+            log = Path(directory, "gateway.log")
+            with log.open("wb") as output:
+                process = subprocess.Popen(
+                    [binary, "-c", str(config)],
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                )
+                try:
+                    wait_until(
+                        lambda: "FluxGate listening" in log.read_text(encoding="utf-8"),
+                        "gateway did not start listening",
+                    )
+                    # The initial probe is the only backend connection before the test connects.
+                    probe, _ = backend.accept()
+                    probe.close()
+                    yield process, backend, port, log
+                except BaseException:
+                    print(log.read_text(encoding="utf-8"), file=sys.stderr)
+                    raise
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
+                    try:
+                        process.wait(timeout=IO_TIMEOUT + 1)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+                        raise
+                assert process.returncode == 0, log.read_text(encoding="utf-8")
+
+
+@contextmanager
+def connection(backend, port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+        client.settimeout(IO_TIMEOUT)
+        client.connect((ADDRESS, port))
+        upstream, _ = backend.accept()
+        with upstream:
+            upstream.settimeout(IO_TIMEOUT)
+            for peer in (client, upstream):
+                peer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+                peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            yield client, upstream
+
+
+def transfer_and_half_close(sender, receiver, payload):
+    def send():
+        sender.sendall(payload)
+        sender.shutdown(socket.SHUT_WR)
+
+    with ThreadPoolExecutor(max_workers=1) as threads:
+        sending = threads.submit(send)
+        # Delay the reader so the fixed-size proxy buffers encounter backpressure.
+        time.sleep(0.025)
+        received = 0
+        digest = hashlib.sha256()
+        while True:
+            data = receiver.recv(4096)
+            if not data:
+                break
+            received += len(data)
+            assert received <= len(payload), "proxy sent more bytes than expected"
+            digest.update(data)
+        assert received == len(payload), f"expected {len(payload)} bytes, received {received}"
+        assert digest.digest() == hashlib.sha256(payload).digest(), "stream bytes or order changed"
+        sending.result(timeout=IO_TIMEOUT)
+
+
+def test_client_half_close(binary):
+    with gateway(binary) as (_, backend, port, _):
+        with connection(backend, port) as (client, upstream):
+            transfer_and_half_close(client, upstream, REQUEST)
+            transfer_and_half_close(upstream, client, RESPONSE)
+
+
+def test_backend_half_close(binary):
+    with gateway(binary) as (_, backend, port, _):
+        with connection(backend, port) as (client, upstream):
+            transfer_and_half_close(upstream, client, RESPONSE)
+            transfer_and_half_close(client, upstream, REQUEST)
+
+
+if __name__ == "__main__":
+    for test in (test_client_half_close, test_backend_half_close):
+        test(sys.argv[1])
+        print(f"{test.__name__} passed", flush=True)

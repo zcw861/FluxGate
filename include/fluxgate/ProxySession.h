@@ -74,8 +74,8 @@ private:
     bool finishUpstreamConnect(Metrics& metrics); // 用 SO_ERROR 确认 EINPROGRESS 连接结果。
     IoResult readInto(int fd, ByteBuffer& buffer, Metrics& metrics, bool clientSide);
     IoResult writeFrom(int fd, ByteBuffer& buffer);
-    void updateHalfClose(); //在一侧读 EOF 且缓存排空后，关闭另一侧写方向。
-    bool completed() const; //判断响应已结束且无待发送数据。
+    bool updateHalfClose(); //在一侧读 EOF 且缓存排空后，关闭另一侧写方向。
+    bool completed() const; //判断双向数据均已送出，且双方都收到写方向结束。
     void touch();           //更新最近一次成功I/O时间。
 
     std::uint64_t id_;                 //Worker 内唯一会话编号，用于日志和映射索引。
