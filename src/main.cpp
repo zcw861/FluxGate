@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include <utility>
 #include <vector>
+#include "fluxgate/AdmissionBackoff.h"
 #include "fluxgate/BackendPool.h"
 #include "fluxgate/Config.h"
 #include "fluxgate/ConnectionBudget.h"
@@ -214,6 +215,7 @@ int main(int argc, char* argv[]) {
         fluxgate::UniqueFd listenFd(fluxgate::createListenSocket(config.listenHost, config.listenPort, config.backlog));
         fluxgate::Metrics metrics;
         fluxgate::ConnectionBudget budget(config.maxConnections);
+        fluxgate::AdmissionBackoff backoff;
         fluxgate::HealthChecker healthChecker(backendPool,
                                                  config.healthCheckIntervalMs,
                                                  config.healthCheckTimeoutMs,
@@ -223,7 +225,8 @@ int main(int argc, char* argv[]) {
         std::vector<std::unique_ptr<fluxgate::Worker> > workers;
         workers.reserve(config.workers);
         for (std::size_t i = 0; i < config.workers; ++i) {
-            workers.push_back(std::unique_ptr<fluxgate::Worker>(new fluxgate::Worker(i, config, backendPool, metrics)));
+            workers.push_back(std::unique_ptr<fluxgate::Worker>(
+                new fluxgate::Worker(i, config, backendPool, metrics, backoff)));
             workers.back()->start();
         }
         healthChecker.start();
@@ -239,7 +242,9 @@ int main(int argc, char* argv[]) {
         ClientDispatcher dispatcher(workers, acceptedPerPoll);
 
         for (;;) {
-            const int ready = ::poll(descriptors, 2, -1);
+            const int retryInMs = fluxgate::pollTimeoutUntil(backoff.deadline(), 100);
+            descriptors[1].fd = retryInMs > 0 ? -1 : listenFd.get();
+            const int ready = ::poll(descriptors, 2, retryInMs > 0 ? retryInMs : -1);
             if (ready < 0) {
                 if (errno == EINTR) {
                     continue;
@@ -257,20 +262,28 @@ int main(int argc, char* argv[]) {
             }
 
             //每批接入后重新检查信号，持续有新连接时也能进入排空。
-            for (std::size_t accepted = 0; accepted < acceptedPerPoll; ++accepted) {
+            for (std::size_t accepted = 0; accepted < acceptedPerPoll && !backoff.active(); ++accepted) {
                 sockaddr_storage address;
                 std::memset(&address, 0, sizeof(address));
                 socklen_t length = sizeof(address);
                 fluxgate::UniqueFd clientFd(::accept4(listenFd.get(), reinterpret_cast<sockaddr*>(&address), &length,
                                                       SOCK_NONBLOCK | SOCK_CLOEXEC));
                 if (!clientFd.valid()) {
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    const int error = errno;
+                    if (error == EAGAIN || error == EWOULDBLOCK) {
                         break;
                     }
-                    if (errno == EINTR) {
+                    if (error == EINTR) {
                         continue;
                     }
-                    FG_LOG_WARN("accept4 failed: %s", std::strerror(errno));
+                    if (fluxgate::isSocketResourceError(error)) {
+                        metrics.onAcceptResourceExhaustion();
+                        if (backoff.pause()) {
+                            FG_LOG_WARN("accept4 resource exhaustion: %s", std::strerror(error));
+                        }
+                    } else {
+                        FG_LOG_WARN("accept4 failed: %s", std::strerror(error));
+                    }
                     break;
                 }
 

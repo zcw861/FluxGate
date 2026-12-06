@@ -10,6 +10,7 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include "fluxgate/AdmissionBackoff.h"
 #include "fluxgate/BackendPool.h"
 #include "fluxgate/Config.h"
 #include "fluxgate/Metrics.h"
@@ -28,7 +29,8 @@ namespace fluxgate {
  */
 class Worker : private NonCopyable {
 public:
-    Worker(std::size_t index, const AppConfig& config, BackendPool& backendPool, Metrics& metrics);
+    Worker(std::size_t index, const AppConfig& config, BackendPool& backendPool, Metrics& metrics,
+           AdmissionBackoff& backoff);
     ~Worker();
 
     void start(); //启动事件循环线程。
@@ -69,6 +71,7 @@ private:
     AppConfig config_;                   //Worker 使用的配置快照，运行期间不修改。
     BackendPool& backendPool_;           //全局后端池，仅新建会话时执行短临界区选择。
     Metrics& metrics_;                   //全局原子指标。
+    AdmissionBackoff& backoff_;          //本地资源耗尽时暂停接入。
     UniqueFd epollFd_;                   //本 Worker 独占的 epoll 实例。
     UniqueFd wakeFd_;                    //主线程通知新连接或停止事件的 eventfd。
     std::atomic<bool> running_;

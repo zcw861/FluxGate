@@ -38,8 +38,13 @@ ResolvedEndpoint resolveTcpEndpoint(const std::string& host, std::uint16_t port)
 /** @brief 发起非阻塞后端连接；立即成功或 EINPROGRESS 都视为正常结果。 */
 ConnectResult connectNonBlocking(const ResolvedEndpoint& endpoint);
 
+bool isSocketResourceError(int error) noexcept;
+bool isConnectResourceError(int error) noexcept;
+
+enum class ProbeResult { Reachable, Unreachable, LocalResourceExhaustion };
+
 /** @brief 等待非阻塞连接完成，直到超时或取消描述符变为可读。 */
-bool waitForConnect(const ResolvedEndpoint& endpoint, int timeoutMs, int cancelFd = -1);
+ProbeResult waitForConnect(const ResolvedEndpoint& endpoint, int timeoutMs, int cancelFd = -1);
 
 /** @brief 将 accept 得到的客户端 sockaddr 转换为 ip:port 文本。 */
 std::string peerAddress(const sockaddr_storage& address);

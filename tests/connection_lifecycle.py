@@ -6,6 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import resource
 import signal
 import socket
 import subprocess
@@ -204,6 +205,42 @@ def test_connection_budget_recovery(binary):
         print("2 live slots, 8 budget rejections, existing traffic and new admission verified", flush=True)
 
 
+def test_fd_exhaustion_backoff(binary):
+    with gateway(binary) as (process, backend, port, log):
+        with connection(backend, port) as (survivor, upstream):
+            # Keep the standard descriptors occupied and disallow opening any new fd.
+            previous = resource.prlimit(process.pid, resource.RLIMIT_NOFILE)
+            started = time.monotonic()
+            resource.prlimit(process.pid, resource.RLIMIT_NOFILE, (3, previous[1]))
+            try:
+                with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as waiting:
+                    wait_until(lambda: "accept4 resource exhaustion" in log.read_text(encoding="utf-8"),
+                               "exhausted listener did not enter backoff")
+                    survivor.sendall(b"s")
+                    assert upstream.recv(1) == b"s", "fd exhaustion interrupted an established connection"
+                    time.sleep(0.32)
+                    elapsed = time.monotonic() - started
+                    resource.prlimit(process.pid, resource.RLIMIT_NOFILE, previous)
+                    accepted, _ = backend.accept()
+                    with accepted:
+                        accepted.settimeout(IO_TIMEOUT)
+                        waiting.sendall(b"a")
+                        assert accepted.recv(1) == b"a", "listener did not resume after restoring fd capacity"
+            finally:
+                resource.prlimit(process.pid, resource.RLIMIT_NOFILE, previous)
+
+        process.terminate()
+        assert process.wait(timeout=IO_TIMEOUT) == 0
+        output = log.read_text(encoding="utf-8")
+        final = re.search(r"final metrics .*?accept_resource_exhaustion=(\d+)", output)
+        assert final, output
+        attempts = int(final.group(1))
+        assert 1 <= attempts <= int(elapsed / 0.1) + 2, output
+        assert "connections_in_use=0" in output, output
+        print(f"fd exhaustion: {attempts} failed accept calls over {elapsed:.3f} s, traffic and recovery verified",
+              flush=True)
+
+
 def test_connect_timeout(binary):
     with gateway(binary, backend_backlog=0, connect_timeout_ms=200, max_connections=1) as (process, backend, port, log):
         # Keep the loopback listener's single pending connection in its accept queue.
@@ -350,7 +387,8 @@ def test_shutdown_deadline(binary):
 
 if __name__ == "__main__":
     for test in (test_client_half_close, test_backend_half_close, test_simultaneous_half_close,
-                 test_fd_reuse, test_connection_budget_recovery, test_worker_dispatch_under_idle_skew,
+                 test_fd_reuse, test_connection_budget_recovery, test_fd_exhaustion_backoff,
+                 test_worker_dispatch_under_idle_skew,
                  test_connect_timeout, test_idle_timeout, test_stop_with_pending_probe,
                  test_graceful_shutdown, test_shutdown_deadline):
         test(sys.argv[1])

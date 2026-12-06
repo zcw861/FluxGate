@@ -15,6 +15,8 @@ enum class RejectReason {
     SocketSetup,
     NoHealthyBackend,
     Connect,
+    ResourceExhaustion,
+    ResourceBackoff,
     SessionSetup,
     Shutdown,
     Count
@@ -34,6 +36,7 @@ public:
     void onClosed();                            //一个代理会话完成或失败后被清理。
     void onRejected(RejectReason reason);       //记录每条拒绝连接的唯一原因。
     void onConnectFailure();                    //业务连接后端失败或超时。
+    void onAcceptResourceExhaustion();          //accept 未获得 fd，单独统计。
     void addClientToBackend(std::size_t bytes); //累计客户端到后端方向读取的字节。
     void addBackendToClient(std::size_t bytes); //累计后端到客户端方向读取的字节。
 
@@ -45,6 +48,7 @@ private:
     std::atomic<std::uint64_t> active_;
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(RejectReason::Count)> rejectedByReason_;
     std::atomic<std::uint64_t> connectFailures_;
+    std::atomic<std::uint64_t> acceptResourceExhaustion_;
     std::atomic<std::uint64_t> clientToBackendBytes_;
     std::atomic<std::uint64_t> backendToClientBytes_;
 };

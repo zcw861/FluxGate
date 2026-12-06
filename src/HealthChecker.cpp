@@ -90,10 +90,14 @@ void HealthChecker::checkOnce() {
     for (std::size_t i = 0; i < backends.size() && running_.load(); ++i) {
         const std::shared_ptr<Backend>& backend = backends[i];
         ProbeState& state = probeStates_[backend.get()];
-        const bool reachable = waitForConnect(backend->endpoint(), timeoutMs_, cancelFd_.get());
+        const auto result = waitForConnect(backend->endpoint(), timeoutMs_, cancelFd_.get());
         if (!running_.load()) {
             return;
         }
+        if (result == ProbeResult::LocalResourceExhaustion) {
+            continue;
+        }
+        const bool reachable = result == ProbeResult::Reachable;
         const bool previous = backend->healthy();
 
         if (reachable) {

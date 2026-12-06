@@ -7,7 +7,8 @@ namespace fluxgate {
 namespace {
 
 constexpr const char* rejectReasons[] = {
-    "budget", "pending_queue", "socket_setup", "no_healthy_backend", "connect", "session_setup", "shutdown"
+    "budget", "pending_queue", "socket_setup", "no_healthy_backend", "connect",
+    "resource_exhaustion", "resource_backoff", "session_setup", "shutdown"
 };
 static_assert(sizeof(rejectReasons) / sizeof(rejectReasons[0]) == static_cast<std::size_t>(RejectReason::Count),
               "every rejection reason must have a name");
@@ -18,6 +19,7 @@ Metrics::Metrics()
     : accepted_(0),
       active_(0),
       connectFailures_(0),
+      acceptResourceExhaustion_(0),
       clientToBackendBytes_(0),
       backendToClientBytes_(0) {
     for (auto& counter : rejectedByReason_) {
@@ -36,6 +38,7 @@ void Metrics::onRejected(RejectReason reason) {
     rejectedByReason_[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
 }
 void Metrics::onConnectFailure() { connectFailures_.fetch_add(1); }
+void Metrics::onAcceptResourceExhaustion() { acceptResourceExhaustion_.fetch_add(1, std::memory_order_relaxed); }
 void Metrics::addClientToBackend(std::size_t bytes) { clientToBackendBytes_.fetch_add(bytes); }
 void Metrics::addBackendToClient(std::size_t bytes) { backendToClientBytes_.fetch_add(bytes); }
 
@@ -52,6 +55,7 @@ std::string Metrics::snapshot() const {
            << " active=" << active_.load()
            << " rejected=" << rejected
            << " connect_failures=" << connectFailures_.load()
+           << " accept_resource_exhaustion=" << acceptResourceExhaustion_.load(std::memory_order_relaxed)
            << " c2b_bytes=" << clientToBackendBytes_.load()
            << " b2c_bytes=" << backendToClientBytes_.load();
     for (std::size_t index = 0; index < reasons.size(); ++index) {

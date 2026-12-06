@@ -6,6 +6,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <system_error>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
@@ -24,11 +25,13 @@ std::runtime_error epollError(const std::string& action) {
 }
 
 //每个Worker 创建独立epoll和eventfd，避免多个线程并发操作同一个事件循环。
-Worker::Worker(std::size_t index, const AppConfig& config, BackendPool& backendPool, Metrics& metrics)
+Worker::Worker(std::size_t index, const AppConfig& config, BackendPool& backendPool, Metrics& metrics,
+               AdmissionBackoff& backoff)
     : index_(index),
       config_(config),
       backendPool_(backendPool),
       metrics_(metrics),
+      backoff_(backoff),
       epollFd_(::epoll_create1(EPOLL_CLOEXEC)),
       wakeFd_(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)),
       running_(false),
@@ -222,6 +225,10 @@ bool Worker::drainQueue() {
 
 //会话构造、索引和 epoll 注册使用同一条异常回收路径。
 void Worker::createSession(ClientConnection client) {
+    if (backoff_.active()) {
+        metrics_.onRejected(RejectReason::ResourceBackoff);
+        return;
+    }
     BackendLease backend = backendPool_.acquire();
     if (!backend.valid()) {
         FG_LOG_WARN("worker=%zu rejected client=%s because no backend is healthy", index_, client.address.c_str());
@@ -233,12 +240,18 @@ void Worker::createSession(ClientConnection client) {
     try {
         result = connectNonBlocking(backend->endpoint());
     } catch (const std::exception& error) {
-        // 业务连接失败只计入指标，不直接修改后端健康状态。
-        // 后端摘除由主动健康检查负责，防止瞬时资源压力导致整个节点被误判为故障。
-        backend->recordConnectFailure();
         metrics_.onConnectFailure();
-        metrics_.onRejected(RejectReason::Connect);
-        FG_LOG_WARN("worker=%zu backend=%s connect failed: %s", index_, backend->name().c_str(), error.what());
+        const auto* systemError = dynamic_cast<const std::system_error*>(&error);
+        if (systemError && isConnectResourceError(systemError->code().value())) {
+            metrics_.onRejected(RejectReason::ResourceExhaustion);
+            if (backoff_.pause()) {
+                FG_LOG_WARN("worker=%zu upstream resource exhaustion: %s", index_, error.what());
+            }
+        } else {
+            backend->recordConnectFailure();
+            metrics_.onRejected(RejectReason::Connect);
+            FG_LOG_WARN("worker=%zu backend=%s connect failed: %s", index_, backend->name().c_str(), error.what());
+        }
         return;
     }
 

@@ -167,8 +167,9 @@ void testWorkerAdmissionOwnership() {
     fluxgate::BackendPool pool({{"test", "127.0.0.1", ntohs(address.sin_port), 1U}});
     fluxgate::Metrics metrics;
     fluxgate::ConnectionBudget budget(2);
+    fluxgate::AdmissionBackoff backoff;
     fluxgate::AppConfig config;
-    fluxgate::Worker worker(0, config, pool, metrics);
+    fluxgate::Worker worker(0, config, pool, metrics, backoff);
 
     int pair[2];
     require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) == 0,

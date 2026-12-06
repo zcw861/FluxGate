@@ -7,8 +7,10 @@
 #include <cstring>
 #include <netdb.h>
 #include <netinet/tcp.h>
+#include <new>
 #include <poll.h>
 #include <stdexcept>
+#include <system_error>
 #include <unistd.h>
 #include "fluxgate/UniqueFd.h"
 
@@ -16,8 +18,8 @@ namespace fluxgate {
 namespace {
 
 //将当前 errno 转换为包含上下文的异常信息。
-std::runtime_error systemError(const std::string& action) {
-    return std::runtime_error(action + ": " + std::strerror(errno));
+std::system_error systemError(const char* action) {
+    return std::system_error(errno, std::generic_category(), action);
 }
 
 //允许服务重启后快速重新绑定仍处于 TIME_WAIT 影响下的监听地址。
@@ -139,17 +141,27 @@ ConnectResult connectNonBlocking(const ResolvedEndpoint& endpoint) {
         ConnectResult result = { socketFd.release(), true };
         return result;
     }
-    throw systemError("connect to " + endpoint.text + " failed");
+    const int error = errno;
+    throw std::system_error(error, std::generic_category(), "connect to " + endpoint.text + " failed");
+}
+
+bool isSocketResourceError(int error) noexcept {
+    return error == EMFILE || error == ENFILE || error == ENOBUFS || error == ENOMEM;
+}
+
+bool isConnectResourceError(int error) noexcept {
+    //未显式 bind 的业务连接在无法分配本地临时端口时返回 EADDRNOTAVAIL。
+    return isSocketResourceError(error) || error == EADDRNOTAVAIL || error == EADDRINUSE;
 }
 
 //健康检查不进入Worker epoll，使用poll + SO_ERROR在限定时间内确认连通性。
-bool waitForConnect(const ResolvedEndpoint& endpoint, int timeoutMs, int cancelFd) {
+ProbeResult waitForConnect(const ResolvedEndpoint& endpoint, int timeoutMs, int cancelFd) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     try {
         ConnectResult result = connectNonBlocking(endpoint);
         UniqueFd socketFd(result.fd);
         if (!result.connecting) {
-            return true;
+            return ProbeResult::Reachable;
         }
 
         pollfd descriptors[] = {{socketFd.get(), POLLOUT, 0}, {cancelFd, POLLIN, 0}};
@@ -159,15 +171,27 @@ bool waitForConnect(const ResolvedEndpoint& endpoint, int timeoutMs, int cancelF
             pollResult = ::poll(descriptors, 2, pollTimeoutUntil(deadline, timeoutMs));
         } while (pollResult < 0 && errno == EINTR);
 
+        if (pollResult < 0 && isSocketResourceError(errno)) {
+            return ProbeResult::LocalResourceExhaustion;
+        }
         if (pollResult <= 0 || descriptors[1].revents != 0) {
-            return false;
+            return ProbeResult::Unreachable;
         }
 
         int error = 0;
         socklen_t length = sizeof(error);
-        return ::getsockopt(socketFd.get(), SOL_SOCKET, SO_ERROR, &error, &length) == 0 && error == 0;
-    } catch (const std::exception&) {
-        return false;
+        if (::getsockopt(socketFd.get(), SOL_SOCKET, SO_ERROR, &error, &length) < 0) {
+            error = errno;
+        }
+        if (error == 0) {
+            return ProbeResult::Reachable;
+        }
+        return isConnectResourceError(error) ? ProbeResult::LocalResourceExhaustion : ProbeResult::Unreachable;
+    } catch (const std::system_error& error) {
+        return isConnectResourceError(error.code().value()) ? ProbeResult::LocalResourceExhaustion
+                                                           : ProbeResult::Unreachable;
+    } catch (const std::bad_alloc&) {
+        return ProbeResult::LocalResourceExhaustion;
     }
 }
 
