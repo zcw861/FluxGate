@@ -41,7 +41,6 @@ ProxySession::ProxySession(std::uint64_t id,
       upstreamReadClosed_(false),
       clientWriteShutdown_(false),
       upstreamWriteShutdown_(false),
-      closing_(false),
       clientAddress_(std::move(clientAddress)),
       createdAt_(std::chrono::steady_clock::now()),
       lastActivity_(createdAt_) {
@@ -52,11 +51,10 @@ ProxySession::ProxySession(std::uint64_t id,
 
 ProxySession::~ProxySession() {}
 
-//一个入口统一处理客户端和后端事件。返回 false 时不立即析构，由 Worker 批次结束后延迟删除。
+//统一处理两个端点的事件，由持有会话所有权的 Worker 回收完成或出错的连接。
 bool ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& metrics) {
     const bool clientSide = fd == clientFd_.get();
-    if (closing_ || (!clientSide && fd != upstreamFd_.get())) {
-        closing_ = true;
+    if (!clientSide && fd != upstreamFd_.get()) {
         return false;
     }
 
@@ -66,7 +64,6 @@ bool ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& metrics) {
             return true;
         }
         if (!finishUpstreamConnect(metrics)) {
-            closing_ = true;
             return false;
         }
     }
@@ -86,7 +83,6 @@ bool ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& metrics) {
                         static_cast<unsigned long long>(id_), fd,
                         error == 0 ? "unknown" : std::strerror(error));
         }
-        closing_ = true;
         return false;
     }
 
@@ -97,7 +93,6 @@ bool ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& metrics) {
         const bool bufferWasEmpty = outgoing.empty();
         const auto result = readInto(fd, outgoing, metrics, clientSide);
         if (result == ReadResult::Error) {
-            closing_ = true;
             return false;
         }
         readClosed = result == ReadResult::Eof;
@@ -106,21 +101,16 @@ bool ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& metrics) {
         if (bufferWasEmpty && !outgoing.empty() && (!clientSide || !upstreamConnecting_)) {
             const int targetFd = clientSide ? upstreamFd_.get() : clientFd_.get();
             if (!writeFrom(targetFd, outgoing)) {
-                closing_ = true;
                 return false;
             }
         }
     }
     if ((events & (EPOLLOUT | EPOLLHUP)) != 0U && !writeFrom(fd, incoming)) {
-        closing_ = true;
         return false;
     }
 
-    if (!updateHalfClose() || completed()) {
-        closing_ = true;
-        return false;
-    }
-    return true;
+    //两个读方向都结束且用户态缓冲区排空后，正常 close 负责发送剩余 FIN。
+    return !completed() && updateHalfClose();
 }
 
 //只有来源缓冲区还有空间时才继续读客户端；有响应待发送时才关注EPOLLOUT。
@@ -251,7 +241,8 @@ bool ProxySession::updateHalfClose() {
 }
 
 bool ProxySession::completed() const {
-    return clientWriteShutdown_ && upstreamWriteShutdown_;
+    return !upstreamConnecting_ && clientReadClosed_ && upstreamReadClosed_ &&
+           clientToUpstream_.empty() && upstreamToClient_.empty();
 }
 
 void ProxySession::touch() {

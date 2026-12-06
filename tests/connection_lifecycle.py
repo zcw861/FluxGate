@@ -150,6 +150,15 @@ def test_backend_half_close(binary):
             transfer_and_half_close(client, upstream, REQUEST)
 
 
+def test_simultaneous_half_close(binary):
+    with gateway(binary) as (_, backend, port, _):
+        with connection(backend, port) as (client, upstream), ThreadPoolExecutor(max_workers=2) as transfers:
+            request = transfers.submit(transfer_and_half_close, client, upstream, REQUEST)
+            response = transfers.submit(transfer_and_half_close, upstream, client, RESPONSE)
+            request.result(timeout=2 * IO_TIMEOUT)
+            response.result(timeout=2 * IO_TIMEOUT)
+
+
 def test_fd_reuse(binary):
     with gateway(binary) as (process, backend, port, _):
         descriptors = Path(f"/proc/{process.pid}/fd")
@@ -299,7 +308,8 @@ def test_shutdown_deadline(binary):
 
 
 if __name__ == "__main__":
-    for test in (test_client_half_close, test_backend_half_close, test_fd_reuse, test_worker_dispatch_under_idle_skew,
+    for test in (test_client_half_close, test_backend_half_close, test_simultaneous_half_close,
+                 test_fd_reuse, test_worker_dispatch_under_idle_skew,
                  test_connect_timeout, test_idle_timeout, test_stop_with_pending_probe,
                  test_graceful_shutdown, test_shutdown_deadline):
         test(sys.argv[1])

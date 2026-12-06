@@ -47,7 +47,7 @@ public:
      * @param fd 触发事件的客户端或后端文件描述符。
      * @param events epoll 返回的事件位集合。
      * @param metrics 用于累计连接失败和双向字节数。
-     * @return true 表示会话仍可继续；false 表示 Worker 应在本轮事件结束后关闭会话。
+     * @return true 表示会话仍可继续。false 表示 Worker 应回收会话。
      */
     bool handleEvent(int fd, std::uint32_t events, Metrics& metrics);
 
@@ -60,8 +60,6 @@ public:
     std::chrono::steady_clock::time_point deadline(std::chrono::milliseconds connectTimeout,
                                                   std::chrono::seconds idleTimeout) const;
     bool connectTimedOut(std::chrono::milliseconds timeout, std::chrono::steady_clock::time_point now) const;
-    void markClosing() { closing_ = true; }
-    bool closing() const { return closing_; }
 
 private:
     enum class ReadResult {
@@ -74,7 +72,7 @@ private:
     ReadResult readInto(int fd, ByteBuffer& buffer, Metrics& metrics, bool clientSide);
     bool writeFrom(int fd, ByteBuffer& buffer); //暂时无法写入时保留数据，真实错误才返回 false。
     bool updateHalfClose(); //在一侧读 EOF 且缓存排空后，关闭另一侧写方向。
-    bool completed() const; //判断双向数据均已送出，且双方都收到写方向结束。
+    bool completed() const; //双向均已读到 EOF，用户态数据全部交给目标 Socket。
     void touch();           //更新最近一次成功I/O时间。
 
     std::uint64_t id_;                 //Worker 内唯一会话编号，用于日志和映射索引。
@@ -88,7 +86,6 @@ private:
     bool upstreamReadClosed_;          //后端是否已发送 FIN/EOF。
     bool clientWriteShutdown_;         //是否已对客户端执行 shutdown(SHUT_WR)。
     bool upstreamWriteShutdown_;       //是否已对后端执行 shutdown(SHUT_WR)。
-    bool closing_;                     //延迟删除标记，避免同一批 epoll 事件中的 fd 复用问题。
     std::string clientAddress_;        //日志使用的客户端 ip:port。
     std::chrono::steady_clock::time_point createdAt_;    //用于判断后端连接超时。
     std::chrono::steady_clock::time_point lastActivity_; //用于清理空闲连接。

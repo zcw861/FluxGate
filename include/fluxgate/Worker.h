@@ -65,12 +65,11 @@ private:
     bool drainQueue(); //处理一批接入任务，达到批次上限时请求立即处理下一轮。
     void createSession(AcceptedClient client); //选择后端、发起连接并注册两个Socket。
     void updateInterests(RegisteredSession& entry); //根据会话状态修改 epoll 注册。
-    void closeSession(std::uint64_t id, const char* reason);
+    void closeSession(Sessions::iterator entry, const char* reason);
     void expireSessions(Clock::time_point now); //检查到期会话并安排下一次唤醒。
     Clock::time_point sessionDeadline(const ProxySession& session) const;
     void setFdEvents(int fd, int operation, std::uint32_t events, std::uint64_t key);
     void updateFdInterest(int fd, std::uint32_t events, std::uint64_t key, std::uint32_t& installed);
-    void removeSessionInterests(const RegisteredSession& entry);
 
     std::size_t index_;                  //Worker 编号，用于日志定位。
     AppConfig config_;                   //Worker 使用的配置快照，运行期间不修改。
