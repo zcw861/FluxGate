@@ -214,10 +214,11 @@ void Worker::run() {
     FG_LOG_INFO("worker=%zu stopped", index_);
 }
 
-//每次最多处理 maxEvents 条接入任务，让已建立会话也能及时获得 I/O 处理。
+//接入突发时分小批建连，让已注册的 Socket 可以穿插处理就绪 I/O。
 bool Worker::drainQueue() {
     ClientConnection client;
-    for (std::size_t handled = 0; handled < config_.maxEvents; ++handled) {
+    const auto limit = std::min<std::size_t>(16, config_.maxEvents);
+    for (std::size_t handled = 0; handled < limit; ++handled) {
         if (!running_.load() || drainExpired() || !queue_.tryPop(client)) {
             return false;
         }

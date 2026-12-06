@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <iostream>
 #include <memory>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <stdexcept>
 #include <string>
@@ -244,18 +245,26 @@ void testWorkerAdmissionOwnership() {
 }
 
 void testTcpSocketFlags() {
-    fluxgate::UniqueFd listener(fluxgate::createListenSocket("127.0.0.1", 0, 16));
+    fluxgate::UniqueFd listener(fluxgate::createListenSocket("127.0.0.1", 0, 16, true));
     sockaddr_in address{};
     socklen_t length = sizeof(address);
     require(::getsockname(listener.get(), reinterpret_cast<sockaddr*>(&address), &length) == 0,
             "could not discover TCP listener port");
     const auto endpoint = fluxgate::resolveTcpEndpoint("127.0.0.1", ntohs(address.sin_port));
     fluxgate::UniqueFd upstream(fluxgate::connectNonBlocking(endpoint).fd);
-    for (const int fd : {listener.get(), upstream.get()}) {
+    pollfd readiness{listener.get(), POLLIN, 0};
+    require(::poll(&readiness, 1, 1000) == 1, "TCP client did not reach the listener");
+    fluxgate::UniqueFd accepted(::accept4(listener.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC));
+    require(accepted.valid(), "TCP client could not be accepted");
+    for (const int fd : {listener.get(), upstream.get(), accepted.get()}) {
         const int descriptorFlags = ::fcntl(fd, F_GETFD);
         const int fileFlags = ::fcntl(fd, F_GETFL);
         require(descriptorFlags >= 0 && (descriptorFlags & FD_CLOEXEC) != 0, "TCP socket is missing close-on-exec");
         require(fileFlags >= 0 && (fileFlags & O_NONBLOCK) != 0, "TCP socket should be nonblocking");
+        int noDelay = 0;
+        socklen_t optionLength = sizeof(noDelay);
+        require(::getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &noDelay, &optionLength) == 0 && noDelay == 1,
+                "TCP socket is missing TCP_NODELAY");
     }
 }
 

@@ -168,18 +168,26 @@ public:
           batchSize_(std::max<std::size_t>(1, std::min<std::size_t>(16, acceptBatch / workers.size()))),
           nextWorker_(0),
           remaining_(batchSize_),
-          wakePending_(workers.size(), false) {
+          wakeState_(workers.size(), WakeState::Idle) {
         workersToWake_.reserve(workers.size());
     }
 
     bool dispatch(fluxgate::ClientConnection& client) {
         for (std::size_t tried = 0; tried < workers_.size(); ++tried) {
             if (workers_[nextWorker_]->tryEnqueue(client)) {
-                if (!wakePending_[nextWorker_]) {
-                    wakePending_[nextWorker_] = true;
+                auto& state = wakeState_[nextWorker_];
+                if (state == WakeState::Idle) {
+                    state = WakeState::Pending;
                     workersToWake_.push_back(nextWorker_);
+                } else if (state == WakeState::Notified) {
+                    state = WakeState::PendingAgain;
                 }
                 if (--remaining_ == 0) {
+                    //一个 Worker 的首批任务填满后即可与 Acceptor 并行接管连接。
+                    if (state == WakeState::Pending) {
+                        workers_[nextWorker_]->wake();
+                        state = WakeState::Notified;
+                    }
                     advance();
                 }
                 return true;
@@ -191,8 +199,10 @@ public:
 
     void wakeWorkers() {
         for (const auto index : workersToWake_) {
-            workers_[index]->wake();
-            wakePending_[index] = false;
+            if (wakeState_[index] != WakeState::Notified) {
+                workers_[index]->wake();
+            }
+            wakeState_[index] = WakeState::Idle;
         }
         workersToWake_.clear();
     }
@@ -210,7 +220,8 @@ private:
     const std::size_t batchSize_;
     std::size_t nextWorker_;
     std::size_t remaining_;
-    std::vector<bool> wakePending_;
+    enum class WakeState { Idle, Pending, Notified, PendingAgain };
+    std::vector<WakeState> wakeState_;
     std::vector<std::size_t> workersToWake_;
 };
 
@@ -300,7 +311,8 @@ int main(int argc, char* argv[]) {
             return 0;
         }
 
-        fluxgate::UniqueFd listenFd(fluxgate::createListenSocket(config.listenHost, config.listenPort, config.backlog));
+        fluxgate::UniqueFd listenFd(fluxgate::createListenSocket(config.listenHost, config.listenPort,
+                                                               config.backlog, true));
         fluxgate::Metrics metrics(config.workers);
         fluxgate::ConnectionBudget budget(config.maxConnections);
         fluxgate::AdmissionBackoff backoff;
@@ -397,14 +409,6 @@ int main(int argc, char* argv[]) {
                     continue;
                 }
                 fluxgate::ClientConnection client(std::move(permit), std::move(clientFd), {});
-                try {
-                    fluxgate::setTcpNoDelay(client.fd.get());
-                } catch (const std::exception& error) {
-                    FG_LOG_WARN("cannot configure client socket: %s", error.what());
-                    metrics.onRejected(fluxgate::RejectReason::SocketSetup);
-                    continue;
-                }
-
                 client.address = fluxgate::peerAddress(address);
                 if (!dispatcher.dispatch(client)) {
                     metrics.onRejected(fluxgate::RejectReason::PendingQueue);

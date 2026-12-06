@@ -29,8 +29,8 @@ int pollTimeoutUntil(std::chrono::steady_clock::time_point deadline, int maximum
 /** @brief 向非阻塞 eventfd 发通知，已有待处理通知也视为成功。 */
 bool notifyEventFd(int fd);
 
-/** @brief 创建、绑定并监听非阻塞 TCP Socket，返回值由调用者负责关闭。 */
-int createListenSocket(const std::string& host, std::uint16_t port, int backlog);
+/** @brief 创建、绑定并监听非阻塞 TCP Socket，可为接入连接预设 TCP_NODELAY。 */
+int createListenSocket(const std::string& host, std::uint16_t port, int backlog, bool noDelay = false);
 
 /** @brief 使用 getaddrinfo 将主机名和端口解析为 sockaddr。 */
 ResolvedEndpoint resolveTcpEndpoint(const std::string& host, std::uint16_t port);
