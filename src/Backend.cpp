@@ -1,14 +1,18 @@
 //Backend.cpp：实现单个后端节点的地址解析、健康状态和连接统计。
 #include "fluxgate/Backend.h"
+#include <utility>
 
 namespace fluxgate {
 
 //构造阶段完成 DNS/IP 解析，后续每次连接无需重复调用 getaddrinfo。
 Backend::Backend(const BackendConfig& config, bool initiallyHealthy)
+    : Backend(config, resolveTcpEndpoint(config.host, config.port), initiallyHealthy) {}
+
+Backend::Backend(const BackendConfig& config, ResolvedEndpoint endpoint, bool initiallyHealthy)
     : name_(config.name),
       host_(config.host),
       port_(config.port),
-      endpoint_(resolveTcpEndpoint(config.host, config.port)),
+      endpoint_(std::move(endpoint)),
       healthy_(initiallyHealthy),
       activeConnections_(0),
       totalConnections_(0),

@@ -6,6 +6,7 @@
 #include <future>
 #include <map>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 
 namespace fluxgate {
@@ -140,6 +141,26 @@ std::unique_ptr<BackendRouting> BackendPool::prepareRouting(const std::vector<Ba
     return next;
 }
 
+std::unique_ptr<BackendRouting> BackendPool::prepareRollback(const BackendRouting& saved,
+                                                             const BackendRouting& current) {
+    std::unordered_set<const Backend*> installed;
+    for (const auto& route : current.backends) {
+        installed.insert(route.backend.get());
+    }
+
+    std::unique_ptr<BackendRouting> next(new BackendRouting(saved));
+    next->generation = current.generation;
+    for (auto& route : next->backends) {
+        const auto& backend = *route.backend;
+        if (installed.count(&backend) == 0) {
+            const BackendConfig config(backend.name(), backend.host(), backend.port(), route.weight, route.draining);
+            //恢复可达地址，健康状态由新一轮探测确认，旧租约继续使用旧对象。
+            route.backend = std::make_shared<Backend>(config, backend.endpoint(), false);
+        }
+    }
+    return next;
+}
+
 //从健康节点中选择 active/weight 最小者，并在同一临界区内创建租约。
 BackendLease BackendPool::acquire() {
     //选择与占用必须在同一临界区完成，避免并发接入时多个工作线程同时命中同一节点。
@@ -170,7 +191,7 @@ BackendLease BackendPool::acquire() {
         }
     }
 
-    return BackendLease(selected ? selected->backend : nullptr);
+    return selected ? BackendLease(selected->backend) : BackendLease(nullptr);
 }
 
 std::shared_ptr<const BackendRouting> BackendPool::routing() const {

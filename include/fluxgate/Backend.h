@@ -23,6 +23,7 @@ public:
      * @throws std::runtime_error 当地址无法解析时抛出异常，使配置错误在启动阶段暴露。
      */
     explicit Backend(const BackendConfig& config, bool initiallyHealthy = true);
+    Backend(const BackendConfig& config, ResolvedEndpoint endpoint, bool initiallyHealthy);
 
     // 以下访问器返回后端的静态配置，不涉及锁竞争。
     const std::string& name() const { return name_; }

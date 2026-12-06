@@ -687,14 +687,39 @@ def test_backend_drain_reload(binary):
                     assert 'fluxgate_backend_healthy{backend="test"} 0' in samples()
                     assert 'fluxgate_backend_weight{backend="spare"} 1' in samples()
                     assert management_get(admin_port, "/readyz")[0] == 200
+
+                    reload(original)
+                    wait_until(lambda: log.read_text(encoding="utf-8").count(
+                        "backend configuration applied generation=6") == 2,
+                        "reloading the same config did not keep the routing generation")
+                    invalid = original.replace("workers = 2", "workers = 3")
+                    reload(invalid)
+                    wait_until(lambda: log.read_text(encoding="utf-8").count(
+                        "reload cannot change server or health check settings") == 2,
+                        "failing a reload did not preserve its rollback target")
+
+                    started = time.monotonic()
+                    process.send_signal(signal.SIGUSR1)
+                    expect_generation(7)
+                    rollback_ms = (time.monotonic() - started) * 1000
+                    assert 'fluxgate_backend_weight{backend="spare"} 3' in samples()
+                    assert not any('{backend="test"}' in sample for sample in samples())
+                    assert config.read_text(encoding="utf-8") == invalid
+                    with connection(spare, port) as (new_client, new_upstream):
+                        new_upstream.sendall(b"restored")
+                        assert new_client.recv(8, socket.MSG_WAITALL) == b"restored"
+
+                    process.send_signal(signal.SIGUSR1)
+                    wait_until(lambda: "no previous backend configuration to roll back" in
+                               log.read_text(encoding="utf-8"), "a repeat rollback was not acknowledged")
+                    assert "fluxgate_routing_generation 7" in samples()
                 finally:
                     stopped.set()
                     frames = relaying.result(timeout=IO_TIMEOUT)
             wait_until(lambda: "fluxgate_connections_in_use 0" in samples(),
                        "connections did not release their admission permits")
-            print(f"SIGHUP drain published in {delay_ms:.1f} ms, new sessions rerouted, "
-                  f"{frames} existing exchanges survived drain and removal, invalid updates preserved routing",
-                  flush=True)
+            print(f"SIGHUP drain in {delay_ms:.1f} ms, SIGUSR1 rollback in {rollback_ms:.1f} ms, "
+                  f"{frames} existing exchanges survived changes, invalid updates preserved routing", flush=True)
 
 
 if __name__ == "__main__":

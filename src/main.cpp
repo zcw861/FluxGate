@@ -41,6 +41,7 @@ fluxgate::UniqueFd createSignalFd() {
     ::sigaddset(&signals, SIGINT);
     ::sigaddset(&signals, SIGTERM);
     ::sigaddset(&signals, SIGHUP);
+    ::sigaddset(&signals, SIGUSR1);
     const int status = ::pthread_sigmask(SIG_BLOCK, &signals, nullptr);
     if (status != 0) {
         throw std::runtime_error(std::string("pthread_sigmask failed: ") + std::strerror(status));
@@ -56,10 +57,11 @@ fluxgate::UniqueFd createSignalFd() {
 struct ControlSignals {
     bool stop;
     bool reload;
+    bool rollback;
 };
 
 ControlSignals takeControlSignals(int fd) {
-    signalfd_siginfo events[3];
+    signalfd_siginfo events[4];
     ssize_t count;
     do {
         count = ::read(fd, events, sizeof(events));
@@ -79,6 +81,8 @@ ControlSignals takeControlSignals(int fd) {
             signals.stop = true;
         } else if (signal == SIGHUP) {
             signals.reload = true;
+        } else if (signal == SIGUSR1) {
+            signals.rollback = true;
         }
     }
     return signals;
@@ -120,7 +124,7 @@ Options parseOptions(int argc, char* argv[]) {
 class BackendConfigReload {
 public:
     BackendConfigReload(const std::string& path, const fluxgate::AppConfig& startup, fluxgate::BackendPool& pool)
-        : path_(path), startup_(startup), pool_(pool), requestedAgain_(false) {}
+        : path_(path), startup_(startup), pool_(pool), requestedAgain_(false), discardPending_(false) {}
 
     ~BackendConfigReload() {
         if (!loader_.joinable()) {
@@ -157,16 +161,45 @@ public:
 
     bool pending() const { return pending_.valid(); }
 
+    void rollback() {
+        discardPending_ = pending_.valid();
+        requestedAgain_ = false;
+        if (!previous_) {
+            FG_LOG_WARN("no previous backend configuration to roll back");
+            return;
+        }
+        try {
+            const auto current = pool_.routing();
+            auto restored = fluxgate::BackendPool::prepareRollback(*previous_, *current);
+            const auto generation = pool_.publishRouting(std::move(restored));
+            FG_LOG_INFO("backend configuration rolled back generation=%zu restored_generation=%zu",
+                        generation, previous_->generation);
+            previous_.reset();
+        } catch (const std::exception& error) {
+            FG_LOG_WARN("backend rollback failed: %s", error.what());
+        }
+    }
+
     void publishReady() {
         if (!pending_.valid() || pending_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
             return;
         }
         loader_.join();
-        try {
-            const auto generation = pool_.publishRouting(pending_.get());
-            FG_LOG_INFO("backend configuration applied generation=%zu", generation);
-        } catch (const std::exception& error) {
-            FG_LOG_WARN("backend reload rejected: %s", error.what());
+        if (discardPending_) {
+            pending_ = {};
+            discardPending_ = false;
+            FG_LOG_INFO("discarded backend reload started before rollback");
+        } else {
+            try {
+                const auto current = pool_.routing();
+                const auto generation = pool_.publishRouting(pending_.get());
+                if (current->generation != generation) {
+                    previous_ = current;
+                }
+                FG_LOG_INFO("backend configuration applied generation=%zu", generation);
+            } catch (const std::exception& error) {
+                FG_LOG_WARN("backend reload rejected: %s", error.what());
+            }
         }
         if (requestedAgain_) {
             requestedAgain_ = false;
@@ -179,6 +212,8 @@ private:
     const fluxgate::AppConfig& startup_;
     fluxgate::BackendPool& pool_;
     bool requestedAgain_;
+    bool discardPending_;
+    std::shared_ptr<const fluxgate::BackendRouting> previous_;
     std::thread loader_;
     std::future<std::unique_ptr<fluxgate::BackendRouting> > pending_;
 };
@@ -385,7 +420,9 @@ int main(int argc, char* argv[]) {
                 if (signals.stop) {
                     break;
                 }
-                if (signals.reload) {
+                if (signals.rollback) {
+                    reload.rollback();
+                } else if (signals.reload) {
                     reload.request();
                 }
             }

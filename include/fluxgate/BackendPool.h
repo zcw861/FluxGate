@@ -72,6 +72,9 @@ public:
     static std::unique_ptr<BackendRouting> prepareRouting(const std::vector<BackendConfig>& configs,
                                                           const BackendRouting* current);
 
+    /** @brief 复用已解析的上一代配置，重新探测其中曾被移除的端点。 */
+    static std::unique_ptr<BackendRouting> prepareRollback(const BackendRouting& saved, const BackendRouting& current);
+
     /** @brief 发布已准备的路由，返回生效代次。 */
     std::size_t publishRouting(std::unique_ptr<BackendRouting> next);
 

@@ -356,6 +356,14 @@ void testWeightedLeastConnections() {
     }
     require(firstBackend->activeConnections() == 6U && secondBackend->activeConnections() == 2U,
             "new leases did not use the updated weight ratio");
+
+    const auto weighted = pool.routing();
+    pool.publishRouting(fluxgate::BackendPool::prepareRollback(*original, *weighted));
+    const auto restored = pool.routing();
+    require(restored->generation == weighted->generation + 1 && restored->backends[0].weight == 1U &&
+                restored->backends[1].weight == 2U && restored->backends[0].backend == firstBackend &&
+                firstBackend->activeConnections() == 6U,
+            "rolling back weights replaced an active backend or reused an old generation");
 }
 
 //手工摘除第一个节点，确保调度器不会返回不健康后端。
@@ -422,6 +430,13 @@ void testBackendTopologyRouting() {
     updated->backends[1].backend->setHealthy(true);
     auto added = pool.acquire();
     require(added.valid() && added->name() == "added", "a healthy added backend did not receive a lease");
+
+    pool.publishRouting(fluxgate::BackendPool::prepareRollback(*original, *updated));
+    const auto restored = pool.routing();
+    require(restored->backends[0].backend->name() == "retired" &&
+                restored->backends[1].backend->port() == 19002 && !pool.hasHealthyBackend() &&
+                added->activeConnections() == 1U && lease->activeConnections() == 1U,
+            "rolling back membership reused stale health or revoked a live lease");
     lease.reset();
     require(original->backends[0].backend->activeConnections() == 0U, "a retired backend leaked its lease");
 }
