@@ -34,7 +34,7 @@ Worker::Worker(std::size_t index, const AppConfig& config, BackendPool& backendP
       running_(false),
       draining_(false),
       drainDeadline_(Clock::time_point::max()),
-      queue_(static_cast<std::size_t>(config.backlog) * 4U),
+      queue_(std::min(config.pendingPerWorker, config.maxConnections)),
       nextSessionId_(1),
       nextSessionDeadline_(Clock::time_point::max()) {
     if (!epollFd_.valid()) {
@@ -86,11 +86,11 @@ void Worker::join() {
         thread_.join();
     }
     //事件循环退出后由主线程回收剩余入队连接。
-    AcceptedClient client;
+    ClientConnection client;
     std::size_t discarded = 0;
     while (queue_.tryPop(client)) {
-        client.fd.reset();
-        metrics_.onRejected();
+        client = ClientConnection();
+        metrics_.onRejected(RejectReason::Shutdown);
         ++discarded;
     }
     if (discarded > 0) {
@@ -105,7 +105,7 @@ void Worker::wake() {
 }
 
 //成功发布后队列持有 fd，唤醒结果独立于所有权转移。
-bool Worker::tryEnqueue(AcceptedClient& client) {
+bool Worker::tryEnqueue(ClientConnection& client) {
     if (!running_.load() || draining_.load(std::memory_order_relaxed)) {
         return false;
     }
@@ -210,7 +210,7 @@ void Worker::run() {
 
 //每次最多处理 maxEvents 条接入任务，让已建立会话也能及时获得 I/O 处理。
 bool Worker::drainQueue() {
-    AcceptedClient client;
+    ClientConnection client;
     for (std::size_t handled = 0; handled < config_.maxEvents; ++handled) {
         if (!running_.load() || drainExpired() || !queue_.tryPop(client)) {
             return false;
@@ -221,11 +221,11 @@ bool Worker::drainQueue() {
 }
 
 //会话构造、索引和 epoll 注册使用同一条异常回收路径。
-void Worker::createSession(AcceptedClient client) {
+void Worker::createSession(ClientConnection client) {
     BackendLease backend = backendPool_.acquire();
     if (!backend.valid()) {
         FG_LOG_WARN("worker=%zu rejected client=%s because no backend is healthy", index_, client.address.c_str());
-        metrics_.onRejected();
+        metrics_.onRejected(RejectReason::NoHealthyBackend);
         return;
     }
 
@@ -237,7 +237,7 @@ void Worker::createSession(AcceptedClient client) {
         // 后端摘除由主动健康检查负责，防止瞬时资源压力导致整个节点被误判为故障。
         backend->recordConnectFailure();
         metrics_.onConnectFailure();
-        metrics_.onRejected();
+        metrics_.onRejected(RejectReason::Connect);
         FG_LOG_WARN("worker=%zu backend=%s connect failed: %s", index_, backend->name().c_str(), error.what());
         return;
     }
@@ -248,8 +248,8 @@ void Worker::createSession(AcceptedClient client) {
     auto created = sessions_.end();
     try {
         std::unique_ptr<ProxySession> session(new ProxySession(
-            sessionId, std::move(client.fd), std::move(upstreamFd), result.connecting,
-            std::move(backend), config_.bufferSize, std::move(client.address)));
+            sessionId, std::move(client), std::move(upstreamFd), result.connecting,
+            std::move(backend), config_.bufferSize));
         const auto inserted = sessions_.emplace(sessionId, RegisteredSession{std::move(session), 0, 0});
         if (!inserted.second) {
             throw std::runtime_error("session id still in use");
@@ -260,7 +260,7 @@ void Worker::createSession(AcceptedClient client) {
         if (created != sessions_.end()) {
             sessions_.erase(created);
         }
-        metrics_.onRejected();
+        metrics_.onRejected(RejectReason::SessionSetup);
         FG_LOG_ERROR("worker=%zu cannot create session=%llu: %s",
                      index_, static_cast<unsigned long long>(sessionId), error.what());
         return;

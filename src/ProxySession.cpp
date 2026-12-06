@@ -24,14 +24,13 @@ bool shutdownWrite(int fd) {
 
 //接管两个Socket和后端租约，并为双向转发各创建一个固定容量缓冲区。
 ProxySession::ProxySession(std::uint64_t id,
-                           UniqueFd clientFd,
+                           ClientConnection client,
                            UniqueFd upstreamFd,
                            bool upstreamConnecting,
                            BackendLease backend,
-                           std::size_t bufferSize,
-                           std::string clientAddress)
+                           std::size_t bufferSize)
     : id_(id),
-      clientFd_(std::move(clientFd)),
+      client_(std::move(client)),
       upstreamFd_(std::move(upstreamFd)),
       upstreamConnecting_(upstreamConnecting),
       backend_(std::move(backend)),
@@ -41,7 +40,6 @@ ProxySession::ProxySession(std::uint64_t id,
       upstreamReadClosed_(false),
       clientWriteShutdown_(false),
       upstreamWriteShutdown_(false),
-      clientAddress_(std::move(clientAddress)),
       createdAt_(std::chrono::steady_clock::now()),
       lastActivity_(createdAt_) {
     if (!upstreamConnecting_) {
@@ -53,7 +51,7 @@ ProxySession::~ProxySession() {}
 
 //统一处理两个端点的事件，由持有会话所有权的 Worker 回收完成或出错的连接。
 bool ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& metrics) {
-    const bool clientSide = fd == clientFd_.get();
+    const bool clientSide = fd == clientFd();
     if (!clientSide && fd != upstreamFd_.get()) {
         return false;
     }
@@ -99,7 +97,7 @@ bool ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& metrics) {
 
         //没有积压时先尝试非阻塞转发。已有积压继续等待目标端点的可写通知。
         if (bufferWasEmpty && !outgoing.empty() && (!clientSide || !upstreamConnecting_)) {
-            const int targetFd = clientSide ? upstreamFd_.get() : clientFd_.get();
+            const int targetFd = clientSide ? upstreamFd_.get() : clientFd();
             if (!writeFrom(targetFd, outgoing)) {
                 return false;
             }
@@ -232,7 +230,7 @@ bool ProxySession::updateHalfClose() {
         upstreamWriteShutdown_ = true;
     }
     if (upstreamReadClosed_ && upstreamToClient_.empty() && !clientWriteShutdown_) {
-        if (!shutdownWrite(clientFd_.get())) {
+        if (!shutdownWrite(clientFd())) {
             return false;
         }
         clientWriteShutdown_ = true;

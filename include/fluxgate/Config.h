@@ -21,7 +21,9 @@ struct AppConfig {
     std::string listenHost;                  //代理监听地址。
     std::uint16_t listenPort;                //代理监听端口。
     std::size_t workers;                     //Worker Reactor线程数量。
-    int backlog;                             //listen()半连接/全连接队列提示值。
+    int backlog;                             //listen()等待 accept 的全连接队列提示值。
+    std::size_t maxConnections;              //整个进程的待接入、建连和转发总预算。
+    std::size_t pendingPerWorker;            //单个 Worker 的待接入队列容量。
     std::size_t maxEvents;                   //每个Worker单次epoll_wait最大事件数。
     std::size_t bufferSize;                  //每个转发方向的固定缓冲区容量。
     int connectTimeoutMs;                    //业务连接后端的超时时间。

@@ -21,6 +21,7 @@
 #include <vector>
 #include "fluxgate/BackendPool.h"
 #include "fluxgate/Config.h"
+#include "fluxgate/ConnectionBudget.h"
 #include "fluxgate/HealthChecker.h"
 #include "fluxgate/Logger.h"
 #include "fluxgate/Metrics.h"
@@ -92,7 +93,7 @@ public:
         workersToWake_.reserve(workers.size());
     }
 
-    bool dispatch(fluxgate::Worker::AcceptedClient client) {
+    bool dispatch(fluxgate::ClientConnection& client) {
         for (std::size_t tried = 0; tried < workers_.size(); ++tried) {
             if (workers_[nextWorker_]->tryEnqueue(client)) {
                 if (!wakePending_[nextWorker_]) {
@@ -136,10 +137,11 @@ private:
 
 class StatsReporter {
 public:
-    StatsReporter(const fluxgate::Metrics& metrics, const fluxgate::BackendPool& pool, int intervalSeconds)
+    StatsReporter(const fluxgate::Metrics& metrics, const fluxgate::BackendPool& pool,
+                  const fluxgate::ConnectionBudget& budget, int intervalSeconds)
         : stopping_(false) {
         if (intervalSeconds > 0) {
-            thread_ = std::thread(&StatsReporter::report, this, std::cref(metrics), std::cref(pool),
+            thread_ = std::thread(&StatsReporter::report, this, std::cref(metrics), std::cref(pool), std::cref(budget),
                                   std::chrono::seconds(intervalSeconds));
         }
     }
@@ -160,11 +162,13 @@ public:
     }
 
 private:
-    void report(const fluxgate::Metrics& metrics, const fluxgate::BackendPool& pool, std::chrono::seconds interval) {
+    void report(const fluxgate::Metrics& metrics, const fluxgate::BackendPool& pool,
+                const fluxgate::ConnectionBudget& budget, std::chrono::seconds interval) {
         std::unique_lock<std::mutex> lock(mutex_);
         while (!condition_.wait_for(lock, interval, [this]() { return stopping_; })) {
             lock.unlock();
-            FG_LOG_INFO("metrics %s", metrics.snapshot().c_str());
+            FG_LOG_INFO("metrics %s connections_in_use=%zu connection_limit=%zu",
+                        metrics.snapshot().c_str(), budget.inUse(), budget.limit());
             for (const auto& backend : pool.all()) {
                 FG_LOG_INFO("backend=%s healthy=%s active=%zu total=%llu failed=%llu",
                             backend->name().c_str(), backend->healthy() ? "yes" : "no",
@@ -209,6 +213,7 @@ int main(int argc, char* argv[]) {
 
         fluxgate::UniqueFd listenFd(fluxgate::createListenSocket(config.listenHost, config.listenPort, config.backlog));
         fluxgate::Metrics metrics;
+        fluxgate::ConnectionBudget budget(config.maxConnections);
         fluxgate::HealthChecker healthChecker(backendPool,
                                                  config.healthCheckIntervalMs,
                                                  config.healthCheckTimeoutMs,
@@ -223,7 +228,7 @@ int main(int argc, char* argv[]) {
         }
         healthChecker.start();
 
-        StatsReporter statsReporter(metrics, backendPool, config.statsIntervalSeconds);
+        StatsReporter statsReporter(metrics, backendPool, budget, config.statsIntervalSeconds);
 
         FG_LOG_INFO("FluxGate listening on %s:%u with %zu worker(s) and %zu backend(s)",
                     config.listenHost.c_str(), static_cast<unsigned int>(config.listenPort),
@@ -270,16 +275,23 @@ int main(int argc, char* argv[]) {
                 }
 
                 metrics.onAccepted();
+                auto permit = budget.tryAcquire();
+                if (!permit) {
+                    metrics.onRejected(fluxgate::RejectReason::ConnectionBudget);
+                    continue;
+                }
+                fluxgate::ClientConnection client(std::move(permit), std::move(clientFd), {});
                 try {
-                    fluxgate::setTcpNoDelay(clientFd.get());
+                    fluxgate::setTcpNoDelay(client.fd.get());
                 } catch (const std::exception& error) {
                     FG_LOG_WARN("cannot configure client socket: %s", error.what());
-                    metrics.onRejected();
+                    metrics.onRejected(fluxgate::RejectReason::SocketSetup);
                     continue;
                 }
 
-                if (!dispatcher.dispatch({std::move(clientFd), fluxgate::peerAddress(address)})) {
-                    metrics.onRejected();
+                client.address = fluxgate::peerAddress(address);
+                if (!dispatcher.dispatch(client)) {
+                    metrics.onRejected(fluxgate::RejectReason::PendingQueue);
                 }
             }
             dispatcher.wakeWorkers();
@@ -298,7 +310,8 @@ int main(int argc, char* argv[]) {
         }
 
         statsReporter.stop();
-        FG_LOG_INFO("FluxGate stopped; final metrics %s", metrics.snapshot().c_str());
+        FG_LOG_INFO("FluxGate stopped; final metrics %s connections_in_use=%zu connection_limit=%zu",
+                    metrics.snapshot().c_str(), budget.inUse(), budget.limit());
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "fatal: " << error.what() << '\n';

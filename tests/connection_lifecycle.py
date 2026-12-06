@@ -174,17 +174,58 @@ def test_fd_reuse(binary):
             )
 
 
+def test_connection_budget_recovery(binary):
+    with gateway(binary, max_connections=2, pending_per_worker=1) as (process, backend, port, log):
+        descriptors = Path(f"/proc/{process.pid}/fd")
+        baseline = len(list(descriptors.iterdir()))
+        with connection(backend, port) as (survivor, upstream):
+            with connection(backend, port):
+                for _ in range(8):
+                    with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as excess:
+                        try:
+                            assert excess.recv(1) == b"", "over-budget client unexpectedly received data"
+                        except ConnectionResetError:
+                            pass
+                survivor.sendall(b"r")
+                assert upstream.recv(1) == b"r", "overload interrupted an established connection"
+
+            wait_until(lambda: len(list(descriptors.iterdir())) == baseline + 2,
+                       "closed session did not release its descriptors")
+            with connection(backend, port) as (replacement, replacement_upstream):
+                replacement_upstream.sendall(b"n")
+                assert replacement.recv(1) == b"n", "new connection did not recover after load dropped"
+
+        process.terminate()
+        assert process.wait(timeout=IO_TIMEOUT) == 0
+        output = log.read_text(encoding="utf-8")
+        assert "final metrics accepted=11 active=0 rejected=8" in output, output
+        assert "rejected_budget=8 rejected_pending_queue=0" in output, output
+        assert "connections_in_use=0 connection_limit=2" in output, output
+        print("2 live slots, 8 budget rejections, existing traffic and new admission verified", flush=True)
+
+
 def test_connect_timeout(binary):
-    with gateway(binary, backend_backlog=0, connect_timeout_ms=200) as (_, backend, port, log):
+    with gateway(binary, backend_backlog=0, connect_timeout_ms=200, max_connections=1) as (process, backend, port, log):
         # Keep the loopback listener's single pending connection in its accept queue.
         with socket.create_connection(backend.getsockname(), timeout=IO_TIMEOUT):
             with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as client:
                 started = time.monotonic()
+                with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as excess:
+                    assert excess.recv(1) == b"", "connecting session did not hold its budget"
                 client.settimeout(2)
                 assert client.recv(1) == b"", "expected EOF after upstream connect timeout"
                 elapsed = time.monotonic() - started
         wait_until(lambda: "closed: connect timeout" in log.read_text(encoding="utf-8"),
                    "gateway did not record a connect timeout")
+        probe, _ = backend.accept()
+        probe.close()
+        with connection(backend, port) as (client, upstream):
+            client.sendall(b"c")
+            assert upstream.recv(1) == b"c", "connect timeout did not return the budget"
+        process.terminate()
+        assert process.wait(timeout=IO_TIMEOUT) == 0
+        output = log.read_text(encoding="utf-8")
+        assert "connect_failures=1 " in output and "rejected_budget=1 " in output, output
         assert 0.10 <= elapsed < 0.90, f"200 ms connect timeout took {elapsed:.3f} s"
         print(f"connect timeout elapsed {elapsed:.3f} s", flush=True)
 
@@ -309,7 +350,7 @@ def test_shutdown_deadline(binary):
 
 if __name__ == "__main__":
     for test in (test_client_half_close, test_backend_half_close, test_simultaneous_half_close,
-                 test_fd_reuse, test_worker_dispatch_under_idle_skew,
+                 test_fd_reuse, test_connection_budget_recovery, test_worker_dispatch_under_idle_skew,
                  test_connect_timeout, test_idle_timeout, test_stop_with_pending_probe,
                  test_graceful_shutdown, test_shutdown_deadline):
         test(sys.argv[1])

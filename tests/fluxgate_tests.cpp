@@ -56,6 +56,8 @@ void testConfigParser() {
     require(config.listenHost == "127.0.0.1", "listen host was not parsed");
     require(config.listenPort == 18080, "listen port was not parsed");
     require(config.workers == 2U, "worker count was not parsed");
+    require(config.maxConnections == 4096U && config.pendingPerWorker == 1024U,
+            "existing configurations did not get admission defaults");
     require(config.bufferSize == 8192U, "buffer size was not parsed");
     require(config.shutdownTimeoutMs == 5000, "missing shutdown timeout did not use the default");
     require(config.healthCheckFailureThreshold == 3U, "health failure threshold was not parsed");
@@ -139,6 +141,23 @@ void testConcurrentQueue() {
     require(received == count, "concurrent queue lost or reordered entries");
 }
 
+void testConnectionBudgetOwnership() {
+    fluxgate::ConnectionBudget budget(2);
+    fluxgate::SpscQueue<fluxgate::ClientConnection> pending(1);
+    fluxgate::ClientConnection first{budget.tryAcquire(), fluxgate::UniqueFd(), "first"};
+    fluxgate::ClientConnection second{budget.tryAcquire(), fluxgate::UniqueFd(), "second"};
+    require(first.permit && second.permit && !budget.tryAcquire(), "budget allowed over-admission");
+    require(pending.tryPush(std::move(first)) && !first.permit, "queue did not take the permit");
+    require(!pending.tryPush(std::move(second)) && second.permit, "full queue consumed a permit");
+
+    fluxgate::ClientConnection client;
+    require(pending.tryPop(client) && client.permit && budget.inUse() == 2, "dequeue released a live permit");
+    second = std::move(client);
+    require(second.permit && !client.permit && budget.inUse() == 1, "move assignment leaked or duplicated a permit");
+    second = fluxgate::ClientConnection();
+    require(budget.inUse() == 0 && budget.tryAcquire(), "released permit was not reusable");
+}
+
 void testWorkerAdmissionOwnership() {
     fluxgate::UniqueFd listener(fluxgate::createListenSocket("127.0.0.1", 0, 16));
     sockaddr_in address{};
@@ -147,25 +166,26 @@ void testWorkerAdmissionOwnership() {
             "could not discover backend port");
     fluxgate::BackendPool pool({{"test", "127.0.0.1", ntohs(address.sin_port), 1U}});
     fluxgate::Metrics metrics;
+    fluxgate::ConnectionBudget budget(2);
     fluxgate::AppConfig config;
     fluxgate::Worker worker(0, config, pool, metrics);
 
     int pair[2];
     require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) == 0,
             "socketpair failed");
-    fluxgate::Worker::AcceptedClient accepted{fluxgate::UniqueFd(pair[0]), "test"};
+    fluxgate::ClientConnection accepted{budget.tryAcquire(), fluxgate::UniqueFd(pair[0]), "test"};
     fluxgate::UniqueFd peer(pair[1]);
     const int acceptedFd = accepted.fd.get();
     require(!worker.tryEnqueue(accepted), "stopped worker accepted a connection");
-    require(accepted.fd.get() == acceptedFd && ::fcntl(acceptedFd, F_GETFD) >= 0,
-            "rejected admission must leave the socket with the dispatcher");
+    require(accepted.permit && accepted.fd.get() == acceptedFd && ::fcntl(acceptedFd, F_GETFD) >= 0,
+            "rejected admission must leave the socket and permit with the dispatcher");
     worker.start();
     failNextWrite = true;
     const bool queued = worker.tryEnqueue(accepted);
     worker.wake();
     const bool notificationFailed = !failNextWrite;
     failNextWrite = false;
-    require(queued && !accepted.fd.valid() && notificationFailed,
+    require(queued && !accepted.fd.valid() && !accepted.permit && notificationFailed,
             "notification failure changed the admission result or fd ownership");
 
     pollfd ready = {listener.get(), POLLIN, 0};
@@ -176,12 +196,13 @@ void testWorkerAdmissionOwnership() {
     worker.stop();
     worker.join();
     require(::fcntl(acceptedFd, F_GETFD) == -1 && errno == EBADF, "worker left the admitted socket open");
+    require(budget.inUse() == 0, "worker did not return the admitted permit on stop");
     require(metrics.snapshot().find(" active=0 ") != std::string::npos && pool.all().front()->activeConnections() == 0,
             "session lease was not released");
 
     require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) == 0,
             "socketpair for draining failed");
-    fluxgate::Worker::AcceptedClient pending{fluxgate::UniqueFd(pair[0]), "test"};
+    fluxgate::ClientConnection pending{budget.tryAcquire(), fluxgate::UniqueFd(pair[0]), "test"};
     fluxgate::UniqueFd drainingPeer(pair[1]);
     const int pendingFd = pending.fd.get();
     worker.start();
@@ -194,10 +215,10 @@ void testWorkerAdmissionOwnership() {
     worker.drainUntil(deadline);
 
     require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0, "socketpair failed");
-    fluxgate::Worker::AcceptedClient refused{fluxgate::UniqueFd(pair[0]), "test"};
+    fluxgate::ClientConnection refused{budget.tryAcquire(), fluxgate::UniqueFd(pair[0]), "test"};
     fluxgate::UniqueFd refusedPeer(pair[1]);
     require(!worker.tryEnqueue(refused) && refused.fd.valid(), "draining worker consumed a rejected connection");
-    refused.fd.reset();
+    refused = fluxgate::ClientConnection();
     pollfd refusedReady = {refusedPeer.get(), POLLIN, 0};
     char byte;
     require(::poll(&refusedReady, 1, 1000) == 1 && ::recv(refusedPeer.get(), &byte, 1, MSG_DONTWAIT) == 0,
@@ -212,6 +233,7 @@ void testWorkerAdmissionOwnership() {
     worker.join();
     require(std::chrono::steady_clock::now() < deadline, "the drained worker waited for its deadline");
     require(::fcntl(pendingFd, F_GETFD) == -1 && errno == EBADF, "worker leaked a drained descriptor");
+    require(budget.inUse() == 0, "draining worker did not return all permits");
     require(metrics.snapshot().find(" active=0 ") != std::string::npos && pool.all().front()->activeConnections() == 0,
             "draining worker left an open session or active lease");
 }
@@ -256,8 +278,9 @@ void testImmediateRelay() {
 
     fluxgate::BackendPool pool({{"test", "127.0.0.1", 19001, 1U}});
     fluxgate::Metrics metrics;
-    fluxgate::ProxySession session(1, std::move(clientFd), std::move(backendFd),
-                                   false, pool.acquire(), 4096, "test");
+    fluxgate::ConnectionBudget budget(1);
+    fluxgate::ProxySession session(1, {budget.tryAcquire(), std::move(clientFd), "test"},
+                                   std::move(backendFd), false, pool.acquire(), 4096);
     const auto relay = [&](int sender, int source, int receiver) {
         const char payload[] = "immediate relay";
         char received[sizeof(payload)];
@@ -319,6 +342,7 @@ int main() {
         testBackendResolutionError();
         testQueueOwnership();
         testConcurrentQueue();
+        testConnectionBudgetOwnership();
         testWorkerAdmissionOwnership();
         testTcpSocketFlags();
         testByteBufferCompaction();

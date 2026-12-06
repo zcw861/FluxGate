@@ -28,11 +28,6 @@ namespace fluxgate {
  */
 class Worker : private NonCopyable {
 public:
-    struct AcceptedClient {
-        UniqueFd fd;
-        std::string address;
-    };
-
     Worker(std::size_t index, const AppConfig& config, BackendPool& backendPool, Metrics& metrics);
     ~Worker();
 
@@ -45,7 +40,7 @@ public:
      * @brief 尝试投递客户端连接，入队后由队列接管。
      * @return 成功入队返回 true。失败时调用者仍可投递到其他 Worker。
      */
-    bool tryEnqueue(AcceptedClient& client);
+    bool tryEnqueue(ClientConnection& client);
     void wake(); //通知事件循环处理已发布的接入任务或停止状态。
 
 private:
@@ -62,7 +57,7 @@ private:
     Clock::time_point drainDeadline() const;
     bool drainExpired() const;
     bool drainQueue(); //处理一批接入任务，达到批次上限时请求立即处理下一轮。
-    void createSession(AcceptedClient client); //选择后端、发起连接并注册两个Socket。
+    void createSession(ClientConnection client); //选择后端、发起连接并注册两个Socket。
     void updateInterests(RegisteredSession& entry); //根据会话状态修改 epoll 注册。
     void closeSession(Sessions::iterator entry, const char* reason);
     void expireSessions(Clock::time_point now); //检查到期会话并安排下一次唤醒。
@@ -80,7 +75,7 @@ private:
     std::atomic<bool> draining_;
     Clock::time_point drainDeadline_;   //仅由主线程写一次，随后发布 draining_。
     std::thread thread_;
-    SpscQueue<AcceptedClient> queue_;
+    SpscQueue<ClientConnection> queue_;
     Sessions sessions_; //以会话编号索引，事件不依赖可能复用的 fd 数字。
     std::uint64_t nextSessionId_;        //仅由 Worker 线程访问，无需原子变量。
     Clock::time_point nextSessionDeadline_;

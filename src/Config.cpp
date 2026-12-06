@@ -77,6 +77,10 @@ void assignServerValue(AppConfig& config, const std::string& key, const std::str
             : static_cast<std::size_t>(parseLong(value, key, 1, maxWorkers));
     } else if (key == "backlog") {
         config.backlog = static_cast<int>(parseLong(value, key, 16, 65535));
+    } else if (key == "max_connections") {
+        config.maxConnections = static_cast<std::size_t>(parseLong(value, key, 1, 1000000));
+    } else if (key == "pending_per_worker") {
+        config.pendingPerWorker = static_cast<std::size_t>(parseLong(value, key, 1, 65536));
     } else if (key == "max_events") {
         config.maxEvents = static_cast<std::size_t>(parseLong(value, key, 16, 65536));
     } else if (key == "buffer_size") {
@@ -119,6 +123,8 @@ AppConfig::AppConfig()
       listenPort(8080),
       workers(4),
       backlog(1024),
+      maxConnections(4096),
+      pendingPerWorker(1024),
       maxEvents(2048),
       bufferSize(64 * 1024),
       connectTimeoutMs(3000),

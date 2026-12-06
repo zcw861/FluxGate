@@ -6,13 +6,34 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include "fluxgate/BackendPool.h"
 #include "fluxgate/ByteBuffer.h"
+#include "fluxgate/ConnectionBudget.h"
 #include "fluxgate/Metrics.h"
 #include "fluxgate/NonCopyable.h"
 #include "fluxgate/UniqueFd.h"
 
 namespace fluxgate {
+
+//从 Acceptor 到 ProxySession 始终由同一个对象持有客户端 fd 和预算令牌。
+struct ClientConnection {
+    ConnectionBudget::Permit permit; //声明在 fd 之前，确保析构时先关 fd。
+    UniqueFd fd;
+    std::string address;
+
+    ClientConnection() = default;
+    ClientConnection(ConnectionBudget::Permit reservation, UniqueFd socket, std::string peer) noexcept
+        : permit(std::move(reservation)), fd(std::move(socket)), address(std::move(peer)) {}
+
+    ClientConnection(ClientConnection&&) noexcept = default;
+    ClientConnection& operator=(ClientConnection&& other) noexcept {
+        fd = std::move(other.fd);
+        permit = std::move(other.permit);
+        address = std::move(other.address);
+        return *this;
+    }
+};
 
 /**
  * @brief 管理一条“客户端 Socket <-> 后端 Socket”的完整代理会话。
@@ -27,18 +48,17 @@ namespace fluxgate {
 class ProxySession : private NonCopyable {
 public:
     ProxySession(std::uint64_t id,
-                 UniqueFd clientFd,
+                 ClientConnection client,
                  UniqueFd upstreamFd,
                  bool upstreamConnecting,
                  BackendLease backend,
-                 std::size_t bufferSize,
-                 std::string clientAddress);
+                 std::size_t bufferSize);
     ~ProxySession();
 
     std::uint64_t id() const { return id_; }
-    int clientFd() const { return clientFd_.get(); }
+    int clientFd() const { return client_.fd.get(); }
     int upstreamFd() const { return upstreamFd_.get(); }
-    const std::string& clientAddress() const { return clientAddress_; }
+    const std::string& clientAddress() const { return client_.address; }
     Backend& backend() { return *backend_; }
     const Backend& backend() const { return *backend_; }
 
@@ -76,7 +96,7 @@ private:
     void touch();           //更新最近一次成功I/O时间。
 
     std::uint64_t id_;                 //Worker 内唯一会话编号，用于日志和映射索引。
-    UniqueFd clientFd_;                //客户端连接，析构时自动关闭。
+    ClientConnection client_;          //析构时在后端 fd 回收之后归还全局额度。
     UniqueFd upstreamFd_;              //选中后端的连接，析构时自动关闭。
     bool upstreamConnecting_;          //后端 connect 是否仍处于 EINPROGRESS 阶段。
     BackendLease backend_;             //被选中节点的 RAII 活动连接计数令牌。
@@ -86,7 +106,6 @@ private:
     bool upstreamReadClosed_;          //后端是否已发送 FIN/EOF。
     bool clientWriteShutdown_;         //是否已对客户端执行 shutdown(SHUT_WR)。
     bool upstreamWriteShutdown_;       //是否已对后端执行 shutdown(SHUT_WR)。
-    std::string clientAddress_;        //日志使用的客户端 ip:port。
     std::chrono::steady_clock::time_point createdAt_;    //用于判断后端连接超时。
     std::chrono::steady_clock::time_point lastActivity_; //用于清理空闲连接。
 };
