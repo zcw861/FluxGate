@@ -5,7 +5,6 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <cstring>
-#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -29,20 +28,6 @@ void setReuseAddress(int fd) {
     }
 }
 
-}
-
-void setNonBlocking(int fd) {
-    const int flags = ::fcntl(fd, F_GETFL, 0);
-    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-        throw systemError("fcntl(O_NONBLOCK) failed");
-    }
-}
-
-void setCloseOnExec(int fd) {
-    const int flags = ::fcntl(fd, F_GETFD, 0);
-    if (flags < 0 || ::fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0) {
-        throw systemError("fcntl(FD_CLOEXEC) failed");
-    }
 }
 
 void setTcpNoDelay(int fd) {
@@ -120,13 +105,11 @@ ResolvedEndpoint resolveTcpEndpoint(const std::string& host, std::uint16_t port)
 //UniqueFd负责中途失败时关闭 Socket；成功后 release() 把所有权交给调用者。
 int createListenSocket(const std::string& host, std::uint16_t port, int backlog) {
     const ResolvedEndpoint endpoint = resolveTcpEndpoint(host, port);
-    UniqueFd socketFd(::socket(endpoint.address.ss_family, SOCK_STREAM, IPPROTO_TCP));
+    UniqueFd socketFd(::socket(endpoint.address.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP));
     if (!socketFd.valid()) {
         throw systemError("socket failed");
     }
 
-    setCloseOnExec(socketFd.get());
-    setNonBlocking(socketFd.get());
     setReuseAddress(socketFd.get());
 
     if (::bind(socketFd.get(), reinterpret_cast<const sockaddr*>(&endpoint.address), endpoint.length) < 0) {
@@ -140,13 +123,11 @@ int createListenSocket(const std::string& host, std::uint16_t port, int backlog)
 
 //EINPROGRESS不是错误，表示连接将在后续EPOLLOUT事件中完成。
 ConnectResult connectNonBlocking(const ResolvedEndpoint& endpoint) {
-    UniqueFd socketFd(::socket(endpoint.address.ss_family, SOCK_STREAM, IPPROTO_TCP));
+    UniqueFd socketFd(::socket(endpoint.address.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP));
     if (!socketFd.valid()) {
         throw systemError("upstream socket failed");
     }
 
-    setCloseOnExec(socketFd.get());
-    setNonBlocking(socketFd.get());
     setTcpNoDelay(socketFd.get());
 
     const int status = ::connect(socketFd.get(), reinterpret_cast<const sockaddr*>(&endpoint.address), endpoint.length);

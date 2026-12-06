@@ -1,9 +1,9 @@
 #ifndef FLUXGATE_BYTEBUFFER_H
 #define FLUXGATE_BYTEBUFFER_H
 
-#include <algorithm>
 #include <cstddef>
-#include <vector>
+#include <cstring>
+#include <memory>
 
 namespace fluxgate {
 
@@ -17,22 +17,22 @@ namespace fluxgate {
 class ByteBuffer {
 public:
     explicit ByteBuffer(std::size_t capacity)
-        : storage_(capacity), readIndex_(0), writeIndex_(0) {}
+        : storage_(new char[capacity]), capacity_(capacity), readIndex_(0), writeIndex_(0) {}
 
     /** @brief 当前等待发送的字节数。 */
     std::size_t readableBytes() const { return writeIndex_ - readIndex_; }
 
     /** @brief 当前可直接写入的尾部空间。 */
-    std::size_t writableBytes() const { return storage_.size() - writeIndex_; }
+    std::size_t writableBytes() const { return capacity_ - writeIndex_; }
 
     bool empty() const { return readableBytes() == 0; }
-    bool full() const { return readableBytes() == storage_.size(); }
+    bool full() const { return readableBytes() == capacity_; }
 
     /** @brief 返回待发送数据起始地址，供 send() 使用。 */
-    const char* readData() const { return &storage_[readIndex_]; }
+    const char* readData() const { return storage_.get() + readIndex_; }
 
     /** @brief 返回可写区域起始地址，供 recv() 使用。 */
-    char* writeData() { return &storage_[writeIndex_]; }
+    char* writeData() { return storage_.get() + writeIndex_; }
 
     /** @brief recv() 成功后推进写游标。调用者必须保证 bytes 不超过 writableBytes()。 */
     void hasWritten(std::size_t bytes) { writeIndex_ += bytes; }
@@ -56,16 +56,15 @@ public:
     void makeWritable() {
         if (writableBytes() == 0 && readIndex_ > 0) {
             const std::size_t length = readableBytes();
-            std::copy(storage_.begin() + static_cast<std::ptrdiff_t>(readIndex_),
-                      storage_.begin() + static_cast<std::ptrdiff_t>(writeIndex_),
-                      storage_.begin());
+            std::memmove(storage_.get(), readData(), length);
             readIndex_ = 0;
             writeIndex_ = length;
         }
     }
 
 private:
-    std::vector<char> storage_; //创建会话时一次性分配的底层存储。
+    std::unique_ptr<char[]> storage_; //保留固定容量，只读取 recv 已写入的有效区间。
+    std::size_t capacity_;
     std::size_t readIndex_;     //第一个未发送字节的位置。
     std::size_t writeIndex_;    //下一个可写字节的位置。
 };

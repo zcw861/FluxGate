@@ -21,8 +21,6 @@ struct ConnectResult {
     bool connecting; // true 表示 connect 返回 EINPROGRESS，需等待 EPOLLOUT 完成。
 };
 
-void setNonBlocking(int fd); // 设置 O_NONBLOCK，保证系统调用不会阻塞 Worker。
-void setCloseOnExec(int fd); // 设置 FD_CLOEXEC，防止未来 exec 时泄漏描述符。
 void setTcpNoDelay(int fd);  // 设置 TCP_NODELAY，降低小包交互延迟。
 
 /** @brief 将单调时钟截止时间换算为 poll 的毫秒等待值。 */

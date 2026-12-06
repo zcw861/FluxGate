@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 #include "fluxgate/BackendPool.h"
+#include "fluxgate/ByteBuffer.h"
 #include "fluxgate/Config.h"
 #include "fluxgate/Net.h"
 #include "fluxgate/ProxySession.h"
@@ -214,6 +215,34 @@ void testWorkerAdmissionOwnership() {
             "draining worker left an open session or active lease");
 }
 
+void testTcpSocketFlags() {
+    fluxgate::UniqueFd listener(fluxgate::createListenSocket("127.0.0.1", 0, 16));
+    sockaddr_in address{};
+    socklen_t length = sizeof(address);
+    require(::getsockname(listener.get(), reinterpret_cast<sockaddr*>(&address), &length) == 0,
+            "could not discover TCP listener port");
+    const auto endpoint = fluxgate::resolveTcpEndpoint("127.0.0.1", ntohs(address.sin_port));
+    fluxgate::UniqueFd upstream(fluxgate::connectNonBlocking(endpoint).fd);
+    for (const int fd : {listener.get(), upstream.get()}) {
+        const int descriptorFlags = ::fcntl(fd, F_GETFD);
+        const int fileFlags = ::fcntl(fd, F_GETFL);
+        require(descriptorFlags >= 0 && (descriptorFlags & FD_CLOEXEC) != 0, "TCP socket is missing close-on-exec");
+        require(fileFlags >= 0 && (fileFlags & O_NONBLOCK) != 0, "TCP socket should be nonblocking");
+    }
+}
+
+void testByteBufferCompaction() {
+    fluxgate::ByteBuffer buffer(4);
+    std::memcpy(buffer.writeData(), "abcd", 4);
+    buffer.hasWritten(4);
+    buffer.consume(2);
+    buffer.makeWritable();
+    require(buffer.readableBytes() == 2 && buffer.writableBytes() == 2, "buffer did not reclaim space");
+    std::memcpy(buffer.writeData(), "ef", 2);
+    buffer.hasWritten(2);
+    require(buffer.full() && std::memcmp(buffer.readData(), "cdef", 4) == 0, "compaction changed buffer order");
+}
+
 void testImmediateRelay() {
     int pair[2];
     constexpr int flags = SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC;
@@ -290,6 +319,8 @@ int main() {
         testQueueOwnership();
         testConcurrentQueue();
         testWorkerAdmissionOwnership();
+        testTcpSocketFlags();
+        testByteBufferCompaction();
         testImmediateRelay();
         testWeightedLeastConnections();
         testUnhealthyBackendIsSkipped();
