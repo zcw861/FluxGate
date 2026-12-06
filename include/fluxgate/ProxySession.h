@@ -64,17 +64,15 @@ public:
     bool closing() const { return closing_; }
 
 private:
-    /** @brief 单次非阻塞读写操作的结果，用于区分正常阻塞、EOF 和真实错误。 */
-    enum class IoResult {
-        Progress,   //本次至少读写了一个字节。
-        WouldBlock, //当前无数据或发送缓冲区已满，等待下一次epoll事件。
-        Closed,     //recv/send返回0，对端已结束该方向。
-        Error       //出现不可恢复错误，应关闭会话。
+    enum class ReadResult {
+        Open, //已读完当前可用数据，或缓冲区已满。
+        Eof,
+        Error
     };
 
     bool finishUpstreamConnect(Metrics& metrics); // 用 SO_ERROR 确认 EINPROGRESS 连接结果。
-    IoResult readInto(int fd, ByteBuffer& buffer, Metrics& metrics, bool clientSide);
-    IoResult writeFrom(int fd, ByteBuffer& buffer);
+    ReadResult readInto(int fd, ByteBuffer& buffer, Metrics& metrics, bool clientSide);
+    bool writeFrom(int fd, ByteBuffer& buffer); //暂时无法写入时保留数据，真实错误才返回 false。
     bool updateHalfClose(); //在一侧读 EOF 且缓存排空后，关闭另一侧写方向。
     bool completed() const; //判断双向数据均已送出，且双方都收到写方向结束。
     void touch();           //更新最近一次成功I/O时间。

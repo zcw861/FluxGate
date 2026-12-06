@@ -54,12 +54,14 @@ ProxySession::~ProxySession() {}
 
 //一个入口统一处理客户端和后端事件。返回 false 时不立即析构，由 Worker 批次结束后延迟删除。
 bool ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& metrics) {
-    if (closing_) {
+    const bool clientSide = fd == clientFd_.get();
+    if (closing_ || (!clientSide && fd != upstreamFd_.get())) {
+        closing_ = true;
         return false;
     }
 
     //非阻塞connect完成时，EPOLLOUT只表示“结果可读取”，仍需SO_ERROR判断成功或失败。
-    if (fd == upstreamFd_.get() && upstreamConnecting_) {
+    if (!clientSide && upstreamConnecting_) {
         if ((events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) == 0U) {
             return true;
         }
@@ -88,43 +90,28 @@ bool ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& metrics) {
         return false;
     }
 
-    if (fd == clientFd_.get()) {
-        if (!clientReadClosed_ && !clientToUpstream_.full() && (events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0U) {
-            const IoResult result = readInto(clientFd_.get(), clientToUpstream_, metrics, true);
-            if (result == IoResult::Error) {
-                closing_ = true;
-                return false;
-            }
-            if (result == IoResult::Closed) {
-                clientReadClosed_ = true;
-            }
+    auto& outgoing = clientSide ? clientToUpstream_ : upstreamToClient_;
+    auto& incoming = clientSide ? upstreamToClient_ : clientToUpstream_;
+    bool& readClosed = clientSide ? clientReadClosed_ : upstreamReadClosed_;
+    if (!readClosed && !outgoing.full() && (events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0U) {
+        const bool bufferWasEmpty = outgoing.empty();
+        const auto result = readInto(fd, outgoing, metrics, clientSide);
+        if (result == ReadResult::Error) {
+            closing_ = true;
+            return false;
         }
-        if ((events & (EPOLLOUT | EPOLLHUP)) != 0U && !upstreamToClient_.empty()) {
-            const IoResult result = writeFrom(clientFd_.get(), upstreamToClient_);
-            if (result == IoResult::Error || result == IoResult::Closed) {
-                closing_ = true;
-                return false;
-            }
-        }
-    } else if (fd == upstreamFd_.get()) {
-        if (!upstreamReadClosed_ && !upstreamToClient_.full() && (events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0U) {
-            const IoResult result = readInto(upstreamFd_.get(), upstreamToClient_, metrics, false);
-            if (result == IoResult::Error) {
-                closing_ = true;
-                return false;
-            }
-            if (result == IoResult::Closed) {
-                upstreamReadClosed_ = true;
-            }
-        }
-        if ((events & (EPOLLOUT | EPOLLHUP)) != 0U && !clientToUpstream_.empty()) {
-            const IoResult result = writeFrom(upstreamFd_.get(), clientToUpstream_);
-            if (result == IoResult::Error || result == IoResult::Closed) {
+        readClosed = result == ReadResult::Eof;
+
+        //没有积压时先尝试非阻塞转发。已有积压继续等待目标端点的可写通知。
+        if (bufferWasEmpty && !outgoing.empty() && (!clientSide || !upstreamConnecting_)) {
+            const int targetFd = clientSide ? upstreamFd_.get() : clientFd_.get();
+            if (!writeFrom(targetFd, outgoing)) {
                 closing_ = true;
                 return false;
             }
         }
-    } else {
+    }
+    if ((events & (EPOLLOUT | EPOLLHUP)) != 0U && !writeFrom(fd, incoming)) {
         closing_ = true;
         return false;
     }
@@ -197,12 +184,11 @@ bool ProxySession::finishUpstreamConnect(Metrics& metrics) {
 }
 
 //循环recv直到内核无更多数据、缓冲区满、EOF或错误，适配epoll水平触发模式。
-ProxySession::IoResult ProxySession::readInto(int fd, ByteBuffer& buffer, Metrics& metrics, bool clientSide) {
-    bool progressed = false;
+ProxySession::ReadResult ProxySession::readInto(int fd, ByteBuffer& buffer, Metrics& metrics, bool clientSide) {
     for (;;) {
         buffer.makeWritable();
         if (buffer.writableBytes() == 0U) {
-            return progressed ? IoResult::Progress : IoResult::WouldBlock;
+            return ReadResult::Open;
         }
 
         const ssize_t count = ::recv(fd, buffer.writeData(), buffer.writableBytes(), 0);
@@ -214,46 +200,37 @@ ProxySession::IoResult ProxySession::readInto(int fd, ByteBuffer& buffer, Metric
             } else {
                 metrics.addBackendToClient(bytes);
             }
-            progressed = true;
             touch();
             continue;
         }
         if (count == 0) {
-            return IoResult::Closed;
+            return ReadResult::Eof;
         }
         if (errno == EINTR) {
             continue;
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            return progressed ? IoResult::Progress : IoResult::WouldBlock;
+            return ReadResult::Open;
         }
-        return IoResult::Error;
+        return ReadResult::Error;
     }
 }
 
 //循环send并处理短写；MSG_NOSIGNAL防止对已关闭连接写入时触发SIGPIPE。
-ProxySession::IoResult ProxySession::writeFrom(int fd, ByteBuffer& buffer) {
-    bool progressed = false;
+bool ProxySession::writeFrom(int fd, ByteBuffer& buffer) {
     while (!buffer.empty()) {
         const ssize_t count = ::send(fd, buffer.readData(), buffer.readableBytes(), MSG_NOSIGNAL);
         if (count > 0) {
             buffer.consume(static_cast<std::size_t>(count));
-            progressed = true;
             touch();
             continue;
         }
-        if (count == 0) {
-            return IoResult::Closed;
-        }
-        if (errno == EINTR) {
+        if (count < 0 && errno == EINTR) {
             continue;
         }
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            return progressed ? IoResult::Progress : IoResult::WouldBlock;
-        }
-        return IoResult::Error;
+        return count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
     }
-    return IoResult::Progress;
+    return true;
 }
 
 //一侧读EOF后先排空该方向缓存，再关闭目标侧写方向，保证已接收数据不丢失。

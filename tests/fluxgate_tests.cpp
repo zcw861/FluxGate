@@ -4,12 +4,14 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <iostream>
 #include <memory>
 #include <poll.h>
 #include <stdexcept>
 #include <string>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <thread>
 #include <utility>
@@ -17,6 +19,7 @@
 #include "fluxgate/BackendPool.h"
 #include "fluxgate/Config.h"
 #include "fluxgate/Net.h"
+#include "fluxgate/ProxySession.h"
 #include "fluxgate/SpscQueue.h"
 #include "fluxgate/Worker.h"
 
@@ -211,6 +214,34 @@ void testWorkerAdmissionOwnership() {
             "draining worker left an open session or active lease");
 }
 
+void testImmediateRelay() {
+    int pair[2];
+    constexpr int flags = SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC;
+    require(::socketpair(AF_UNIX, flags, 0, pair) == 0, "client socketpair failed");
+    fluxgate::UniqueFd clientFd(pair[0]);
+    fluxgate::UniqueFd clientPeer(pair[1]);
+    require(::socketpair(AF_UNIX, flags, 0, pair) == 0, "backend socketpair failed");
+    fluxgate::UniqueFd backendFd(pair[0]);
+    fluxgate::UniqueFd backendPeer(pair[1]);
+
+    fluxgate::BackendPool pool({{"test", "127.0.0.1", 19001, 1U}});
+    fluxgate::Metrics metrics;
+    fluxgate::ProxySession session(1, std::move(clientFd), std::move(backendFd),
+                                   false, pool.acquire(), 4096, "test");
+    const auto relay = [&](int sender, int source, int receiver) {
+        const char payload[] = "immediate relay";
+        char received[sizeof(payload)];
+        require(::send(sender, payload, sizeof(payload), 0) == static_cast<ssize_t>(sizeof(payload)),
+                "could not send proxy input");
+        require(session.handleEvent(source, EPOLLIN, metrics), "proxy closed while receiving data");
+        require(::recv(receiver, received, sizeof(received), 0) == static_cast<ssize_t>(sizeof(received)) &&
+                    std::memcmp(payload, received, sizeof(payload)) == 0,
+                "read event should forward data without waiting for a write event");
+    };
+    relay(clientPeer.get(), session.clientFd(), backendPeer.get());
+    relay(backendPeer.get(), session.upstreamFd(), clientPeer.get());
+}
+
 //权重 1:2 的两个空闲节点获得 6 个租约后，期望分配为 2:4。
 void testWeightedLeastConnections() {
     std::vector<fluxgate::BackendConfig> configs;
@@ -259,6 +290,7 @@ int main() {
         testQueueOwnership();
         testConcurrentQueue();
         testWorkerAdmissionOwnership();
+        testImmediateRelay();
         testWeightedLeastConnections();
         testUnhealthyBackendIsSkipped();
         std::cout << "all FluxGate tests passed\n";
