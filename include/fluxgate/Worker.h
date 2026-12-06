@@ -25,10 +25,15 @@ namespace fluxgate {
  *
  * 每个 Worker 拥有一个线程、一个 epoll、一个 eventfd 和自己的全部 ProxySession。
  * 主线程通过 SPSC 队列投递新连接，再写 eventfd 唤醒 Worker。会话状态由所属 Worker
- * 独占。主线程负责 start、enqueue、drainUntil、stop 和 join。
+ * 独占。主线程负责 start、tryEnqueue、drainUntil、stop 和 join。
  */
 class Worker : private NonCopyable {
 public:
+    struct AcceptedClient {
+        UniqueFd fd;
+        std::string address;
+    };
+
     Worker(std::size_t index, const AppConfig& config, BackendPool& backendPool, Metrics& metrics);
     ~Worker();
 
@@ -38,20 +43,12 @@ public:
     void join();  //等待线程完整清理队列和活动会话后退出。
 
     /**
-     * @brief 接管客户端连接。队列满、排空或停止时关闭连接。
-     * @return 是否成功入队。
+     * @brief 尝试投递客户端连接，入队后由队列接管。
+     * @return 成功入队返回 true。失败时调用者仍可投递到其他 Worker。
      */
-    bool enqueue(UniqueFd clientFd, std::string address);
-
-    /** @brief 返回当前活动会话数，供 Acceptor 选择负载较低的 Worker。 */
-    std::size_t activeSessions() const { return activeSessions_.load(std::memory_order_relaxed); }
+    bool tryEnqueue(AcceptedClient& client);
 
 private:
-    struct AcceptedClient {
-        UniqueFd fd;
-        std::string address;
-    };
-
     struct RegisteredSession {
         std::unique_ptr<ProxySession> session;
         std::uint32_t clientInterest;
@@ -87,7 +84,6 @@ private:
     std::thread thread_;
     SpscQueue<AcceptedClient> queue_;
     Sessions sessions_; //以会话编号索引，事件不依赖可能复用的 fd 数字。
-    std::atomic<std::size_t> activeSessions_;
     std::uint64_t nextSessionId_;        //仅由 Worker 线程访问，无需原子变量。
     Clock::time_point nextSessionDeadline_;
 };

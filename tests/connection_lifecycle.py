@@ -5,6 +5,7 @@ from contextlib import contextmanager, ExitStack
 import hashlib
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import subprocess
@@ -22,8 +23,9 @@ RESPONSE = bytes(range(250, -1, -1)) * 3072
 def wait_until(check, message, timeout=IO_TIMEOUT):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if check():
-            return
+        result = check()
+        if result:
+            return result
         time.sleep(0.01)
     raise AssertionError(message)
 
@@ -178,6 +180,31 @@ def test_connect_timeout(binary):
         print(f"connect timeout elapsed {elapsed:.3f} s", flush=True)
 
 
+def test_worker_dispatch_under_idle_skew(binary):
+    with gateway(binary, workers=4) as (_, backend, port, log), ExitStack() as connections:
+        def open_session():
+            client, upstream = connections.enter_context(connection(backend, port))
+            client_port = client.getsockname()[1]
+            registration = re.compile(rf"worker=(\d+) session=(\d+) client=127\.0\.0\.1:{client_port} backend=")
+            match = wait_until(lambda: registration.search(log.read_text(encoding="utf-8")),
+                               "admitted session did not register with a worker")
+            return client, upstream, int(match[1]), int(match[2])
+
+        idle_sessions = [open_session() for _ in range(64)]
+        assert sorted(entry[2] for entry in idle_sessions) == [index for index in range(4) for _ in range(16)]
+        for client, upstream, worker, session in idle_sessions:
+            if worker == 0:
+                client.close()
+                upstream.close()
+                marker = f"worker=0 session={session} closed:"
+                wait_until(lambda: marker in log.read_text(encoding="utf-8"),
+                           "session did not leave worker 0")
+
+        assigned_workers = [open_session()[2] for _ in range(32)]
+        counts = [assigned_workers.count(index) for index in range(4)]
+        assert max(counts) <= 16, f"new connections exceeded the worker batch: {counts}"
+
+
 def test_idle_timeout(binary):
     with gateway(binary, idle_timeout_seconds=1) as (process, backend, port, log):
         descriptors = Path(f"/proc/{process.pid}/fd")
@@ -243,11 +270,12 @@ def test_graceful_shutdown(binary):
 
 
 def test_shutdown_deadline(binary):
+    connection_count = 17  # One more than the maximum dispatch batch, so both workers have sessions.
     for timeout_ms in (300, 0):
         with gateway(binary, shutdown_timeout_ms=timeout_ms) as (process, backend, port, log):
             with ExitStack() as sockets:
                 peers = []
-                for _ in range(2):
+                for _ in range(connection_count):
                     client, upstream = sockets.enter_context(connection(backend, port))
                     client.sendall(b"x")
                     assert upstream.recv(1) == b"x", "connection was not established before shutdown"
@@ -261,15 +289,17 @@ def test_shutdown_deadline(binary):
                 assert process.wait(timeout=1.5) == 0
                 elapsed = time.monotonic() - started
             output = log.read_text(encoding="utf-8")
-            assert output.count("drain deadline reached forced_sessions=1") == 2, output
-            assert "final metrics accepted=2 active=0 rejected=0" in output, output
+            forced_sessions = list(map(int, re.findall(r"drain deadline reached forced_sessions=(\d+)", output)))
+            assert len(forced_sessions) == 2 and min(forced_sessions) > 0, output
+            assert sum(forced_sessions) == connection_count, output
+            assert f"final metrics accepted={connection_count} active=0 rejected=0" in output, output
             seconds = timeout_ms / 1000
             assert seconds * 0.8 <= elapsed < seconds + 1.0, f"{timeout_ms} ms deadline took {elapsed:.3f} s"
             print(f"SIGINT closed both workers' sessions at {timeout_ms} ms deadline in {elapsed:.3f} s", flush=True)
 
 
 if __name__ == "__main__":
-    for test in (test_client_half_close, test_backend_half_close, test_fd_reuse,
+    for test in (test_client_half_close, test_backend_half_close, test_fd_reuse, test_worker_dispatch_under_idle_skew,
                  test_connect_timeout, test_idle_timeout, test_stop_with_pending_probe,
                  test_graceful_shutdown, test_shutdown_deadline):
         test(sys.argv[1])

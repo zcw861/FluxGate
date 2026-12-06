@@ -35,7 +35,6 @@ Worker::Worker(std::size_t index, const AppConfig& config, BackendPool& backendP
       draining_(false),
       drainDeadline_(Clock::time_point::max()),
       queue_(static_cast<std::size_t>(config.backlog) * 4U),
-      activeSessions_(0),
       nextSessionId_(1),
       nextSessionDeadline_(Clock::time_point::max()) {
     if (!epollFd_.valid()) {
@@ -106,11 +105,10 @@ void Worker::wake() {
 }
 
 //成功发布后队列持有 fd，唤醒结果独立于所有权转移。
-bool Worker::enqueue(UniqueFd clientFd, std::string address) {
+bool Worker::tryEnqueue(AcceptedClient& client) {
     if (!running_.load() || draining_.load(std::memory_order_relaxed)) {
         return false;
     }
-    AcceptedClient client = { std::move(clientFd), std::move(address) };
     if (!queue_.tryPush(std::move(client))) {
         return false;
     }
@@ -281,7 +279,6 @@ void Worker::createSession(AcceptedClient client) {
         return;
     }
 
-    activeSessions_.fetch_add(1, std::memory_order_relaxed);
     metrics_.onOpened();
 
     const auto& session = *created->second.session;
@@ -307,7 +304,6 @@ void Worker::closeSession(std::uint64_t id, const char* reason) {
 
     removeSessionInterests(found->second);
     sessions_.erase(found);
-    activeSessions_.fetch_sub(1, std::memory_order_relaxed);
     metrics_.onClosed();
 
     FG_LOG_DEBUG("worker=%zu session=%llu closed: %s", index_, static_cast<unsigned long long>(id), reason);

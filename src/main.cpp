@@ -81,20 +81,41 @@ Options parseOptions(int argc, char* argv[]) {
     return options;
 }
 
-//从轮转起点开始寻找活动会话数最少的 Worker，兼顾负载与同分公平性。
-std::size_t selectWorker(const std::vector<std::unique_ptr<fluxgate::Worker> >& workers, std::size_t cursor) {
-    std::size_t selected = cursor % workers.size();
-    std::size_t minimum = workers[selected]->activeSessions();
-    for (std::size_t i = 1; i < workers.size(); ++i) {
-        const std::size_t index = (cursor + i) % workers.size();
-        const std::size_t active = workers[index]->activeSessions();
-        if (active < minimum) {
-            selected = index;
-            minimum = active;
+class ClientDispatcher {
+public:
+    ClientDispatcher(const std::vector<std::unique_ptr<fluxgate::Worker> >& workers, std::size_t acceptBatch)
+        : workers_(workers),
+          batchSize_(std::max<std::size_t>(1, std::min<std::size_t>(16, acceptBatch / workers.size()))),
+          nextWorker_(0),
+          remaining_(batchSize_) {}
+
+    bool dispatch(fluxgate::Worker::AcceptedClient client) {
+        for (std::size_t tried = 0; tried < workers_.size(); ++tried) {
+            if (workers_[nextWorker_]->tryEnqueue(client)) {
+                if (--remaining_ == 0) {
+                    advance();
+                }
+                return true;
+            }
+            advance();
         }
+        return false;
     }
-    return selected;
-}
+
+private:
+    //有限的连续接入保留 Worker 的局部性，达到额度或当前队列不可用时向后轮转。
+    void advance() {
+        if (++nextWorker_ == workers_.size()) {
+            nextWorker_ = 0;
+        }
+        remaining_ = batchSize_;
+    }
+
+    const std::vector<std::unique_ptr<fluxgate::Worker> >& workers_;
+    const std::size_t batchSize_;
+    std::size_t nextWorker_;
+    std::size_t remaining_;
+};
 
 class StatsReporter {
 public:
@@ -192,8 +213,8 @@ int main(int argc, char* argv[]) {
                     config.workers, config.backends.size());
 
         pollfd descriptors[] = {{shutdownFd.get(), POLLIN, 0}, {listenFd.get(), POLLIN, 0}};
-        std::size_t dispatchCursor = 0;
-        constexpr int acceptedPerPoll = 64;
+        constexpr std::size_t acceptedPerPoll = 64;
+        ClientDispatcher dispatcher(workers, acceptedPerPoll);
 
         for (;;) {
             const int ready = ::poll(descriptors, 2, -1);
@@ -214,7 +235,7 @@ int main(int argc, char* argv[]) {
             }
 
             //每批接入后重新检查信号，持续有新连接时也能进入排空。
-            for (int accepted = 0; accepted < acceptedPerPoll; ++accepted) {
+            for (std::size_t accepted = 0; accepted < acceptedPerPoll; ++accepted) {
                 sockaddr_storage address;
                 std::memset(&address, 0, sizeof(address));
                 socklen_t length = sizeof(address);
@@ -240,8 +261,7 @@ int main(int argc, char* argv[]) {
                     continue;
                 }
 
-                const std::size_t workerIndex = selectWorker(workers, dispatchCursor++);
-                if (!workers[workerIndex]->enqueue(std::move(clientFd), fluxgate::peerAddress(address))) {
+                if (!dispatcher.dispatch({std::move(clientFd), fluxgate::peerAddress(address)})) {
                     metrics.onRejected();
                 }
             }

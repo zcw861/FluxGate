@@ -151,24 +151,21 @@ void testWorkerAdmissionOwnership() {
     fluxgate::Worker worker(0, config, pool, metrics);
 
     int pair[2];
-    require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0, "socketpair failed");
-    fluxgate::UniqueFd rejected(pair[0]);
-    fluxgate::UniqueFd stoppedPeer(pair[1]);
-    const int rejectedFd = rejected.get();
-    require(!worker.enqueue(std::move(rejected), "test"), "stopped worker accepted a connection");
-    require(::fcntl(rejectedFd, F_GETFD) == -1 && errno == EBADF, "rejected socket was left open");
-
     require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) == 0,
             "socketpair failed");
-    fluxgate::UniqueFd accepted(pair[0]);
+    fluxgate::Worker::AcceptedClient accepted{fluxgate::UniqueFd(pair[0]), "test"};
     fluxgate::UniqueFd peer(pair[1]);
-    const int acceptedFd = accepted.get();
+    const int acceptedFd = accepted.fd.get();
+    require(!worker.tryEnqueue(accepted), "stopped worker accepted a connection");
+    require(accepted.fd.get() == acceptedFd && ::fcntl(acceptedFd, F_GETFD) >= 0,
+            "rejected admission must leave the socket with the dispatcher");
     worker.start();
     failNextWrite = true;
-    const bool queued = worker.enqueue(std::move(accepted), "test");
+    const bool queued = worker.tryEnqueue(accepted);
     const bool notificationFailed = !failNextWrite;
     failNextWrite = false;
-    require(queued && notificationFailed, "notification failure changed the admission result");
+    require(queued && !accepted.fd.valid() && notificationFailed,
+            "notification failure changed the admission result or fd ownership");
 
     pollfd ready = {listener.get(), POLLIN, 0};
     require(::poll(&ready, 1, 3000) == 1 && (ready.revents & POLLIN) != 0,
@@ -178,25 +175,27 @@ void testWorkerAdmissionOwnership() {
     worker.stop();
     worker.join();
     require(::fcntl(acceptedFd, F_GETFD) == -1 && errno == EBADF, "worker left the admitted socket open");
-    require(worker.activeSessions() == 0 && pool.all().front()->activeConnections() == 0, "session lease was not released");
+    require(metrics.snapshot().find(" active=0 ") != std::string::npos && pool.all().front()->activeConnections() == 0,
+            "session lease was not released");
 
     require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) == 0,
             "socketpair for draining failed");
-    fluxgate::UniqueFd pending(pair[0]);
+    fluxgate::Worker::AcceptedClient pending{fluxgate::UniqueFd(pair[0]), "test"};
     fluxgate::UniqueFd drainingPeer(pair[1]);
-    const int pendingFd = pending.get();
+    const int pendingFd = pending.fd.get();
     worker.start();
     failNextWrite = true;
-    const bool pendingQueued = worker.enqueue(std::move(pending), "test");
+    const bool pendingQueued = worker.tryEnqueue(pending);
     failNextWrite = false;
     require(pendingQueued, "worker did not admit the connection before draining");
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     worker.drainUntil(deadline);
 
     require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0, "socketpair failed");
-    fluxgate::UniqueFd refused(pair[0]);
+    fluxgate::Worker::AcceptedClient refused{fluxgate::UniqueFd(pair[0]), "test"};
     fluxgate::UniqueFd refusedPeer(pair[1]);
-    require(!worker.enqueue(std::move(refused), "test"), "draining worker accepted a new connection");
+    require(!worker.tryEnqueue(refused) && refused.fd.valid(), "draining worker consumed a rejected connection");
+    refused.fd.reset();
     pollfd refusedReady = {refusedPeer.get(), POLLIN, 0};
     char byte;
     require(::poll(&refusedReady, 1, 1000) == 1 && ::recv(refusedPeer.get(), &byte, 1, MSG_DONTWAIT) == 0,
@@ -211,7 +210,7 @@ void testWorkerAdmissionOwnership() {
     worker.join();
     require(std::chrono::steady_clock::now() < deadline, "the drained worker waited for its deadline");
     require(::fcntl(pendingFd, F_GETFD) == -1 && errno == EBADF, "worker leaked a drained descriptor");
-    require(worker.activeSessions() == 0 && pool.all().front()->activeConnections() == 0,
+    require(metrics.snapshot().find(" active=0 ") != std::string::npos && pool.all().front()->activeConnections() == 0,
             "draining worker left an open session or active lease");
 }
 
