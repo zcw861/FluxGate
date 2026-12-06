@@ -28,6 +28,11 @@ void setReuseAddress(int fd) {
     }
 }
 
+bool coversIpv4Loopback(in_addr_t address) {
+    const auto hostAddress = ntohl(address);
+    return hostAddress == INADDR_ANY || hostAddress == INADDR_LOOPBACK;
+}
+
 }
 
 void setTcpNoDelay(int fd) {
@@ -102,9 +107,46 @@ ResolvedEndpoint resolveTcpEndpoint(const std::string& host, std::uint16_t port)
     return endpoint;
 }
 
+bool listenerCoversIpv4Loopback(const ResolvedEndpoint& endpoint) {
+    if (endpoint.address.ss_family == AF_INET) {
+        const auto* address = reinterpret_cast<const sockaddr_in*>(&endpoint.address);
+        return coversIpv4Loopback(address->sin_addr.s_addr);
+    }
+    if (endpoint.address.ss_family != AF_INET6) {
+        return false;
+    }
+
+    const auto& address = reinterpret_cast<const sockaddr_in6*>(&endpoint.address)->sin6_addr;
+    if (!IN6_IS_ADDR_UNSPECIFIED(&address)) {
+        if (!IN6_IS_ADDR_V4MAPPED(&address)) {
+            return false;
+        }
+        in_addr_t mapped;
+        std::memcpy(&mapped, &address.s6_addr[12], sizeof(mapped));
+        if (!coversIpv4Loopback(mapped)) {
+            return false;
+        }
+    }
+
+    //查询当前网络命名空间中 TCP6 套接字的默认行为，无需占用监听端口。
+    const UniqueFd probe(::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP));
+    if (!probe.valid()) {
+        throw systemError("IPv6 socket failed");
+    }
+    int v6Only = 0;
+    socklen_t length = sizeof(v6Only);
+    if (::getsockopt(probe.get(), IPPROTO_IPV6, IPV6_V6ONLY, &v6Only, &length) < 0) {
+        throw systemError("getsockopt(IPV6_V6ONLY) failed");
+    }
+    return v6Only == 0;
+}
+
 //UniqueFd负责中途失败时关闭 Socket；成功后 release() 把所有权交给调用者。
 int createListenSocket(const std::string& host, std::uint16_t port, int backlog, bool noDelay, int deferAcceptSeconds) {
-    const ResolvedEndpoint endpoint = resolveTcpEndpoint(host, port);
+    return createListenSocket(resolveTcpEndpoint(host, port), backlog, noDelay, deferAcceptSeconds);
+}
+
+int createListenSocket(const ResolvedEndpoint& endpoint, int backlog, bool noDelay, int deferAcceptSeconds) {
     UniqueFd socketFd(::socket(endpoint.address.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP));
     if (!socketFd.valid()) {
         throw systemError("socket failed");

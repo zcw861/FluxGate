@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
+import errno
 import hashlib
 import http.client
 import os
@@ -527,6 +528,40 @@ def management_get(port, path):
         client.close()
 
 
+def test_listener_configuration(binary):
+    with tempfile.TemporaryDirectory(prefix="fluxgate-listener-") as directory, socket.socket() as reserved:
+        reserved.bind((ADDRESS, 0))
+        reserved.listen()
+        port = reserved.getsockname()[1]
+        configuration = Path(directory, "gateway.conf")
+        cases = [(ADDRESS, port, True), ("0.0.0.0", port, True), ("127.1", port, True),
+                 ("127.0.0.2", port, False), (ADDRESS, 0, False)]
+        try:
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as ipv6:
+                v6_only = bool(ipv6.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY))
+        except OSError as error:
+            if error.errno not in (errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT):
+                raise
+        else:
+            cases.extend([("::1", port, False), ("::", port, not v6_only)])
+            if not v6_only:
+                cases.extend([("::ffff:127.0.0.1", port, True), ("::ffff:127.0.0.2", port, False)])
+
+        def run(host, admin, *options):
+            configuration.write_text(f"[server]\nlisten_host={host}\nlisten_port={port}\nmanagement_port={admin}\n"
+                                     f"[backend test]\nhost={ADDRESS}\nport=19001\n", encoding="utf-8")
+            return subprocess.run([binary, *options, "-c", str(configuration)], text=True, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, timeout=IO_TIMEOUT)
+
+        for host, admin, conflict in cases:
+            result = run(host, admin, "--check")
+            assert (result.returncode != 0) == conflict, (host, admin, result.stdout)
+            if conflict:
+                assert "management_port conflicts with the data listener" in result.stdout, result.stdout
+        startup = run(ADDRESS, port)
+        assert startup.returncode != 0 and "management_port conflicts with the data listener" in startup.stdout
+
+
 def test_management(binary):
     admin_port = management_port()
     with gateway(binary, management_port=admin_port, max_connections=1, shutdown_timeout_ms=2000) as (
@@ -769,7 +804,7 @@ if __name__ == "__main__":
                  test_worker_dispatch_under_idle_skew,
                  test_connect_timeout, test_idle_timeout, test_parallel_health_probe,
                  test_health_probe_budget_and_rotation, test_stop_with_pending_probe,
-                 test_graceful_shutdown, test_shutdown_deadline, test_management,
+                 test_graceful_shutdown, test_shutdown_deadline, test_listener_configuration, test_management,
                  test_management_backend_unavailable, test_management_waits_for_first_probe, test_backend_drain_reload):
         test(sys.argv[1])
         print(f"{test.__name__} passed", flush=True)

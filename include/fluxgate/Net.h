@@ -32,9 +32,14 @@ bool notifyEventFd(int fd);
 /** @brief 创建非阻塞监听 Socket，可预设 TCP_NODELAY 和 TCP_DEFER_ACCEPT。 */
 int createListenSocket(const std::string& host, std::uint16_t port, int backlog,
                        bool noDelay = false, int deferAcceptSeconds = 0);
+int createListenSocket(const ResolvedEndpoint& endpoint, int backlog,
+                       bool noDelay = false, int deferAcceptSeconds = 0);
 
 /** @brief 使用 getaddrinfo 将主机名和端口解析为 sockaddr。 */
 ResolvedEndpoint resolveTcpEndpoint(const std::string& host, std::uint16_t port);
+
+/** @brief 判断该监听地址是否覆盖同端口的 127.0.0.1。 */
+bool listenerCoversIpv4Loopback(const ResolvedEndpoint& endpoint);
 
 /** @brief 发起非阻塞后端连接；立即成功或 EINPROGRESS 都视为正常结果。 */
 ConnectResult connectNonBlocking(const ResolvedEndpoint& endpoint);

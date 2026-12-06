@@ -359,6 +359,11 @@ int main(int argc, char* argv[]) {
         if (!options.checkOnly) {
             signalFd = createSignalFd();
         }
+        const auto listenEndpoint = fluxgate::resolveTcpEndpoint(config.listenHost, config.listenPort);
+        if (config.managementPort == config.listenPort && fluxgate::listenerCoversIpv4Loopback(listenEndpoint)) {
+            throw std::runtime_error("management_port conflicts with the data listener on 127.0.0.1:" +
+                                     std::to_string(config.managementPort));
+        }
         fluxgate::BackendPool backendPool(config.backends);
 
         if (options.checkOnly) {
@@ -367,8 +372,8 @@ int main(int argc, char* argv[]) {
             return 0;
         }
 
-        fluxgate::UniqueFd listenFd(fluxgate::createListenSocket(config.listenHost, config.listenPort,
-                                                               config.backlog, true, config.deferAcceptSeconds));
+        fluxgate::UniqueFd listenFd(fluxgate::createListenSocket(listenEndpoint, config.backlog,
+                                                               true, config.deferAcceptSeconds));
         fluxgate::Metrics metrics(config.workers);
         fluxgate::ConnectionBudget budget(config.maxConnections);
         fluxgate::AdmissionBackoff backoff;
