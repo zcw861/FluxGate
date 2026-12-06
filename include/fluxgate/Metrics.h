@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <iosfwd>
 #include <string>
 
 namespace fluxgate {
@@ -59,6 +60,7 @@ public:
 
     /** @brief 返回当前全部指标的单行文本。 */
     std::string snapshot() const;
+    void writePrometheus(std::ostream& stream) const;
 
 private:
     std::atomic<std::uint64_t> accepted_;

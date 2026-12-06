@@ -55,6 +55,7 @@ void testConfigParser() {
     const fluxgate::AppConfig config = fluxgate::ConfigLoader::load(path);
     require(config.listenHost == "127.0.0.1", "listen host was not parsed");
     require(config.listenPort == 18080, "listen port was not parsed");
+    require(config.managementPort == 0, "management should be opt-in for older configurations");
     require(config.workers == 2U, "worker count was not parsed");
     require(config.maxConnections == 4096U && config.pendingPerWorker == 1024U,
             "existing configurations did not get admission defaults");

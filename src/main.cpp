@@ -25,6 +25,7 @@
 #include "fluxgate/ConnectionBudget.h"
 #include "fluxgate/HealthChecker.h"
 #include "fluxgate/Logger.h"
+#include "fluxgate/ManagementServer.h"
 #include "fluxgate/Metrics.h"
 #include "fluxgate/Net.h"
 #include "fluxgate/UniqueFd.h"
@@ -238,6 +239,12 @@ int main(int argc, char* argv[]) {
         healthChecker.start();
 
         StatsReporter statsReporter(metrics, backendPool, budget, workers, config.statsIntervalSeconds);
+        std::unique_ptr<fluxgate::ManagementServer> management;
+        if (config.managementPort != 0) {
+            management.reset(new fluxgate::ManagementServer(config.managementPort, metrics, backendPool,
+                                                             budget, backoff, workers));
+            FG_LOG_INFO("management listening on 127.0.0.1:%u", static_cast<unsigned int>(config.managementPort));
+        }
 
         FG_LOG_INFO("FluxGate listening on %s:%u with %zu worker(s) and %zu backend(s)",
                     config.listenHost.c_str(), static_cast<unsigned int>(config.listenPort),
@@ -316,6 +323,9 @@ int main(int argc, char* argv[]) {
             dispatcher.wakeWorkers();
         }
 
+        if (management) {
+            management->beginDrain();
+        }
         listenFd.reset();
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(config.shutdownTimeoutMs);
         for (const auto& worker : workers) {
@@ -328,6 +338,7 @@ int main(int argc, char* argv[]) {
             worker->join();
         }
 
+        management.reset();
         statsReporter.stop();
         FG_LOG_INFO("FluxGate stopped; final metrics %s connections_in_use=%zu connection_limit=%zu",
                     metrics.snapshot().c_str(), budget.inUse(), budget.limit());

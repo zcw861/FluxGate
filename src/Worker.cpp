@@ -109,13 +109,11 @@ void Worker::wake() {
 
 //成功发布后队列持有 fd，唤醒结果独立于所有权转移。
 bool Worker::tryEnqueue(ClientConnection& client) {
-    if (!running_.load() || draining_.load(std::memory_order_relaxed)) {
-        return false;
-    }
-    if (!queue_.tryPush(std::move(client))) {
-        return false;
-    }
-    return true;
+    return accepting() && queue_.tryPush(std::move(client));
+}
+
+bool Worker::accepting() const noexcept {
+    return running_.load(std::memory_order_relaxed) && !draining_.load(std::memory_order_relaxed);
 }
 
 Worker::Clock::time_point Worker::drainDeadline() const {

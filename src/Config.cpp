@@ -71,6 +71,8 @@ void assignServerValue(AppConfig& config, const std::string& key, const std::str
         config.listenHost = value;
     } else if (key == "listen_port") {
         config.listenPort = static_cast<std::uint16_t>(parseLong(value, key, 1, 65535));
+    } else if (key == "management_port") {
+        config.managementPort = static_cast<std::uint16_t>(parseLong(value, key, 0, 65535));
     } else if (key == "workers") {
         config.workers = lower(value) == "auto"
             ? automaticWorkerCount()
@@ -121,6 +123,7 @@ void assignHealthValue(AppConfig& config, const std::string& key, const std::str
 AppConfig::AppConfig()
     : listenHost("0.0.0.0"),
       listenPort(8080),
+      managementPort(0),
       workers(4),
       backlog(1024),
       maxConnections(4096),

@@ -43,6 +43,7 @@ public:
      * @return 成功入队返回 true。失败时调用者仍可投递到其他 Worker。
      */
     bool tryEnqueue(ClientConnection& client);
+    bool accepting() const noexcept;
     void wake(); //通知事件循环处理已发布的接入任务或停止状态。
     std::size_t pendingConnections() const noexcept { return queue_.sizeEstimate(); }
 

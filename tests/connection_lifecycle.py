@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
 import hashlib
+import http.client
 import os
 from pathlib import Path
 import re
@@ -33,7 +34,8 @@ def wait_until(check, message, timeout=IO_TIMEOUT):
 
 @contextmanager
 def gateway(binary, *, backend_backlog=socket.SOMAXCONN, prefill_backend=False,
-            health_timeout_ms=100, **server_settings):
+            health_timeout_ms=100, health_interval_ms=60000, health_failure_threshold=3,
+            **server_settings):
     with tempfile.TemporaryDirectory(prefix="fluxgate-lifecycle-") as directory, ExitStack() as connections:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as backend:
             backend.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
@@ -61,7 +63,8 @@ def gateway(binary, *, backend_backlog=socket.SOMAXCONN, prefill_backend=False,
             config.write_text(
                 "[server]\n"
                 + "\n".join(f"{key} = {value}" for key, value in settings.items())
-                + f"\n[health_check]\ninterval_ms = 60000\ntimeout_ms = {health_timeout_ms}\n"
+                + f"\n[health_check]\ninterval_ms = {health_interval_ms}\ntimeout_ms = {health_timeout_ms}\n"
+                + f"failure_threshold = {health_failure_threshold}\n"
                 + f"\n[backend test]\nhost = {ADDRESS}\nport = {backend.getsockname()[1]}\n",
                 encoding="utf-8",
             )
@@ -203,6 +206,37 @@ def test_connection_budget_recovery(binary):
         assert "rejected_budget=8 rejected_pending_queue=0" in output, output
         assert "connections_in_use=0 connection_limit=2" in output, output
         print("2 live slots, 8 budget rejections, existing traffic and new admission verified", flush=True)
+
+
+def test_pending_capacity_recovery(binary):
+    with gateway(binary, workers=1, max_connections=32, pending_per_worker=1) as (process, backend, port, log):
+        with ExitStack() as clients:
+            # Build up the kernel accept queue before Acceptor can wake the Worker.
+            process.send_signal(signal.SIGSTOP)
+            try:
+                os.waitid(os.P_PID, process.pid, os.WSTOPPED)
+                burst = [clients.enter_context(socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT))
+                         for _ in range(8)]
+            finally:
+                process.send_signal(signal.SIGCONT)
+            upstream, _ = backend.accept()
+            with upstream:
+                upstream.settimeout(IO_TIMEOUT)
+                burst[0].sendall(b"q")
+                assert upstream.recv(1) == b"q", "the first queued connection was not forwarded"
+                assert burst[-1].recv(1) == b"", "the burst did not saturate the pending queue"
+            for client in burst:
+                client.close()
+
+        with connection(backend, port) as (client, upstream):
+            client.sendall(b"r")
+            assert upstream.recv(1) == b"r", "worker queue did not recover after the burst"
+        process.terminate()
+        assert process.wait(timeout=IO_TIMEOUT) == 0
+        output = log.read_text(encoding="utf-8")
+        rejected = re.search(r"final metrics .*?rejected_budget=0 rejected_pending_queue=(\d+)", output)
+        assert rejected and int(rejected.group(1)) > 0, output
+        print(f"Worker pending queue rejected {rejected.group(1)} clients with global budget remaining", flush=True)
 
 
 def test_fd_exhaustion_backoff(binary):
@@ -388,11 +422,96 @@ def test_shutdown_deadline(binary):
             print(f"SIGINT closed both workers' sessions at {timeout_ms} ms deadline in {elapsed:.3f} s", flush=True)
 
 
+def management_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+        reservation.bind((ADDRESS, 0))
+        return reservation.getsockname()[1]
+
+
+def management_get(port, path):
+    client = http.client.HTTPConnection(ADDRESS, port, timeout=IO_TIMEOUT)
+    try:
+        client.request("GET", path)
+        reply = client.getresponse()
+        return reply.status, reply.getheader("Content-Type"), reply.read().decode("utf-8")
+    finally:
+        client.close()
+
+
+def test_management(binary):
+    admin_port = management_port()
+    with gateway(binary, management_port=admin_port, max_connections=1, shutdown_timeout_ms=2000) as (
+            process, backend, port, log):
+        assert management_get(admin_port, "/livez")[0] == 200
+        assert management_get(admin_port, "/readyz")[0] == 200
+        assert management_get(admin_port, "/missing")[0] == 404
+        try:
+            with socket.create_connection(("127.0.0.2", admin_port), timeout=1):
+                raise AssertionError("management port accepted a connection on a different address")
+        except ConnectionRefusedError:
+            pass
+
+        with connection(backend, port) as (client, upstream):
+            assert management_get(admin_port, "/readyz")[0] == 503
+            with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as excess:
+                assert excess.recv(1) == b"", "management traffic changed the data-plane budget"
+
+            with socket.create_connection((ADDRESS, admin_port), timeout=IO_TIMEOUT) as partial:
+                partial.sendall(b"GET /livez HTTP/1.1\r\nHost: localhost\r\n")
+                client.sendall(b"request")
+                assert upstream.recv(7, socket.MSG_WAITALL) == b"request"
+                upstream.sendall(b"reply")
+                assert client.recv(5, socket.MSG_WAITALL) == b"reply"
+                partial.settimeout(2)
+                assert partial.recv(1) == b"", "incomplete management request exceeded the time bound"
+
+            status, content_type, metrics = management_get(admin_port, "/metrics")
+            assert status == 200 and "version=0.0.4" in content_type
+            for sample in (
+                "fluxgate_connection_limit 1",
+                "fluxgate_connections_in_use 1",
+                "fluxgate_pending_connections 0",
+                "fluxgate_sessions{state=\"forwarding\"} 1",
+                "fluxgate_connections_rejected_total{reason=\"budget\"} 1",
+                "fluxgate_forwarded_bytes_total{direction=\"client_to_backend\"} 7",
+                "fluxgate_forwarded_bytes_total{direction=\"backend_to_client\"} 5",
+                "fluxgate_backend_healthy{backend=\"test\"} 1",
+            ):
+                assert sample in metrics.splitlines(), metrics
+
+        wait_until(lambda: management_get(admin_port, "/readyz")[0] == 200,
+                   "readiness did not recover when an admission permit was freed")
+        with connection(backend, port) as (client, upstream):
+            process.terminate()
+            wait_until(lambda: "shutdown requested" in log.read_text(encoding="utf-8"),
+                       "gateway did not begin draining")
+            assert management_get(admin_port, "/livez")[0] == 200
+            assert management_get(admin_port, "/readyz")[0] == 503
+            client.shutdown(socket.SHUT_WR)
+            upstream.shutdown(socket.SHUT_WR)
+            assert process.wait(timeout=IO_TIMEOUT) == 0
+        print("loopback management, budget readiness, byte counts, request deadline and drain verified", flush=True)
+
+
+def test_management_backend_unavailable(binary):
+    admin_port = management_port()
+    with gateway(binary, management_port=admin_port, health_interval_ms=200,
+                 health_failure_threshold=1) as (_, backend, _, _):
+        assert management_get(admin_port, "/readyz")[0] == 200
+        backend.close()
+        wait_until(lambda: management_get(admin_port, "/readyz")[0] == 503,
+                   "readiness did not reflect the last backend being unhealthy")
+        assert management_get(admin_port, "/livez")[0] == 200
+        assert 'fluxgate_backend_healthy{backend="test"} 0' in management_get(admin_port, "/metrics")[2]
+
+
 if __name__ == "__main__":
     for test in (test_client_half_close, test_backend_half_close, test_simultaneous_half_close,
-                 test_fd_reuse, test_connection_budget_recovery, test_fd_exhaustion_backoff,
+                 test_fd_reuse, test_connection_budget_recovery, test_pending_capacity_recovery,
+                 test_fd_exhaustion_backoff,
                  test_worker_dispatch_under_idle_skew,
                  test_connect_timeout, test_idle_timeout, test_stop_with_pending_probe,
-                 test_graceful_shutdown, test_shutdown_deadline):
+                 test_graceful_shutdown, test_shutdown_deadline, test_management,
+                 test_management_backend_unavailable):
         test(sys.argv[1])
         print(f"{test.__name__} passed", flush=True)

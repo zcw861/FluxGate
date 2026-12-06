@@ -93,4 +93,35 @@ std::string Metrics::snapshot() const {
     return stream.str();
 }
 
+void Metrics::writePrometheus(std::ostream& stream) const {
+    const auto connecting = connecting_.load(std::memory_order_relaxed);
+    const auto active = active_.load(std::memory_order_relaxed);
+    const auto forwarding = active > connecting ? active - connecting : 0;
+    stream << "# TYPE fluxgate_connections_accepted_total counter\n"
+           << "fluxgate_connections_accepted_total " << accepted_.load(std::memory_order_relaxed) << '\n'
+           << "# TYPE fluxgate_upstream_connect_failures_total counter\n"
+           << "fluxgate_upstream_connect_failures_total " << connectFailures_.load(std::memory_order_relaxed) << '\n'
+           << "# TYPE fluxgate_accept_resource_exhaustion_total counter\n"
+           << "fluxgate_accept_resource_exhaustion_total " << acceptResourceExhaustion_.load(std::memory_order_relaxed)
+           << '\n'
+           << "# TYPE fluxgate_sessions gauge\n"
+           << "fluxgate_sessions{state=\"connecting\"} " << connecting << '\n'
+           << "fluxgate_sessions{state=\"forwarding\"} " << forwarding << '\n'
+           << "# TYPE fluxgate_forwarded_bytes_total counter\n"
+           << "fluxgate_forwarded_bytes_total{direction=\"client_to_backend\"} "
+           << clientToBackendBytes_.load(std::memory_order_relaxed) << '\n'
+           << "fluxgate_forwarded_bytes_total{direction=\"backend_to_client\"} "
+           << backendToClientBytes_.load(std::memory_order_relaxed) << '\n'
+           << "# TYPE fluxgate_connections_rejected_total counter\n";
+    for (std::size_t index = 0; index < rejectedByReason_.size(); ++index) {
+        stream << "fluxgate_connections_rejected_total{reason=\"" << rejectReasons[index] << "\"} "
+               << rejectedByReason_[index].load(std::memory_order_relaxed) << '\n';
+    }
+    stream << "# TYPE fluxgate_session_closures_total counter\n";
+    for (std::size_t index = 0; index < closedByReason_.size(); ++index) {
+        stream << "fluxgate_session_closures_total{reason=\"" << closeReasons[index] << "\"} "
+               << closedByReason_[index].load(std::memory_order_relaxed) << '\n';
+    }
+}
+
 }

@@ -20,6 +20,7 @@ struct BackendConfig {
 struct AppConfig {
     std::string listenHost;                  //代理监听地址。
     std::uint16_t listenPort;                //代理监听端口。
+    std::uint16_t managementPort;            //本机管理端口，0 表示关闭。
     std::size_t workers;                     //Worker Reactor线程数量。
     int backlog;                             //listen()等待 accept 的全连接队列提示值。
     std::size_t maxConnections;              //整个进程的待接入、建连和转发总预算。

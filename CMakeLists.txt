@@ -30,6 +30,7 @@ add_library(fluxgate_core
     src/Config.cpp
     src/HealthChecker.cpp
     src/Logger.cpp
+    src/ManagementServer.cpp
     src/Metrics.cpp
     src/Net.cpp
     src/ProxySession.cpp
