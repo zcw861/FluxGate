@@ -41,11 +41,6 @@ ConnectResult connectNonBlocking(const ResolvedEndpoint& endpoint);
 bool isSocketResourceError(int error) noexcept;
 bool isConnectResourceError(int error) noexcept;
 
-enum class ProbeResult { Reachable, Unreachable, LocalResourceExhaustion };
-
-/** @brief 等待非阻塞连接完成，直到超时或取消描述符变为可读。 */
-ProbeResult waitForConnect(const ResolvedEndpoint& endpoint, int timeoutMs, int cancelFd = -1);
-
 /** @brief 将 accept 得到的客户端 sockaddr 转换为 ip:port 文本。 */
 std::string peerAddress(const sockaddr_storage& address);
 

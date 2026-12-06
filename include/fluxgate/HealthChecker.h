@@ -2,12 +2,14 @@
 #define FLUXGATE_HEALTHCHECKER_H
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
 #include "fluxgate/BackendPool.h"
+#include "fluxgate/Config.h"
 #include "fluxgate/NonCopyable.h"
 #include "fluxgate/UniqueFd.h"
 
@@ -21,11 +23,7 @@ namespace fluxgate {
  */
 class HealthChecker : private NonCopyable {
 public:
-    HealthChecker(BackendPool& pool,
-                  int intervalMs,
-                  int timeoutMs,
-                  std::size_t failureThreshold,
-                  std::size_t successThreshold);
+    HealthChecker(BackendPool& pool, const AppConfig& config);
     ~HealthChecker();
 
     /** @brief 启动健康检查线程；重复调用不会创建多个线程。 */
@@ -38,6 +36,8 @@ public:
     void join();
 
 private:
+    using Clock = std::chrono::steady_clock;
+
     /** @brief 保存每个节点当前连续成功和连续失败次数。 */
     struct ProbeState {
         std::size_t consecutiveFailures;
@@ -46,14 +46,17 @@ private:
         ProbeState() : consecutiveFailures(0), consecutiveSuccesses(0) {}
     };
 
-    void run();       //线程主循环：探测一次，然后按配置间隔等待。
-    void checkOnce(); //对全部后端执行一轮带超时的 TCP Connect 探测。
+    void run();
+    void checkOnce(Clock::time_point roundDeadline);
+    void applyProbe(Backend& backend, int connectError);
 
     BackendPool& pool_;
     int intervalMs_;
     int timeoutMs_;
+    std::size_t maxInFlight_;
     std::size_t failureThreshold_;
     std::size_t successThreshold_;
+    std::size_t nextBackend_;                       //上一轮未开始的节点优先进入下一轮。
     std::unordered_map<const Backend*, ProbeState> probeStates_; //Backend 地址在进程生命周期内稳定。
     std::atomic<bool> running_;
     UniqueFd cancelFd_;

@@ -1,31 +1,54 @@
 //HealthChecker.cpp：在独立线程中周期探测后端，并通过连续成功/失败阈值更新健康状态。
 #include "fluxgate/HealthChecker.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <new>
+#include <poll.h>
 #include <stdexcept>
+#include <system_error>
 #include <sys/eventfd.h>
 #include <unistd.h>
+#include <utility>
+#include <vector>
 #include "fluxgate/Logger.h"
 #include "fluxgate/Net.h"
 
 namespace fluxgate {
+namespace {
 
-HealthChecker::HealthChecker(BackendPool& pool,
-                             int intervalMs,
-                             int timeoutMs,
-                             std::size_t failureThreshold,
-                             std::size_t successThreshold)
+struct Probe {
+    Backend* backend;
+    UniqueFd fd;
+    std::chrono::steady_clock::time_point deadline;
+};
+
+int connectResult(int fd) {
+    int error = 0;
+    socklen_t length = sizeof(error);
+    return ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0 ? error : errno;
+}
+
+}
+
+HealthChecker::HealthChecker(BackendPool& pool, const AppConfig& config)
     : pool_(pool),
-      intervalMs_(intervalMs),
-      timeoutMs_(timeoutMs),
-      failureThreshold_(failureThreshold),
-      successThreshold_(successThreshold),
+      intervalMs_(config.healthCheckIntervalMs),
+      timeoutMs_(config.healthCheckTimeoutMs),
+      maxInFlight_(config.healthCheckMaxInFlight),
+      failureThreshold_(config.healthCheckFailureThreshold),
+      successThreshold_(config.healthCheckSuccessThreshold),
+      nextBackend_(0),
       running_(false),
       cancelFd_(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) {
     if (!cancelFd_.valid()) {
         throw std::runtime_error(std::string("health checker eventfd failed: ") + std::strerror(errno));
+    }
+    probeStates_.reserve(pool_.all().size());
+    for (const auto& backend : pool_.all()) {
+        probeStates_.emplace(backend.get(), ProbeState());
     }
 }
 
@@ -69,60 +92,121 @@ void HealthChecker::join() {
     }
 }
 
-//启动后立即检查一次；之后使用可中断条件变量等待下一周期。
+//每轮以开始时刻加探测周期为截止时间。提前完成时可取消地等待下一轮。
 void HealthChecker::run() {
-    checkOnce();
     std::unique_lock<std::mutex> lock(mutex_);
     while (running_.load()) {
-        condition_.wait_for(lock, std::chrono::milliseconds(intervalMs_), [this]() { return !running_.load(); });
-        if (!running_.load()) {
-            break;
-        }
+        const auto deadline = Clock::now() + std::chrono::milliseconds(intervalMs_);
         lock.unlock();
-        checkOnce();
+        try {
+            checkOnce(deadline);
+        } catch (const std::bad_alloc&) {
+            FG_LOG_WARN("health checker skipped the remainder of the round after allocation failed");
+        }
         lock.lock();
+        condition_.wait_until(lock, deadline, [this]() { return !running_.load(); });
     }
 }
 
-//每个后端一次独立 TCP 探测。状态只有跨过阈值时才改变，以降低抖动。
-void HealthChecker::checkOnce() {
-    const std::vector<std::shared_ptr<Backend> >& backends = pool_.all();
-    for (std::size_t i = 0; i < backends.size() && running_.load(); ++i) {
-        const std::shared_ptr<Backend>& backend = backends[i];
-        ProbeState& state = probeStates_[backend.get()];
-        const auto result = waitForConnect(backend->endpoint(), timeoutMs_, cancelFd_.get());
-        if (!running_.load()) {
+void HealthChecker::checkOnce(Clock::time_point roundDeadline) {
+    const auto& backends = pool_.all();
+    const auto timeout = std::chrono::milliseconds(timeoutMs_);
+    const auto capacity = std::min(maxInFlight_, backends.size());
+    std::vector<Probe> probes;
+    std::vector<pollfd> descriptors;
+    probes.reserve(capacity);
+    descriptors.reserve(capacity + 1);
+    std::size_t started = 0;
+
+    while (running_.load()) {
+        while (started < backends.size() && probes.size() < capacity && running_.load()) {
+            const auto deadline = Clock::now() + timeout;
+            if (deadline > roundDeadline) {
+                break;
+            }
+            auto& backend = *backends[nextBackend_];
+            nextBackend_ = (nextBackend_ + 1) % backends.size();
+            ++started;
+            try {
+                const auto result = connectNonBlocking(backend.endpoint());
+                UniqueFd fd(result.fd);
+                if (result.connecting) {
+                    probes.push_back({&backend, std::move(fd), deadline});
+                } else {
+                    applyProbe(backend, 0);
+                }
+            } catch (const std::system_error& error) {
+                applyProbe(backend, error.code().value());
+            }
+        }
+        if (probes.empty() || !running_.load()) {
             return;
         }
-        if (result == ProbeResult::LocalResourceExhaustion) {
-            continue;
-        }
-        const bool reachable = result == ProbeResult::Reachable;
-        const bool previous = backend->healthy();
 
-        if (reachable) {
-            state.consecutiveFailures = 0;
-            ++state.consecutiveSuccesses;
-            if (!previous && state.consecutiveSuccesses >= successThreshold_) {
-                backend->setHealthy(true);
+        auto nextDeadline = roundDeadline;
+        descriptors.clear();
+        descriptors.push_back({cancelFd_.get(), POLLIN, 0});
+        for (const auto& probe : probes) {
+            descriptors.push_back({probe.fd.get(), POLLOUT, 0});
+            nextDeadline = std::min(nextDeadline, probe.deadline);
+        }
+        const int ready = ::poll(descriptors.data(), descriptors.size(), pollTimeoutUntil(nextDeadline, timeoutMs_));
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
             }
-        } else {
-            state.consecutiveSuccesses = 0;
-            ++state.consecutiveFailures;
-            if (previous && state.consecutiveFailures >= failureThreshold_) {
-                backend->setHealthy(false);
-            }
+            FG_LOG_WARN("health checker poll failed: %s", std::strerror(errno));
+            return;
+        }
+        if (descriptors.front().revents != 0 || !running_.load()) {
+            return;
         }
 
-        const bool current = backend->healthy();
-        if (current != previous) {
-            FG_LOG_WARN("backend %s (%s) changed state to %s after %zu consecutive %s probe(s)",
-                        backend->name().c_str(),
-                        backend->endpoint().text.c_str(),
-                        current ? "HEALTHY" : "UNHEALTHY",
-                        current ? state.consecutiveSuccesses : state.consecutiveFailures,
-                        current ? "successful" : "failed");
+        const auto now = Clock::now();
+        //从尾部回收已完成的探测，保留尚未处理的 pollfd 下标。
+        for (std::size_t remaining = probes.size(); remaining > 0; --remaining) {
+            const std::size_t index = remaining - 1;
+            auto& probe = probes[index];
+            const short events = descriptors[index + 1].revents;
+            if (events == 0 && now < probe.deadline) {
+                continue;
+            }
+            if ((events & POLLNVAL) == 0) {
+                applyProbe(*probe.backend, events == 0 ? ETIMEDOUT : connectResult(probe.fd.get()));
+            }
+            probes.erase(probes.begin() + static_cast<std::ptrdiff_t>(index));
         }
+    }
+}
+
+//本机资源不足的结果跳过，健康状态只由有效的连续探测结果驱动。
+void HealthChecker::applyProbe(Backend& backend, int connectError) {
+    if (!running_.load() || isConnectResourceError(connectError)) {
+        return;
+    }
+    auto& state = probeStates_.at(&backend);
+    const bool previous = backend.healthy();
+    if (connectError == 0) {
+        state.consecutiveFailures = 0;
+        ++state.consecutiveSuccesses;
+        if (!previous && state.consecutiveSuccesses >= successThreshold_) {
+            backend.setHealthy(true);
+        }
+    } else {
+        state.consecutiveSuccesses = 0;
+        ++state.consecutiveFailures;
+        if (previous && state.consecutiveFailures >= failureThreshold_) {
+            backend.setHealthy(false);
+        }
+    }
+
+    const bool current = backend.healthy();
+    if (current != previous) {
+        FG_LOG_WARN("backend %s (%s) changed state to %s after %zu consecutive %s probe(s)",
+                    backend.name().c_str(), backend.endpoint().text.c_str(),
+                    current ? "HEALTHY" : "UNHEALTHY",
+                    current ? state.consecutiveSuccesses : state.consecutiveFailures,
+                    current ? "successful" : "failed");
     }
 }
 

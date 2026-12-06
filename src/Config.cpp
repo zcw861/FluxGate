@@ -108,6 +108,8 @@ void assignHealthValue(AppConfig& config, const std::string& key, const std::str
         config.healthCheckIntervalMs = static_cast<int>(parseLong(value, key, 200, 600000));
     } else if (key == "timeout_ms") {
         config.healthCheckTimeoutMs = static_cast<int>(parseLong(value, key, 50, 60000));
+    } else if (key == "max_in_flight") {
+        config.healthCheckMaxInFlight = static_cast<std::size_t>(parseLong(value, key, 1, 64));
     } else if (key == "failure_threshold") {
         config.healthCheckFailureThreshold = static_cast<std::size_t>(parseLong(value, key, 1, 100));
     } else if (key == "success_threshold") {
@@ -136,6 +138,7 @@ AppConfig::AppConfig()
       statsIntervalSeconds(10),
       healthCheckIntervalMs(3000),
       healthCheckTimeoutMs(800),
+      healthCheckMaxInFlight(4),
       healthCheckFailureThreshold(3),
       healthCheckSuccessThreshold(2),
       logLevel("info") {}

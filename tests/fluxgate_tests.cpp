@@ -63,6 +63,7 @@ void testConfigParser() {
     require(config.shutdownTimeoutMs == 5000, "missing shutdown timeout did not use the default");
     require(config.healthCheckFailureThreshold == 3U, "health failure threshold was not parsed");
     require(config.healthCheckSuccessThreshold == 2U, "health success threshold was not parsed");
+    require(config.healthCheckMaxInFlight == 4U, "health probe concurrency default was not applied");
     require(config.backends.size() == 2U, "backend count was not parsed");
     require(config.backends[1].name == "second", "backend name was not parsed");
     require(config.backends[1].weight == 2U, "backend weight was not parsed");

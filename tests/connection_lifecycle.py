@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import resource
+import select
 import signal
 import socket
 import subprocess
@@ -35,6 +36,7 @@ def wait_until(check, message, timeout=IO_TIMEOUT):
 @contextmanager
 def gateway(binary, *, backend_backlog=socket.SOMAXCONN, prefill_backend=False,
             health_timeout_ms=100, health_interval_ms=60000, health_failure_threshold=3,
+            health_success_threshold=2, health_max_in_flight=4, extra_backends=(),
             **server_settings):
     with tempfile.TemporaryDirectory(prefix="fluxgate-lifecycle-") as directory, ExitStack() as connections:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as backend:
@@ -64,8 +66,11 @@ def gateway(binary, *, backend_backlog=socket.SOMAXCONN, prefill_backend=False,
                 "[server]\n"
                 + "\n".join(f"{key} = {value}" for key, value in settings.items())
                 + f"\n[health_check]\ninterval_ms = {health_interval_ms}\ntimeout_ms = {health_timeout_ms}\n"
-                + f"failure_threshold = {health_failure_threshold}\n"
-                + f"\n[backend test]\nhost = {ADDRESS}\nport = {backend.getsockname()[1]}\n",
+                + f"failure_threshold = {health_failure_threshold}\nsuccess_threshold = {health_success_threshold}\n"
+                + f"max_in_flight = {health_max_in_flight}\n"
+                + f"\n[backend test]\nhost = {ADDRESS}\nport = {backend.getsockname()[1]}\n"
+                + "".join(f"\n[backend {name}]\nhost = {ADDRESS}\nport = {backend_port}\n"
+                          for name, backend_port in extra_backends),
                 encoding="utf-8",
             )
             log = Path(directory, "gateway.log")
@@ -345,19 +350,76 @@ def test_idle_timeout(binary):
         print(f"idle timeout elapsed {elapsed:.3f} s", flush=True)
 
 
+def gateway_socket_count(process):
+    count = 0
+    for descriptor in Path(f"/proc/{process.pid}/fd").iterdir():
+        try:
+            count += os.readlink(descriptor).startswith("socket:")
+        except FileNotFoundError:
+            continue
+    return count
+
+
+def test_parallel_health_probe(binary):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as refused:
+        refused.bind((ADDRESS, 0))
+        with gateway(binary, backend_backlog=0, prefill_backend=True, health_timeout_ms=2000,
+                     health_interval_ms=3000, health_failure_threshold=1, health_max_in_flight=2,
+                     health_success_threshold=1,
+                     extra_backends=(("refused", refused.getsockname()[1]),)) as (process, _, _, log):
+            wait_until(lambda: "backend refused (" in log.read_text(encoding="utf-8"),
+                       "a pending two-second probe blocked detection of a refused backend", timeout=1)
+            output = log.read_text(encoding="utf-8")
+            assert re.search(r"backend refused .* changed state to UNHEALTHY", output), output
+            assert "backend test (" not in output, output
+            assert gateway_socket_count(process) >= 2, "expected the slow probe to remain in flight"
+            print("refused backend became unhealthy while the two-second probe was pending", flush=True)
+            refused.listen()
+            refused.settimeout(IO_TIMEOUT)
+            probe, _ = refused.accept()
+            with probe:
+                probe.settimeout(IO_TIMEOUT)
+                assert probe.recv(1) == b"", "recovery probe did not close cleanly"
+            wait_until(lambda: re.search(r"backend refused .* changed state to HEALTHY",
+                                        log.read_text(encoding="utf-8")),
+                       "backend did not recover after it started listening", timeout=1)
+
+
+def test_health_probe_budget_and_rotation(binary):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as second_slow, \
+            socket.socket(socket.AF_INET, socket.SOCK_STREAM) as fast:
+        second_slow.bind((ADDRESS, 0))
+        second_slow.listen(0)
+        fast.bind((ADDRESS, 0))
+        fast.listen()
+        fast.settimeout(IO_TIMEOUT)
+        with socket.create_connection(second_slow.getsockname(), timeout=IO_TIMEOUT):
+            extras = (("second_slow", second_slow.getsockname()[1]), ("next_round", fast.getsockname()[1]))
+            started = time.monotonic()
+            with gateway(binary, backend_backlog=0, prefill_backend=True, health_timeout_ms=400,
+                         health_interval_ms=700, health_failure_threshold=1, health_max_in_flight=2,
+                         extra_backends=extras) as (process, _, _, log):
+                wait_until(lambda: gateway_socket_count(process) == 3,
+                           "expected two probes in flight with the listener present", timeout=0.35)
+                assert not select.select([fast], [], [], 0)[0], "health probe concurrency limit was exceeded"
+                probe, _ = fast.accept()
+                elapsed = time.monotonic() - started
+                with probe:
+                    probe.settimeout(IO_TIMEOUT)
+                    assert probe.recv(1) == b"", "health probe did not close after connecting"
+                output = log.read_text(encoding="utf-8")
+                assert re.search(r"backend test .* changed state to UNHEALTHY", output), output
+                assert re.search(r"backend second_slow .* changed state to UNHEALTHY", output), output
+                assert elapsed >= 0.55, f"third probe started inside the exhausted round at {elapsed:.3f} s"
+                print(f"2 in-flight probes; deferred backend reached in the next round at {elapsed:.3f} s",
+                      flush=True)
+
+
 def test_stop_with_pending_probe(binary):
     with gateway(binary, backend_backlog=0, prefill_backend=True,
                  health_timeout_ms=4000, stats_interval_seconds=60) as (process, _, _, _):
-        def probe_started():
-            socket_count = 0
-            for descriptor in Path(f"/proc/{process.pid}/fd").iterdir():
-                try:
-                    socket_count += os.readlink(descriptor).startswith("socket:")
-                except FileNotFoundError:
-                    continue
-            return socket_count >= 2  # Gateway listener and the pending probe.
-
-        wait_until(probe_started, "the initial health probe did not start", timeout=2)
+        wait_until(lambda: gateway_socket_count(process) >= 2,
+                   "the initial health probe did not start", timeout=2)
         started = time.monotonic()
         process.terminate()
         assert process.wait(timeout=1.6) == 0
@@ -510,7 +572,8 @@ if __name__ == "__main__":
                  test_fd_reuse, test_connection_budget_recovery, test_pending_capacity_recovery,
                  test_fd_exhaustion_backoff,
                  test_worker_dispatch_under_idle_skew,
-                 test_connect_timeout, test_idle_timeout, test_stop_with_pending_probe,
+                 test_connect_timeout, test_idle_timeout, test_parallel_health_probe,
+                 test_health_probe_budget_and_rotation, test_stop_with_pending_probe,
                  test_graceful_shutdown, test_shutdown_deadline, test_management,
                  test_management_backend_unavailable):
         test(sys.argv[1])

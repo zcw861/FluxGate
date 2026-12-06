@@ -223,11 +223,7 @@ int main(int argc, char* argv[]) {
         fluxgate::Metrics metrics(config.workers);
         fluxgate::ConnectionBudget budget(config.maxConnections);
         fluxgate::AdmissionBackoff backoff;
-        fluxgate::HealthChecker healthChecker(backendPool,
-                                                 config.healthCheckIntervalMs,
-                                                 config.healthCheckTimeoutMs,
-                                                 config.healthCheckFailureThreshold,
-                                                 config.healthCheckSuccessThreshold);
+        fluxgate::HealthChecker healthChecker(backendPool, config);
 
         std::vector<std::unique_ptr<fluxgate::Worker> > workers;
         workers.reserve(config.workers);

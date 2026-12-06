@@ -33,6 +33,7 @@ struct AppConfig {
     int statsIntervalSeconds;                //指标日志输出周期，0表示关闭周期输出。
     int healthCheckIntervalMs;               //主动探测周期。
     int healthCheckTimeoutMs;                //单次TCP探测超时。
+    std::size_t healthCheckMaxInFlight;       //同时进行的 TCP 探测上限。
     std::size_t healthCheckFailureThreshold; //连续失败多少次后摘除。
     std::size_t healthCheckSuccessThreshold; //连续成功多少次后恢复。
     std::string logLevel;                    //debug/info/warn/error。

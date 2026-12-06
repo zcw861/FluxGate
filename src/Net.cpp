@@ -1,4 +1,4 @@
-//Net.cpp：封装地址解析、Socket 属性、监听创建、非阻塞连接和健康探测。
+//Net.cpp：封装地址解析、Socket 属性、监听创建与非阻塞连接。
 #include "fluxgate/Net.h"
 
 #include <algorithm>
@@ -7,8 +7,6 @@
 #include <cstring>
 #include <netdb.h>
 #include <netinet/tcp.h>
-#include <new>
-#include <poll.h>
 #include <stdexcept>
 #include <system_error>
 #include <unistd.h>
@@ -152,47 +150,6 @@ bool isSocketResourceError(int error) noexcept {
 bool isConnectResourceError(int error) noexcept {
     //未显式 bind 的业务连接在无法分配本地临时端口时返回 EADDRNOTAVAIL。
     return isSocketResourceError(error) || error == EADDRNOTAVAIL || error == EADDRINUSE;
-}
-
-//健康检查不进入Worker epoll，使用poll + SO_ERROR在限定时间内确认连通性。
-ProbeResult waitForConnect(const ResolvedEndpoint& endpoint, int timeoutMs, int cancelFd) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
-    try {
-        ConnectResult result = connectNonBlocking(endpoint);
-        UniqueFd socketFd(result.fd);
-        if (!result.connecting) {
-            return ProbeResult::Reachable;
-        }
-
-        pollfd descriptors[] = {{socketFd.get(), POLLOUT, 0}, {cancelFd, POLLIN, 0}};
-
-        int pollResult = 0;
-        do {
-            pollResult = ::poll(descriptors, 2, pollTimeoutUntil(deadline, timeoutMs));
-        } while (pollResult < 0 && errno == EINTR);
-
-        if (pollResult < 0 && isSocketResourceError(errno)) {
-            return ProbeResult::LocalResourceExhaustion;
-        }
-        if (pollResult <= 0 || descriptors[1].revents != 0) {
-            return ProbeResult::Unreachable;
-        }
-
-        int error = 0;
-        socklen_t length = sizeof(error);
-        if (::getsockopt(socketFd.get(), SOL_SOCKET, SO_ERROR, &error, &length) < 0) {
-            error = errno;
-        }
-        if (error == 0) {
-            return ProbeResult::Reachable;
-        }
-        return isConnectResourceError(error) ? ProbeResult::LocalResourceExhaustion : ProbeResult::Unreachable;
-    } catch (const std::system_error& error) {
-        return isConnectResourceError(error.code().value()) ? ProbeResult::LocalResourceExhaustion
-                                                           : ProbeResult::Unreachable;
-    } catch (const std::bad_alloc&) {
-        return ProbeResult::LocalResourceExhaustion;
-    }
 }
 
 std::string peerAddress(const sockaddr_storage& address) {
