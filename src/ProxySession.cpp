@@ -51,7 +51,7 @@ ProxySession::ProxySession(std::uint64_t id,
 ProxySession::~ProxySession() {}
 
 //统一处理两个端点的事件，由持有会话所有权的 Worker 回收完成或出错的连接。
-SessionResult ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& metrics) {
+SessionResult ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& metrics, ForwardingCounters& forwarding) {
     const bool clientSide = fd == clientFd();
     if (!clientSide && fd != upstreamFd_.get()) {
         return SessionResult::IoError;
@@ -100,13 +100,17 @@ SessionResult ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& m
         //没有积压时先尝试非阻塞转发。已有积压继续等待目标端点的可写通知。
         if (bufferWasEmpty && !outgoing.empty() && (!clientSide || !upstreamConnecting_)) {
             const int targetFd = clientSide ? upstreamFd_.get() : clientFd();
-            if (!writeFrom(targetFd, outgoing, metrics, clientSide)) {
+            auto& counter = clientSide ? forwarding.clientToBackend : forwarding.backendToClient;
+            if (!writeFrom(targetFd, outgoing, counter)) {
                 return SessionResult::IoError;
             }
         }
     }
-    if ((events & (EPOLLOUT | EPOLLHUP)) != 0U && !writeFrom(fd, incoming, metrics, !clientSide)) {
-        return SessionResult::IoError;
+    if ((events & (EPOLLOUT | EPOLLHUP)) != 0U) {
+        auto& counter = clientSide ? forwarding.backendToClient : forwarding.clientToBackend;
+        if (!writeFrom(fd, incoming, counter)) {
+            return SessionResult::IoError;
+        }
     }
 
     //两个读方向都结束且用户态缓冲区排空后，正常 close 负责发送剩余 FIN。
@@ -209,7 +213,7 @@ ProxySession::ReadResult ProxySession::readInto(int fd, ByteBuffer& buffer) {
 }
 
 //循环send并处理短写；MSG_NOSIGNAL防止对已关闭连接写入时触发SIGPIPE。
-bool ProxySession::writeFrom(int fd, ByteBuffer& buffer, Metrics& metrics, bool toBackend) {
+bool ProxySession::writeFrom(int fd, ByteBuffer& buffer, std::atomic<std::uint64_t>& forwarded) {
     const auto buffered = buffer.readableBytes();
     bool usable = true;
     while (!buffer.empty()) {
@@ -227,11 +231,8 @@ bool ProxySession::writeFrom(int fd, ByteBuffer& buffer, Metrics& metrics, bool 
     }
     const auto sent = buffered - buffer.readableBytes();
     if (sent > 0) {
-        if (toBackend) {
-            metrics.addClientToBackend(sent);
-        } else {
-            metrics.addBackendToClient(sent);
-        }
+        //所属 Worker 是唯一写者。原子读写避免与观测线程的数据竞争。
+        forwarded.store(forwarded.load(std::memory_order_relaxed) + sent, std::memory_order_relaxed);
     }
     return usable;
 }

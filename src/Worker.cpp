@@ -31,6 +31,7 @@ Worker::Worker(std::size_t index, const AppConfig& config, BackendPool& backendP
       config_(config),
       backendPool_(backendPool),
       metrics_(metrics),
+      forwardingCounters_(metrics.forwardingCounters(index)),
       backoff_(backoff),
       epollFd_(::epoll_create1(EPOLL_CLOEXEC)),
       wakeFd_(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)),
@@ -182,7 +183,7 @@ void Worker::run() {
                 continue;
             }
             const int fd = upstream ? session.upstreamFd() : session.clientFd();
-            const auto result = session.handleEvent(fd, event.events, metrics_);
+            const auto result = session.handleEvent(fd, event.events, metrics_, forwardingCounters_);
             if (result != SessionResult::Open) {
                 if (result == SessionResult::ResourceExhaustion && backoff_.pause()) {
                     FG_LOG_WARN("worker=%zu local resource exhaustion while completing upstream connect", index_);

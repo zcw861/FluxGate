@@ -281,16 +281,17 @@ void testImmediateRelay() {
     fluxgate::UniqueFd backendPeer(pair[1]);
 
     fluxgate::BackendPool pool({{"test", "127.0.0.1", 19001, 1U}});
-    fluxgate::Metrics metrics;
+    fluxgate::Metrics metrics(2);
     fluxgate::ConnectionBudget budget(1);
     fluxgate::ProxySession session(1, {budget.tryAcquire(), std::move(clientFd), "test"},
                                    std::move(backendFd), false, pool.acquire(), 4096);
+    const char payload[] = "immediate relay";
     const auto relay = [&](int sender, int source, int receiver) {
-        const char payload[] = "immediate relay";
         char received[sizeof(payload)];
         require(::send(sender, payload, sizeof(payload), 0) == static_cast<ssize_t>(sizeof(payload)),
                 "could not send proxy input");
-        require(session.handleEvent(source, EPOLLIN, metrics) == fluxgate::SessionResult::Open,
+        require(session.handleEvent(source, EPOLLIN, metrics, metrics.forwardingCounters(0)) ==
+                    fluxgate::SessionResult::Open,
                 "proxy closed while receiving data");
         require(::recv(receiver, received, sizeof(received), 0) == static_cast<ssize_t>(sizeof(received)) &&
                     std::memcmp(payload, received, sizeof(payload)) == 0,
@@ -298,6 +299,13 @@ void testImmediateRelay() {
     };
     relay(clientPeer.get(), session.clientFd(), backendPeer.get());
     relay(backendPeer.get(), session.upstreamFd(), clientPeer.get());
+    auto& secondWorker = metrics.forwardingCounters(1);
+    secondWorker.clientToBackend.store(1, std::memory_order_relaxed);
+    secondWorker.backendToClient.store(2, std::memory_order_relaxed);
+    const auto payloadBytes = sizeof(payload);
+    const std::string totals = " c2b_bytes=" + std::to_string(payloadBytes + 1) +
+        " b2c_bytes=" + std::to_string(payloadBytes + 2) + " ";
+    require(metrics.snapshot().find(totals) != std::string::npos, "forwarded bytes from workers did not aggregate");
 }
 
 //权重 1:2 的两个空闲节点获得 6 个租约后，期望分配为 2:4。

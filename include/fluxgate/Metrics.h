@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iosfwd>
+#include <memory>
 #include <string>
 
 namespace fluxgate {
@@ -39,6 +40,13 @@ enum class SessionResult {
 
 const char* sessionCloseReason(SessionResult result) noexcept;
 
+//每个 Worker 独占写入一个分片，观测线程读取。分隔相邻分片的写入字段。
+struct ForwardingCounters {
+    std::atomic<std::uint64_t> clientToBackend{0};
+    std::atomic<std::uint64_t> backendToClient{0};
+    std::array<char, 64> padding{};
+};
+
 /**
  * @brief 保存跨线程共享的轻量运行指标。
  *
@@ -46,7 +54,7 @@ const char* sessionCloseReason(SessionResult result) noexcept;
  */
 class Metrics {
 public:
-    Metrics();
+    explicit Metrics(std::size_t workers = 1);
 
     void onAccepted();                          //Acceptor 成功 accept 一个客户端。
     void onOpened(bool connecting);             //Worker 已注册一个代理会话。
@@ -55,14 +63,20 @@ public:
     void onRejected(RejectReason reason);       //记录每条拒绝连接的唯一原因。
     void onConnectFailure();                    //业务连接后端失败或超时。
     void onAcceptResourceExhaustion();          //accept 未获得 fd，单独统计。
-    void addClientToBackend(std::size_t bytes); //累计成功写入后端 socket 的字节。
-    void addBackendToClient(std::size_t bytes); //累计成功写入客户端 socket 的字节。
+    ForwardingCounters& forwardingCounters(std::size_t worker);
 
     /** @brief 返回当前全部指标的单行文本。 */
     std::string snapshot() const;
     void writePrometheus(std::ostream& stream) const;
 
 private:
+    struct ForwardedBytes {
+        std::uint64_t clientToBackend;
+        std::uint64_t backendToClient;
+    };
+
+    ForwardedBytes forwardedBytes() const noexcept;
+
     std::atomic<std::uint64_t> accepted_;
     std::atomic<std::uint64_t> active_;
     std::atomic<std::uint64_t> connecting_;
@@ -70,8 +84,8 @@ private:
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(SessionResult::Count)> closedByReason_;
     std::atomic<std::uint64_t> connectFailures_;
     std::atomic<std::uint64_t> acceptResourceExhaustion_;
-    std::atomic<std::uint64_t> clientToBackendBytes_;
-    std::atomic<std::uint64_t> backendToClientBytes_;
+    const std::size_t workerCount_;
+    std::unique_ptr<ForwardingCounters[]> forwardingCounters_;
 };
 
 }
