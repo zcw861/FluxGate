@@ -50,25 +50,27 @@ Logger& Logger::instance() {
 
 void Logger::setLevel(LogLevel level) {
     std::lock_guard<std::mutex> lock(mutex_);
-    level_ = level;
+    level_.store(level, std::memory_order_relaxed);
 }
 
 LogLevel Logger::level() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return level_;
+    return level_.load(std::memory_order_relaxed);
 }
 
 void Logger::log(LogLevel level, const char* file, int line, const char* format, ...) {
+    if (static_cast<int>(level) < static_cast<int>(this->level())) {
+        return;
+    }
     va_list arguments;
     va_start(arguments, format);
     vlog(level, file, line, format, arguments);
     va_end(arguments);
 }
 
-// 单次加锁覆盖级别判断和整行输出，防止多个线程日志内容交叉。
+//实际输出时在锁内复核阈值，整行日志保持串行。
 void Logger::vlog(LogLevel level, const char* file, int line, const char* format, va_list arguments) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (static_cast<int>(level) < static_cast<int>(level_)) {
+    if (static_cast<int>(level) < static_cast<int>(this->level())) {
         return;
     }
 

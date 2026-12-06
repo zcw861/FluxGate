@@ -1,6 +1,7 @@
 #ifndef FLUXGATE_LOGGER_H
 #define FLUXGATE_LOGGER_H
 
+#include <atomic>
 #include <cstdarg>
 #include <mutex>
 #include <string>
@@ -38,8 +39,8 @@ private:
     Logger();
     void vlog(LogLevel level, const char* file, int line, const char* format, va_list arguments);
 
-    mutable std::mutex mutex_; //同时保护level_和完整的一次日志输出，防止多线程交叉打印。
-    LogLevel level_;
+    std::mutex mutex_; //保护一次完整输出，并与阈值更新保持顺序。
+    std::atomic<LogLevel> level_;
 };
 
 }

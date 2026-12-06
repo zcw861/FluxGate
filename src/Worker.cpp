@@ -112,7 +112,6 @@ bool Worker::tryEnqueue(AcceptedClient& client) {
     if (!queue_.tryPush(std::move(client))) {
         return false;
     }
-    wake();
     return true;
 }
 

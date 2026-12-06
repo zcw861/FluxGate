@@ -162,6 +162,7 @@ void testWorkerAdmissionOwnership() {
     worker.start();
     failNextWrite = true;
     const bool queued = worker.tryEnqueue(accepted);
+    worker.wake();
     const bool notificationFailed = !failNextWrite;
     failNextWrite = false;
     require(queued && !accepted.fd.valid() && notificationFailed,
@@ -186,6 +187,7 @@ void testWorkerAdmissionOwnership() {
     worker.start();
     failNextWrite = true;
     const bool pendingQueued = worker.tryEnqueue(pending);
+    worker.wake();
     failNextWrite = false;
     require(pendingQueued, "worker did not admit the connection before draining");
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);

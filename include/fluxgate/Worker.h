@@ -24,8 +24,7 @@ namespace fluxgate {
  * @brief 一个独立的 Worker Reactor。
  *
  * 每个 Worker 拥有一个线程、一个 epoll、一个 eventfd 和自己的全部 ProxySession。
- * 主线程通过 SPSC 队列投递新连接，再写 eventfd 唤醒 Worker。会话状态由所属 Worker
- * 独占。主线程负责 start、tryEnqueue、drainUntil、stop 和 join。
+ * 主线程通过 SPSC 队列投递新连接，批次结束后写 eventfd 唤醒 Worker。会话状态由所属 Worker 独占。
  */
 class Worker : private NonCopyable {
 public:
@@ -47,6 +46,7 @@ public:
      * @return 成功入队返回 true。失败时调用者仍可投递到其他 Worker。
      */
     bool tryEnqueue(AcceptedClient& client);
+    void wake(); //通知事件循环处理已发布的接入任务或停止状态。
 
 private:
     struct RegisteredSession {
@@ -58,7 +58,6 @@ private:
     using Sessions = std::unordered_map<std::uint64_t, RegisteredSession>;
     using Clock = std::chrono::steady_clock;
 
-    void wake(); //通过 eventfd 通知事件循环。
     void run(); //epoll事件循环和退出清理流程。
     Clock::time_point drainDeadline() const;
     bool drainExpired() const;

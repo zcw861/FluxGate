@@ -87,11 +87,18 @@ public:
         : workers_(workers),
           batchSize_(std::max<std::size_t>(1, std::min<std::size_t>(16, acceptBatch / workers.size()))),
           nextWorker_(0),
-          remaining_(batchSize_) {}
+          remaining_(batchSize_),
+          wakePending_(workers.size(), false) {
+        workersToWake_.reserve(workers.size());
+    }
 
     bool dispatch(fluxgate::Worker::AcceptedClient client) {
         for (std::size_t tried = 0; tried < workers_.size(); ++tried) {
             if (workers_[nextWorker_]->tryEnqueue(client)) {
+                if (!wakePending_[nextWorker_]) {
+                    wakePending_[nextWorker_] = true;
+                    workersToWake_.push_back(nextWorker_);
+                }
                 if (--remaining_ == 0) {
                     advance();
                 }
@@ -100,6 +107,14 @@ public:
             advance();
         }
         return false;
+    }
+
+    void wakeWorkers() {
+        for (const auto index : workersToWake_) {
+            workers_[index]->wake();
+            wakePending_[index] = false;
+        }
+        workersToWake_.clear();
     }
 
 private:
@@ -115,6 +130,8 @@ private:
     const std::size_t batchSize_;
     std::size_t nextWorker_;
     std::size_t remaining_;
+    std::vector<bool> wakePending_;
+    std::vector<std::size_t> workersToWake_;
 };
 
 class StatsReporter {
@@ -265,6 +282,7 @@ int main(int argc, char* argv[]) {
                     metrics.onRejected();
                 }
             }
+            dispatcher.wakeWorkers();
         }
 
         listenFd.reset();
