@@ -179,7 +179,8 @@ void Worker::run() {
             auto& entry = found->second;
             auto& session = *entry.session;
             const bool upstream = (key & 1U) != 0U;
-            if (upstream ? !entry.upstreamRegistered : !entry.clientRegistered) {
+            const auto installed = upstream ? entry.upstreamInterest : entry.clientInterest;
+            if (installed == 0U) {
                 continue;
             }
             const int fd = upstream ? session.upstreamFd() : session.clientFd();
@@ -263,7 +264,7 @@ void Worker::createSession(AcceptedClient client) {
         std::unique_ptr<ProxySession> session(new ProxySession(
             sessionId, std::move(client.fd), std::move(upstreamFd), result.connecting,
             std::move(backend), config_.bufferSize, std::move(client.address)));
-        const auto inserted = sessions_.emplace(sessionId, RegisteredSession{std::move(session), false, false});
+        const auto inserted = sessions_.emplace(sessionId, RegisteredSession{std::move(session), 0, 0});
         if (!inserted.second) {
             throw std::runtime_error("session id still in use");
         }
@@ -293,8 +294,8 @@ void Worker::createSession(AcceptedClient client) {
 void Worker::updateInterests(RegisteredSession& entry) {
     const auto& session = *entry.session;
     const std::uint64_t key = session.id() << 1U;
-    updateFdInterest(session.clientFd(), session.clientEvents(), key, entry.clientRegistered);
-    updateFdInterest(session.upstreamFd(), session.upstreamEvents(), key | 1U, entry.upstreamRegistered);
+    updateFdInterest(session.clientFd(), session.clientEvents(), key, entry.clientInterest);
+    updateFdInterest(session.upstreamFd(), session.upstreamEvents(), key | 1U, entry.upstreamInterest);
 }
 
 //先移除 epoll 注册，再释放会话持有的 fd 和租约。
@@ -349,22 +350,27 @@ void Worker::setFdEvents(int fd, int operation, std::uint32_t events, std::uint6
     }
 }
 
-void Worker::updateFdInterest(int fd, std::uint32_t events, std::uint64_t key, bool& registered) {
-    if (events != 0) {
-        setFdEvents(fd, registered ? EPOLL_CTL_MOD : EPOLL_CTL_ADD, events, key);
-        registered = true;
-    } else if (registered) {
-        // 无可读写工作时暂停注册，避免已半关闭的描述符持续上报 HUP。
-        setFdEvents(fd, EPOLL_CTL_DEL, 0, key);
-        registered = false;
+void Worker::updateFdInterest(int fd, std::uint32_t events, std::uint64_t key, std::uint32_t& installed) {
+    if (events == installed) {
+        return;
     }
+
+    int operation = EPOLL_CTL_MOD;
+    if (events == 0U) {
+        // 暂停无读写任务的端点，避免持续上报 HUP。
+        operation = EPOLL_CTL_DEL;
+    } else if (installed == 0U) {
+        operation = EPOLL_CTL_ADD;
+    }
+    setFdEvents(fd, operation, events, key);
+    installed = events;
 }
 
 void Worker::removeSessionInterests(const RegisteredSession& entry) {
-    if (entry.clientRegistered) {
+    if (entry.clientInterest != 0U) {
         ::epoll_ctl(epollFd_.get(), EPOLL_CTL_DEL, entry.session->clientFd(), nullptr);
     }
-    if (entry.upstreamRegistered) {
+    if (entry.upstreamInterest != 0U) {
         ::epoll_ctl(epollFd_.get(), EPOLL_CTL_DEL, entry.session->upstreamFd(), nullptr);
     }
 }

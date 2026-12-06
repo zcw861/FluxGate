@@ -54,8 +54,8 @@ private:
 
     struct RegisteredSession {
         std::unique_ptr<ProxySession> session;
-        bool clientRegistered;
-        bool upstreamRegistered;
+        std::uint32_t clientInterest;
+        std::uint32_t upstreamInterest;
     };
 
     using Sessions = std::unordered_map<std::uint64_t, RegisteredSession>;
@@ -72,7 +72,7 @@ private:
     void expireSessions(Clock::time_point now); //检查到期会话并安排下一次唤醒。
     Clock::time_point sessionDeadline(const ProxySession& session) const;
     void setFdEvents(int fd, int operation, std::uint32_t events, std::uint64_t key);
-    void updateFdInterest(int fd, std::uint32_t events, std::uint64_t key, bool& registered);
+    void updateFdInterest(int fd, std::uint32_t events, std::uint64_t key, std::uint32_t& installed);
     void removeSessionInterests(const RegisteredSession& entry);
 
     std::size_t index_;                  //Worker 编号，用于日志定位。
