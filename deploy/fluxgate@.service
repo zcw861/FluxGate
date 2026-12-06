@@ -1,0 +1,24 @@
+[Unit]
+Description=FluxGate TCP gateway instance %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fluxgate
+Group=fluxgate
+ExecStartPre=/opt/fluxgate/instances/%i/current/bin/fluxgate --check -c /etc/fluxgate/%i.conf
+ExecStart=/opt/fluxgate/instances/%i/current/bin/fluxgate -c /etc/fluxgate/%i.conf
+ExecReload=/bin/kill -HUP $MAINPID
+KillSignal=SIGTERM
+TimeoutStopSec=70s
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
