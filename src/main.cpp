@@ -368,7 +368,7 @@ int main(int argc, char* argv[]) {
         }
 
         fluxgate::UniqueFd listenFd(fluxgate::createListenSocket(config.listenHost, config.listenPort,
-                                                               config.backlog, true));
+                                                               config.backlog, true, config.deferAcceptSeconds));
         fluxgate::Metrics metrics(config.workers);
         fluxgate::ConnectionBudget budget(config.maxConnections);
         fluxgate::AdmissionBackoff backoff;

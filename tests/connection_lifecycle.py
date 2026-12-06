@@ -160,6 +160,31 @@ def test_backend_half_close(binary):
             transfer_and_half_close(client, upstream, REQUEST)
 
 
+def test_deferred_client_first(binary):
+    with gateway(binary, defer_accept_seconds=1) as (_, backend, port, _):
+        with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as client:
+            # A completed handshake alone must not open a backend session in the startup window.
+            backend.settimeout(0.05)
+            try:
+                premature, _ = backend.accept()
+            except socket.timeout:
+                pass
+            else:
+                premature.close()
+                raise AssertionError("the gateway opened a backend before the client sent data")
+            finally:
+                backend.settimeout(IO_TIMEOUT)
+
+            prefix = REQUEST[:16]
+            client.sendall(prefix)
+            upstream, _ = backend.accept()
+            with upstream:
+                upstream.settimeout(IO_TIMEOUT)
+                assert upstream.recv(len(prefix), socket.MSG_WAITALL) == prefix
+                transfer_and_half_close(upstream, client, RESPONSE)
+                transfer_and_half_close(client, upstream, REQUEST[len(prefix):])
+
+
 def test_simultaneous_half_close(binary):
     with gateway(binary) as (_, backend, port, _):
         with connection(backend, port) as (client, upstream), ThreadPoolExecutor(max_workers=2) as transfers:
@@ -723,7 +748,7 @@ def test_backend_drain_reload(binary):
 
 
 if __name__ == "__main__":
-    for test in (test_client_half_close, test_backend_half_close, test_simultaneous_half_close,
+    for test in (test_client_half_close, test_backend_half_close, test_deferred_client_first, test_simultaneous_half_close,
                  test_fd_reuse, test_connection_budget_recovery, test_pending_capacity_recovery,
                  test_fd_exhaustion_backoff,
                  test_worker_dispatch_under_idle_skew,

@@ -32,6 +32,7 @@ struct AppConfig {
     std::uint16_t managementPort;            //本机管理端口，0 表示关闭。
     std::size_t workers;                     //Worker Reactor线程数量。
     int backlog;                             //listen()等待 accept 的全连接队列提示值。
+    int deferAcceptSeconds;                  //0 为普通接入，正值启用 TCP_DEFER_ACCEPT。
     std::size_t maxConnections;              //整个进程的待接入、建连和转发总预算。
     std::size_t pendingPerWorker;            //单个 Worker 的待接入队列容量。
     std::size_t maxEvents;                   //每个Worker单次epoll_wait最大事件数。

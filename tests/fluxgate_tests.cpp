@@ -57,6 +57,7 @@ void testConfigParser() {
     require(config.listenHost == "127.0.0.1", "listen host was not parsed");
     require(config.listenPort == 18080, "listen port was not parsed");
     require(config.managementPort == 0, "management should be opt-in for older configurations");
+    require(config.deferAcceptSeconds == 0, "deferred accept should be opt-in for older configurations");
     require(config.workers == 2U, "worker count was not parsed");
     require(config.maxConnections == 4096U && config.pendingPerWorker == 1024U,
             "existing configurations did not get admission defaults");
@@ -74,6 +75,7 @@ void testAutomaticWorkersAndBackendOrder() {
     const std::string path = std::string(FLUXGATE_SOURCE_DIR) + "/tests/auto-workers.conf";
     const fluxgate::AppConfig config = fluxgate::ConfigLoader::load(path);
     require(config.workers >= 1 && config.workers <= 128, "automatic worker count out of range");
+    require(config.deferAcceptSeconds == 1, "deferred accept configuration was not parsed");
     const fluxgate::BackendPool pool(config.backends);
     const auto routing = pool.routing();
     const auto& backends = routing->backends;

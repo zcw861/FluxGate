@@ -103,7 +103,7 @@ ResolvedEndpoint resolveTcpEndpoint(const std::string& host, std::uint16_t port)
 }
 
 //UniqueFd负责中途失败时关闭 Socket；成功后 release() 把所有权交给调用者。
-int createListenSocket(const std::string& host, std::uint16_t port, int backlog, bool noDelay) {
+int createListenSocket(const std::string& host, std::uint16_t port, int backlog, bool noDelay, int deferAcceptSeconds) {
     const ResolvedEndpoint endpoint = resolveTcpEndpoint(host, port);
     UniqueFd socketFd(::socket(endpoint.address.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP));
     if (!socketFd.valid()) {
@@ -114,6 +114,10 @@ int createListenSocket(const std::string& host, std::uint16_t port, int backlog,
     if (noDelay) {
         //Linux 接入套接字继承监听套接字的 TCP_NODELAY。先设置，再开放监听。
         setTcpNoDelay(socketFd.get());
+    }
+    if (deferAcceptSeconds > 0 && ::setsockopt(socketFd.get(), IPPROTO_TCP, TCP_DEFER_ACCEPT,
+                                              &deferAcceptSeconds, sizeof(deferAcceptSeconds)) < 0) {
+        throw systemError("setsockopt(TCP_DEFER_ACCEPT) failed");
     }
 
     if (::bind(socketFd.get(), reinterpret_cast<const sockaddr*>(&endpoint.address), endpoint.length) < 0) {

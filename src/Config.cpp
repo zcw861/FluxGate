@@ -86,6 +86,8 @@ void assignServerValue(AppConfig& config, const std::string& key, const std::str
             : static_cast<std::size_t>(parseLong(value, key, 1, maxWorkers));
     } else if (key == "backlog") {
         config.backlog = static_cast<int>(parseLong(value, key, 16, 65535));
+    } else if (key == "defer_accept_seconds") {
+        config.deferAcceptSeconds = static_cast<int>(parseLong(value, key, 0, 60));
     } else if (key == "max_connections") {
         config.maxConnections = static_cast<std::size_t>(parseLong(value, key, 1, 1000000));
     } else if (key == "pending_per_worker") {
@@ -135,6 +137,7 @@ AppConfig::AppConfig()
       managementPort(0),
       workers(4),
       backlog(1024),
+      deferAcceptSeconds(0),
       maxConnections(4096),
       pendingPerWorker(1024),
       maxEvents(2048),
@@ -272,12 +275,14 @@ AppConfig parseConfig(std::istream& input) {
 
 bool sameStartupSettings(const AppConfig& first, const AppConfig& second) {
     return std::tie(first.listenHost, first.listenPort, first.managementPort, first.workers, first.backlog,
+                    first.deferAcceptSeconds,
                     first.maxConnections, first.pendingPerWorker, first.maxEvents, first.bufferSize,
                     first.connectTimeoutMs, first.idleTimeoutSeconds, first.shutdownTimeoutMs,
                     first.statsIntervalSeconds, first.healthCheckIntervalMs, first.healthCheckTimeoutMs,
                     first.healthCheckMaxInFlight, first.healthCheckFailureThreshold,
                     first.healthCheckSuccessThreshold, first.logLevel)
         == std::tie(second.listenHost, second.listenPort, second.managementPort, second.workers, second.backlog,
+                    second.deferAcceptSeconds,
                     second.maxConnections, second.pendingPerWorker, second.maxEvents, second.bufferSize,
                     second.connectTimeoutMs, second.idleTimeoutSeconds, second.shutdownTimeoutMs,
                     second.statsIntervalSeconds, second.healthCheckIntervalMs, second.healthCheckTimeoutMs,
