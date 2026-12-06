@@ -234,7 +234,7 @@ void Worker::createSession(ClientConnection client) {
     }
     BackendLease backend = backendPool_.acquire();
     if (!backend.valid()) {
-        FG_LOG_WARN("worker=%zu rejected client=%s because no backend is healthy", index_, client.address.c_str());
+        FG_LOG_WARN("worker=%zu rejected client=%s because no backend is available", index_, client.address.c_str());
         metrics_.onRejected(RejectReason::NoHealthyBackend);
         return;
     }

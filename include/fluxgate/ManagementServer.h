@@ -15,6 +15,7 @@ namespace fluxgate {
 
 class AdmissionBackoff;
 class BackendPool;
+struct BackendRouting;
 class ConnectionBudget;
 class Metrics;
 class Worker;
@@ -33,7 +34,7 @@ private:
     using Clock = std::chrono::steady_clock;
     enum class State { Serving, Draining, Stopping };
 
-    bool ready() const;
+    bool ready(const BackendRouting& routing) const;
     std::string renderMetrics() const;
     bool waitFor(int fd, short events, Clock::time_point deadline) const;
     void serve(int fd);

@@ -1,9 +1,11 @@
 //BackendPool.cpp：实现后端 RAII 租约和加权最少连接调度。
 #include "fluxgate/BackendPool.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <future>
 #include <stdexcept>
+#include <utility>
 
 namespace fluxgate {
 namespace {
@@ -55,8 +57,11 @@ BackendPool::BackendPool(const std::vector<BackendConfig>& configs)
     if (configs.empty()) {
         throw std::runtime_error("backend pool cannot be empty");
     }
+    std::vector<bool> draining;
+    draining.reserve(configs.size());
     std::vector<std::size_t> hostnames;
     for (std::size_t i = 0; i < configs.size(); ++i) {
+        draining.push_back(configs[i].draining);
         if (isNumericAddress(configs[i].host)) {
             backends_[i] = std::make_shared<Backend>(configs[i]);
         } else {
@@ -74,13 +79,27 @@ BackendPool::BackendPool(const std::vector<BackendConfig>& configs)
     const std::size_t middle = hostnames.size() / 2;
     if (middle == 0) {
         resolve(0, hostnames.size());
-        return;
+    } else {
+        //保留 future，启动服务前等待结果并传播解析异常。
+        auto pending = std::async(std::launch::async | std::launch::deferred, resolve, middle, hostnames.size());
+        resolve(0, middle);
+        pending.get();
     }
+    auto routing = buildRouting(std::move(draining));
+    routing->generation = 1;
+    routing_ = std::move(routing);
+}
 
-    //保留 future，启动服务前等待结果并传播解析异常。
-    auto pending = std::async(std::launch::async | std::launch::deferred, resolve, middle, hostnames.size());
-    resolve(0, middle);
-    pending.get();
+std::shared_ptr<BackendRouting> BackendPool::buildRouting(std::vector<bool> draining) const {
+    auto next = std::make_shared<BackendRouting>();
+    next->draining = std::move(draining);
+    next->candidates.reserve(backends_.size());
+    for (std::size_t i = 0; i < backends_.size(); ++i) {
+        if (!next->draining[i]) {
+            next->candidates.push_back(backends_[i]);
+        }
+    }
+    return next;
 }
 
 //从健康节点中选择 active/weight 最小者，并在同一临界区内创建租约。
@@ -88,11 +107,15 @@ BackendLease BackendPool::acquire() {
     //选择与占用必须在同一临界区完成，避免并发接入时多个工作线程同时命中同一节点。
     std::lock_guard<std::mutex> lock(selectionMutex_);
     std::shared_ptr<Backend> selected;
-    const std::size_t start = tieBreaker_.fetch_add(1) % backends_.size();
+    const auto& candidates = routing_->candidates;
+    if (candidates.empty()) {
+        return BackendLease(selected);
+    }
+    const std::size_t start = tieBreaker_.fetch_add(1) % candidates.size();
 
-    for (std::size_t offset = 0; offset < backends_.size(); ++offset) {
-        const std::size_t index = (start + offset) % backends_.size();
-        const std::shared_ptr<Backend>& candidate = backends_[index];
+    for (std::size_t offset = 0; offset < candidates.size(); ++offset) {
+        const std::size_t index = (start + offset) % candidates.size();
+        const std::shared_ptr<Backend>& candidate = candidates[index];
         if (!candidate->healthy()) {
             continue;
         }
@@ -112,13 +135,32 @@ BackendLease BackendPool::acquire() {
     return BackendLease(selected);
 }
 
-bool BackendPool::hasHealthyBackend() const {
-    for (std::size_t i = 0; i < backends_.size(); ++i) {
-        if (backends_[i]->healthy()) {
-            return true;
-        }
+std::shared_ptr<const BackendRouting> BackendPool::routing() const {
+    std::lock_guard<std::mutex> lock(selectionMutex_);
+    return routing_;
+}
+
+std::size_t BackendPool::publishDraining(std::vector<bool> draining) {
+    if (draining.size() != backends_.size()) {
+        throw std::invalid_argument("routing snapshot must describe all backends");
     }
-    return false;
+    auto next = buildRouting(std::move(draining));
+    std::lock_guard<std::mutex> lock(selectionMutex_);
+    if (next->draining == routing_->draining) {
+        return routing_->generation;
+    }
+    next->generation = routing_->generation + 1;
+    routing_ = std::move(next);
+    return routing_->generation;
+}
+
+bool BackendPool::hasHealthyBackend() const {
+    return hasHealthyBackend(*routing());
+}
+
+bool BackendPool::hasHealthyBackend(const BackendRouting& routing) const {
+    return std::any_of(routing.candidates.begin(), routing.candidates.end(),
+                       [](const std::shared_ptr<Backend>& backend) { return backend->healthy(); });
 }
 
 }

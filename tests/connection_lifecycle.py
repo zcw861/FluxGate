@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import time
 
 
@@ -567,6 +568,111 @@ def test_management_backend_unavailable(binary):
         assert 'fluxgate_backend_healthy{backend="test"} 0' in management_get(admin_port, "/metrics")[2]
 
 
+def test_backend_drain_reload(binary):
+    admin_port = management_port()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as spare:
+        spare.bind((ADDRESS, 0))
+        spare.listen()
+        spare.settimeout(IO_TIMEOUT)
+        extra = (("spare", spare.getsockname()[1]),)
+        with gateway(binary, management_port=admin_port, extra_backends=extra) as (process, first, port, log):
+            probe, _ = spare.accept()
+            with probe:
+                probe.settimeout(IO_TIMEOUT)
+                assert probe.recv(1) == b""
+            config = log.with_name("gateway.conf")
+            original = config.read_text(encoding="utf-8")
+            drained = original.replace("[backend test]\n", "[backend test]\ndraining = true\n")
+            all_drained = drained.replace("[backend spare]\n", "[backend spare]\ndraining = true\n")
+            resumed = all_drained.replace("[backend test]\ndraining = true", "[backend test]\ndraining = false")
+
+            def reload(contents):
+                replacement = config.with_suffix(".new")
+                replacement.write_text(contents, encoding="utf-8")
+                replacement.replace(config)
+                process.send_signal(signal.SIGHUP)
+
+            def samples():
+                status, _, body = management_get(admin_port, "/metrics")
+                assert status == 200
+                return body.splitlines()
+
+            def expect_generation(generation):
+                wait_until(lambda: f"fluxgate_routing_generation {generation}" in samples(),
+                           f"routing generation {generation} did not become visible")
+
+            stopped = Event()
+            active = Event()
+            with connection(first, port) as (client, upstream), ThreadPoolExecutor(max_workers=1) as threads:
+                def relay_existing():
+                    count = 0
+                    while not stopped.is_set():
+                        client.sendall(b"old-data")
+                        assert upstream.recv(8, socket.MSG_WAITALL) == b"old-data"
+                        upstream.sendall(b"old-reply")
+                        assert client.recv(9, socket.MSG_WAITALL) == b"old-reply"
+                        count += 1
+                        active.set()
+                        stopped.wait(0.003)
+                    return count
+
+                relaying = threads.submit(relay_existing)
+                try:
+                    assert active.wait(IO_TIMEOUT)
+                    started = time.monotonic()
+                    # Reorder the backend sections. Drain state must follow the identity, not the file position.
+                    server, first_section, spare_section = drained.split("[backend ", 2)
+                    reload(server + "[backend " + spare_section + "[backend " + first_section)
+                    expect_generation(2)
+                    delay_ms = (time.monotonic() - started) * 1000
+                    for sample in ('fluxgate_backend_draining{backend="test"} 1',
+                                   'fluxgate_backend_healthy{backend="test"} 1',
+                                   'fluxgate_backend_active_connections{backend="test"} 1'):
+                        assert sample in samples()
+                    assert management_get(admin_port, "/readyz")[0] == 200
+                    for _ in range(8):
+                        with connection(spare, port) as (new_client, new_upstream):
+                            new_client.sendall(b"new")
+                            assert new_upstream.recv(3, socket.MSG_WAITALL) == b"new"
+
+                    reload(drained.replace("draining = true", "draining = invalid"))
+                    wait_until(lambda: "draining must be true or false" in log.read_text(encoding="utf-8"),
+                               "invalid drain update was not rejected")
+                    assert "fluxgate_routing_generation 2" in samples()
+                    reload(drained + "weight = 2\n")
+                    wait_until(lambda: "identity and weight must match" in log.read_text(encoding="utf-8"),
+                               "unsupported live weight change was not rejected")
+                    assert "fluxgate_routing_generation 2" in samples()
+
+                    fifo = config.with_suffix(".fifo")
+                    os.mkfifo(fifo)
+                    fifo.replace(config)
+                    process.send_signal(signal.SIGHUP)
+                    wait_until(lambda: "config reload requires a regular file" in log.read_text(encoding="utf-8"),
+                               "non-regular config file did not return from reload")
+
+                    reload(all_drained)
+                    expect_generation(3)
+                    assert management_get(admin_port, "/readyz")[0] == 503
+                    assert management_get(admin_port, "/livez")[0] == 200
+                    with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as refused:
+                        assert refused.recv(1) == b"", "a fully drained pool accepted a new session"
+
+                    reload(resumed)
+                    expect_generation(4)
+                    assert management_get(admin_port, "/readyz")[0] == 200
+                    with connection(first, port) as (new_client, new_upstream):
+                        new_upstream.sendall(b"resumed")
+                        assert new_client.recv(7, socket.MSG_WAITALL) == b"resumed"
+                finally:
+                    stopped.set()
+                    frames = relaying.result(timeout=IO_TIMEOUT)
+            wait_until(lambda: 'fluxgate_backend_active_connections{backend="test"} 0' in samples(),
+                       "the original backend lease was not returned")
+            print(f"SIGHUP drain published in {delay_ms:.1f} ms, 8 new sessions rerouted, "
+                  f"{frames} existing exchanges completed, invalid configurations preserved routing", flush=True)
+
+
 if __name__ == "__main__":
     for test in (test_client_half_close, test_backend_half_close, test_simultaneous_half_close,
                  test_fd_reuse, test_connection_budget_recovery, test_pending_capacity_recovery,
@@ -575,6 +681,6 @@ if __name__ == "__main__":
                  test_connect_timeout, test_idle_timeout, test_parallel_health_probe,
                  test_health_probe_budget_and_rotation, test_stop_with_pending_probe,
                  test_graceful_shutdown, test_shutdown_deadline, test_management,
-                 test_management_backend_unavailable):
+                 test_management_backend_unavailable, test_backend_drain_reload):
         test(sys.argv[1])
         print(f"{test.__name__} passed", flush=True)

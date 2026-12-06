@@ -86,21 +86,20 @@ void ManagementServer::beginDrain() noexcept {
     state_.store(State::Draining, std::memory_order_relaxed);
 }
 
-bool ManagementServer::ready() const {
+bool ManagementServer::ready(const BackendRouting& routing) const {
     if (state_.load(std::memory_order_relaxed) != State::Serving ||
         budget_.inUse() >= budget_.limit() || backoff_.active()) {
         return false;
     }
-    const auto& backends = backends_.all();
-    return std::any_of(backends.begin(), backends.end(), [](const std::shared_ptr<Backend>& backend) {
-        return backend->healthy();
-    }) && std::any_of(workers_.begin(), workers_.end(), [](const std::unique_ptr<Worker>& worker) {
-        return worker->accepting();
-    });
+    return backends_.hasHealthyBackend(routing) &&
+        std::any_of(workers_.begin(), workers_.end(), [](const std::unique_ptr<Worker>& worker) {
+            return worker->accepting();
+        });
 }
 
 std::string ManagementServer::renderMetrics() const {
     std::ostringstream stream;
+    const auto routing = backends_.routing();
     metrics_.writePrometheus(stream);
 
     std::size_t pending = 0;
@@ -115,12 +114,25 @@ std::string ManagementServer::renderMetrics() const {
            << "fluxgate_pending_connections " << pending << '\n'
            << "# TYPE fluxgate_admission_backoff gauge\n"
            << "fluxgate_admission_backoff " << (backoff_.active() ? 1 : 0) << '\n'
+           << "# TYPE fluxgate_routing_generation gauge\n"
+           << "fluxgate_routing_generation " << routing->generation << '\n'
            << "# TYPE fluxgate_ready gauge\n"
-           << "fluxgate_ready " << (ready() ? 1 : 0) << '\n'
+           << "fluxgate_ready " << (ready(*routing) ? 1 : 0) << '\n'
            << "# TYPE fluxgate_backend_healthy gauge\n";
     for (const auto& backend : backends_.all()) {
         stream << "fluxgate_backend_healthy{backend=\"" << escapeLabel(backend->name()) << "\"} "
                << (backend->healthy() ? 1 : 0) << '\n';
+    }
+    stream << "# TYPE fluxgate_backend_draining gauge\n";
+    const auto& backends = backends_.all();
+    for (std::size_t i = 0; i < backends.size(); ++i) {
+        stream << "fluxgate_backend_draining{backend=\"" << escapeLabel(backends[i]->name()) << "\"} "
+               << (routing->draining[i] ? 1 : 0) << '\n';
+    }
+    stream << "# TYPE fluxgate_backend_active_connections gauge\n";
+    for (const auto& backend : backends) {
+        stream << "fluxgate_backend_active_connections{backend=\"" << escapeLabel(backend->name()) << "\"} "
+               << backend->activeConnections() << '\n';
     }
     return stream.str();
 }
@@ -180,7 +192,7 @@ void ManagementServer::serve(int fd) {
     } else if (path == "/livez") {
         body = "ok\n";
     } else if (path == "/readyz") {
-        if (ready()) {
+        if (ready(*backends_.routing())) {
             body = "ready\n";
         } else {
             status = "503 Service Unavailable";

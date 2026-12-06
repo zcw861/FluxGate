@@ -11,6 +11,13 @@
 
 namespace fluxgate {
 
+/** @brief 同一代后端排空状态，按后端池的固定顺序索引。 */
+struct BackendRouting {
+    std::size_t generation;
+    std::vector<bool> draining;
+    std::vector<std::shared_ptr<Backend> > candidates; //发布时过滤已排空的节点，选路时只判断健康。
+};
+
 /**
  * @brief 后端节点的 RAII 占用令牌。
  *
@@ -55,13 +62,24 @@ public:
     /** @brief 返回后端列表，供健康检查和指标输出只读遍历。 */
     const std::vector<std::shared_ptr<Backend> >& all() const { return backends_; }
 
+    /** @brief 获取可独立持有的不可变路由视图。 */
+    std::shared_ptr<const BackendRouting> routing() const;
+
+    /** @brief 在同一次发布中更新全部排空状态，返回生效代次。 */
+    std::size_t publishDraining(std::vector<bool> draining);
+
     /** @brief 判断当前是否至少存在一个可调度节点。 */
     bool hasHealthyBackend() const;
+    /** @brief 使用本池的指定路由代次判断可用性，便于一次采样使用同一视图。 */
+    bool hasHealthyBackend(const BackendRouting& routing) const;
 
 private:
+    std::shared_ptr<BackendRouting> buildRouting(std::vector<bool> draining) const;
+
     std::vector<std::shared_ptr<Backend> > backends_; //配置中定义的全部节点。
+    std::shared_ptr<const BackendRouting> routing_;  //仅在调度锁内读取或发布。
     std::atomic<std::size_t> tieBreaker_;             //同分节点选择的轮转起点。
-    std::mutex selectionMutex_;                       //保证“选择节点+增加计数”是一个原子步骤。
+    mutable std::mutex selectionMutex_;                //序列化路由发布与选择租约。
 };
 
 }

@@ -54,7 +54,7 @@ public:
 private:
     BackendConfig config_;                         //节点名称、地址、端口和调度权重。
     ResolvedEndpoint endpoint_;                    //getaddrinfo 解析后的 sockaddr，连接时可直接复用。
-    std::atomic<bool> healthy_;                    //是否允许参与新连接调度。
+    std::atomic<bool> healthy_;                    //主动健康探测的状态。
     std::atomic<std::size_t> activeConnections_;   //当前正在使用该节点的代理会话数。
     std::atomic<std::uint64_t> totalConnections_;  //成功建立到该节点的累计次数。
     std::atomic<std::uint64_t> failedConnections_; //建立到该节点失败的累计次数。

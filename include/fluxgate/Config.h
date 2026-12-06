@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fluxgate {
@@ -14,6 +15,14 @@ struct BackendConfig {
     std::string host;  //IPv4、IPv6 或可解析主机名。
     std::uint16_t port;
     std::size_t weight; //加权最少连接算法中的容量权重，必须大于 0。
+    bool draining;      //停止为节点分配新会话，保留已获得租约的会话。
+
+    BackendConfig() : port(0), weight(1), draining(false) {}
+
+    BackendConfig(std::string backendName, std::string address, std::uint16_t backendPort,
+                  std::size_t backendWeight, bool startDraining = false)
+        : name(std::move(backendName)), host(std::move(address)), port(backendPort),
+          weight(backendWeight), draining(startDraining) {}
 };
 
 /** @brief FluxGate 启动后使用的完整配置对象。 */
@@ -51,6 +60,9 @@ public:
      * @throws std::runtime_error 文件不存在、字段未知、数值越界或后端配置不完整时抛出。
      */
     static AppConfig load(const std::string& path);
+
+    /** @brief 重新读取配置，校验仅变更排空状态，并按启动时的后端顺序返回结果。 */
+    static std::vector<bool> loadDrainUpdate(const std::string& path, const AppConfig& startup);
 };
 
 }

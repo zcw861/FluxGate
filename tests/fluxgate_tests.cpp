@@ -347,6 +347,26 @@ void testUnhealthyBackendIsSkipped() {
     require(lease->name() == "second", "unhealthy backend was selected");
 }
 
+void testBackendDrainRouting() {
+    fluxgate::BackendPool pool({
+        {"first", "127.0.0.1", 19001, 1U, true},
+        {"second", "127.0.0.1", 19002, 1U},
+    });
+    const auto original = pool.routing();
+    auto oldLease = pool.acquire();
+    require(oldLease.valid() && oldLease->name() == "second", "startup drain did not exclude the first backend");
+    const auto generation = pool.publishDraining({false, true});
+    require(generation == original->generation + 1 && original->draining[0] && !original->draining[1],
+            "new drain state modified an existing routing view");
+    auto newLease = pool.acquire();
+    require(newLease.valid() && newLease->name() == "first", "new lease went to the draining backend");
+    require(oldLease->activeConnections() == 1U, "publishing a drain revoked an existing lease");
+    require(pool.publishDraining({false, true}) == generation, "a no-op drain advanced the routing generation");
+    pool.all().front()->setHealthy(false);
+    require(!pool.hasHealthyBackend() && !pool.acquire().valid(),
+            "a healthy draining backend or an unhealthy resumed backend was eligible");
+}
+
 }
 
 int main() {
@@ -363,6 +383,7 @@ int main() {
         testImmediateRelay();
         testWeightedLeastConnections();
         testUnhealthyBackendIsSkipped();
+        testBackendDrainRouting();
         std::cout << "all FluxGate tests passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {

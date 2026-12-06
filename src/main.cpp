@@ -7,6 +7,7 @@
 #include <csignal>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -33,12 +34,13 @@
 
 namespace {
 
-//在启动线程前设置掩码，所有线程继承，退出信号统一送到主线程的 poll。
-fluxgate::UniqueFd createShutdownFd() {
+//在启动线程前设置掩码，所有线程继承，控制信号统一送到主线程的 poll。
+fluxgate::UniqueFd createSignalFd() {
     sigset_t signals;
     ::sigemptyset(&signals);
     ::sigaddset(&signals, SIGINT);
     ::sigaddset(&signals, SIGTERM);
+    ::sigaddset(&signals, SIGHUP);
     const int status = ::pthread_sigmask(SIG_BLOCK, &signals, nullptr);
     if (status != 0) {
         throw std::runtime_error(std::string("pthread_sigmask failed: ") + std::strerror(status));
@@ -49,6 +51,37 @@ fluxgate::UniqueFd createShutdownFd() {
         throw std::runtime_error(std::string("signalfd failed: ") + std::strerror(errno));
     }
     return descriptor;
+}
+
+struct ControlSignals {
+    bool stop;
+    bool reload;
+};
+
+ControlSignals takeControlSignals(int fd) {
+    signalfd_siginfo events[3];
+    ssize_t count;
+    do {
+        count = ::read(fd, events, sizeof(events));
+    } while (count < 0 && errno == EINTR);
+
+    ControlSignals signals{};
+    if (count < 0 && errno == EAGAIN) {
+        return signals;
+    }
+    if (count <= 0) {
+        throw std::runtime_error("cannot read control signals");
+    }
+    const auto received = static_cast<std::size_t>(count) / sizeof(events[0]);
+    for (std::size_t i = 0; i < received; ++i) {
+        const auto signal = events[i].ssi_signo;
+        if (signal == SIGTERM || signal == SIGINT) {
+            signals.stop = true;
+        } else if (signal == SIGHUP) {
+            signals.reload = true;
+        }
+    }
+    return signals;
 }
 
 void printUsage(const char* program) {
@@ -83,6 +116,50 @@ Options parseOptions(int argc, char* argv[]) {
     }
     return options;
 }
+
+class BackendDrainReload {
+public:
+    BackendDrainReload(const std::string& path, const fluxgate::AppConfig& startup, fluxgate::BackendPool& pool)
+        : path_(path), startup_(startup), pool_(pool), requestedAgain_(false) {}
+
+    void request() {
+        if (pending_.valid()) {
+            requestedAgain_ = true;
+            return;
+        }
+        try {
+            pending_ = std::async(std::launch::async, &fluxgate::ConfigLoader::loadDrainUpdate,
+                                  std::cref(path_), std::cref(startup_));
+        } catch (const std::exception& error) {
+            FG_LOG_WARN("cannot start backend drain reload: %s", error.what());
+        }
+    }
+
+    bool pending() const { return pending_.valid(); }
+
+    void publishReady() {
+        if (!pending_.valid() || pending_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            return;
+        }
+        try {
+            const auto generation = pool_.publishDraining(pending_.get());
+            FG_LOG_INFO("backend drain configuration applied generation=%zu", generation);
+        } catch (const std::exception& error) {
+            FG_LOG_WARN("backend drain reload rejected: %s", error.what());
+        }
+        if (requestedAgain_) {
+            requestedAgain_ = false;
+            request();
+        }
+    }
+
+private:
+    const std::string& path_;
+    const fluxgate::AppConfig& startup_;
+    fluxgate::BackendPool& pool_;
+    bool requestedAgain_;
+    std::future<std::vector<bool> > pending_;
+};
 
 class ClientDispatcher {
 public:
@@ -175,14 +252,18 @@ private:
             for (const auto& worker : workers) {
                 pending += worker->pendingConnections();
             }
-            FG_LOG_INFO("metrics %s connections_in_use=%zu connection_limit=%zu pending=%zu",
-                        metrics.snapshot().c_str(), budget.inUse(), budget.limit(), pending);
-            for (const auto& backend : pool.all()) {
-                FG_LOG_INFO("backend=%s healthy=%s active=%zu total=%llu failed=%llu",
+            const auto routing = pool.routing();
+            FG_LOG_INFO("metrics %s connections_in_use=%zu connection_limit=%zu pending=%zu routing_generation=%zu",
+                        metrics.snapshot().c_str(), budget.inUse(), budget.limit(), pending, routing->generation);
+            const auto& backends = pool.all();
+            for (std::size_t i = 0; i < backends.size(); ++i) {
+                const auto& backend = backends[i];
+                FG_LOG_INFO("backend=%s healthy=%s active=%zu total=%llu failed=%llu draining=%s",
                             backend->name().c_str(), backend->healthy() ? "yes" : "no",
                             backend->activeConnections(),
                             static_cast<unsigned long long>(backend->totalConnections()),
-                            static_cast<unsigned long long>(backend->failedConnections()));
+                            static_cast<unsigned long long>(backend->failedConnections()),
+                            routing->draining[i] ? "yes" : "no");
             }
             lock.lock();
         }
@@ -207,9 +288,9 @@ int main(int argc, char* argv[]) {
 
         const fluxgate::AppConfig config = fluxgate::ConfigLoader::load(options.configPath);
         fluxgate::Logger::instance().setLevel(fluxgate::Logger::parseLevel(config.logLevel));
-        fluxgate::UniqueFd shutdownFd;
+        fluxgate::UniqueFd signalFd;
         if (!options.checkOnly) {
-            shutdownFd = createShutdownFd();
+            signalFd = createSignalFd();
         }
         fluxgate::BackendPool backendPool(config.backends);
 
@@ -246,14 +327,20 @@ int main(int argc, char* argv[]) {
                     config.listenHost.c_str(), static_cast<unsigned int>(config.listenPort),
                     config.workers, config.backends.size());
 
-        pollfd descriptors[] = {{shutdownFd.get(), POLLIN, 0}, {listenFd.get(), POLLIN, 0}};
+        pollfd descriptors[] = {{signalFd.get(), POLLIN, 0}, {listenFd.get(), POLLIN, 0}};
         constexpr std::size_t acceptedPerPoll = 64;
         ClientDispatcher dispatcher(workers, acceptedPerPoll);
+        BackendDrainReload reload(options.configPath, config, backendPool);
 
         for (;;) {
             const int retryInMs = fluxgate::pollTimeoutUntil(backoff.deadline(), 100);
             descriptors[1].fd = retryInMs > 0 ? -1 : listenFd.get();
-            const int ready = ::poll(descriptors, 2, retryInMs > 0 ? retryInMs : -1);
+            int pollTimeout = retryInMs > 0 ? retryInMs : -1;
+            if (reload.pending()) {
+                //只有低频配置任务进行中时，才短等以汇合结果。
+                pollTimeout = retryInMs > 0 ? std::min(retryInMs, 20) : 20;
+            }
+            const int ready = ::poll(descriptors, 2, pollTimeout);
             if (ready < 0) {
                 if (errno == EINTR) {
                     continue;
@@ -261,11 +348,18 @@ int main(int argc, char* argv[]) {
                 throw std::runtime_error(std::string("poll failed: ") + std::strerror(errno));
             }
             if ((descriptors[0].revents & POLLIN) != 0) {
-                break;
+                const auto signals = takeControlSignals(signalFd.get());
+                if (signals.stop) {
+                    break;
+                }
+                if (signals.reload) {
+                    reload.request();
+                }
             }
             if (((descriptors[0].revents | descriptors[1].revents) & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-                throw std::runtime_error("shutdown or listener descriptor failed");
+                throw std::runtime_error("signal or listener descriptor failed");
             }
+            reload.publishReady();
             if ((descriptors[1].revents & POLLIN) == 0) {
                 continue;
             }

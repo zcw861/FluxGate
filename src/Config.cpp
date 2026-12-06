@@ -2,14 +2,21 @@
 #include "fluxgate/Config.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cctype>
+#include <fcntl.h>
 #include <fstream>
 #include <limits>
 #include <map>
 #include <sched.h>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
+#include <sys/stat.h>
 #include <thread>
+#include <tuple>
+#include <unistd.h>
+#include "fluxgate/UniqueFd.h"
 
 namespace fluxgate {
 namespace {
@@ -143,16 +150,13 @@ AppConfig::AppConfig()
       healthCheckSuccessThreshold(2),
       logLevel("info") {}
 
-//按行解析配置；遇到新 section 时先提交上一段backend，文件结束后再提交最后一段。
-AppConfig ConfigLoader::load(const std::string& path) {
-    std::ifstream input(path.c_str());
-    if (!input) {
-        throw std::runtime_error("cannot open config file: " + path);
-    }
+namespace {
 
+//按行解析配置；遇到新 section 时先提交上一段backend，文件结束后再提交最后一段。
+AppConfig parseConfig(std::istream& input) {
     AppConfig config;
     std::string section;
-    BackendConfig currentBackend;
+    BackendConfig currentBackend{};
     bool insideBackend = false;
     bool backendHasHost = false;
     bool backendHasPort = false;
@@ -188,8 +192,6 @@ AppConfig ConfigLoader::load(const std::string& path) {
             backendHasHost = false;
             backendHasPort = false;
             currentBackend = BackendConfig();
-            currentBackend.port = 0;
-            currentBackend.weight = 1;
 
             section = trim(line.substr(1, line.size() - 2));
             const std::string normalized = lower(section);
@@ -231,6 +233,12 @@ AppConfig ConfigLoader::load(const std::string& path) {
                 backendHasPort = true;
             } else if (key == "weight") {
                 currentBackend.weight = static_cast<std::size_t>(parseLong(value, key, 1, 1000));
+            } else if (key == "draining") {
+                const auto normalized = lower(value);
+                if (normalized != "true" && normalized != "false") {
+                    throw std::runtime_error("draining must be true or false at line " + std::to_string(lineNumber));
+                }
+                currentBackend.draining = normalized == "true";
             } else {
                 throw std::runtime_error("unknown backend key at line " + std::to_string(lineNumber) + ": " + key);
             }
@@ -239,6 +247,9 @@ AppConfig ConfigLoader::load(const std::string& path) {
         }
     }
 
+    if (input.bad()) {
+        throw std::runtime_error("cannot read config file");
+    }
     finishBackend();
 
     if (config.backends.empty()) {
@@ -257,6 +268,86 @@ AppConfig ConfigLoader::load(const std::string& path) {
         names[config.backends[i].name] = true;
     }
     return config;
+}
+
+bool sameStartupSettings(const AppConfig& first, const AppConfig& second) {
+    return std::tie(first.listenHost, first.listenPort, first.managementPort, first.workers, first.backlog,
+                    first.maxConnections, first.pendingPerWorker, first.maxEvents, first.bufferSize,
+                    first.connectTimeoutMs, first.idleTimeoutSeconds, first.shutdownTimeoutMs,
+                    first.statsIntervalSeconds, first.healthCheckIntervalMs, first.healthCheckTimeoutMs,
+                    first.healthCheckMaxInFlight, first.healthCheckFailureThreshold,
+                    first.healthCheckSuccessThreshold, first.logLevel)
+        == std::tie(second.listenHost, second.listenPort, second.managementPort, second.workers, second.backlog,
+                    second.maxConnections, second.pendingPerWorker, second.maxEvents, second.bufferSize,
+                    second.connectTimeoutMs, second.idleTimeoutSeconds, second.shutdownTimeoutMs,
+                    second.statsIntervalSeconds, second.healthCheckIntervalMs, second.healthCheckTimeoutMs,
+                    second.healthCheckMaxInFlight, second.healthCheckFailureThreshold,
+                    second.healthCheckSuccessThreshold, second.logLevel);
+}
+
+AppConfig readReloadConfig(const std::string& path) {
+    //非阻塞打开后校验同一个 fd，避免文件被替换为 FIFO 时阻塞重载和退出。
+    UniqueFd file(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    if (!file.valid()) {
+        throw std::system_error(errno, std::generic_category(), "cannot open config file: " + path);
+    }
+    struct stat original;
+    if (::fstat(file.get(), &original) != 0 || !S_ISREG(original.st_mode)) {
+        throw std::runtime_error("config reload requires a regular file: " + path);
+    }
+    std::string contents;
+    char buffer[4096];
+    for (off_t remaining = original.st_size; remaining > 0;) {
+        const auto size = static_cast<std::size_t>(std::min(remaining, static_cast<off_t>(sizeof(buffer))));
+        const auto readBytes = ::read(file.get(), buffer, size);
+        if (readBytes < 0 && errno == EINTR) {
+            continue;
+        }
+        if (readBytes <= 0) {
+            throw std::runtime_error("cannot read complete config file: " + path);
+        }
+        contents.append(buffer, static_cast<std::size_t>(readBytes));
+        remaining -= readBytes;
+    }
+    struct stat current;
+    if (::fstat(file.get(), &current) != 0 || current.st_size != original.st_size ||
+        current.st_mtim.tv_sec != original.st_mtim.tv_sec || current.st_mtim.tv_nsec != original.st_mtim.tv_nsec) {
+        throw std::runtime_error("config file changed during reload: " + path);
+    }
+    std::istringstream input(contents);
+    return parseConfig(input);
+}
+
+}
+
+AppConfig ConfigLoader::load(const std::string& path) {
+    std::ifstream input(path.c_str());
+    if (!input) {
+        throw std::runtime_error("cannot open config file: " + path);
+    }
+    return parseConfig(input);
+}
+
+std::vector<bool> ConfigLoader::loadDrainUpdate(const std::string& path, const AppConfig& startup) {
+    const auto config = readReloadConfig(path);
+    if (!sameStartupSettings(config, startup) || config.backends.size() != startup.backends.size()) {
+        throw std::runtime_error("reload supports only changing backend draining settings");
+    }
+    std::map<std::string, const BackendConfig*> byName;
+    for (const auto& backend : config.backends) {
+        byName.emplace(backend.name, &backend);
+    }
+    std::vector<bool> draining;
+    draining.reserve(startup.backends.size());
+    for (const auto& backend : startup.backends) {
+        const auto it = byName.find(backend.name);
+        if (it == byName.end() || it->second->host != backend.host || it->second->port != backend.port ||
+            it->second->weight != backend.weight) {
+            throw std::runtime_error("backend identity and weight must match startup configuration: " + backend.name);
+        }
+        draining.push_back(it->second->draining);
+    }
+    return draining;
 }
 
 }
