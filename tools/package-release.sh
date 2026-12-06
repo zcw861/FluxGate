@@ -29,7 +29,10 @@ payload="$work/$bundle"
 mkdir -p -- "$source" "$payload"
 git -C "$root" archive "$revision" | tar -xf - -C "$source"
 
-cmake -S "$source" -B "$build" -DCMAKE_BUILD_TYPE=Release
+export SOURCE_DATE_EPOCH="$source_date"
+# Log macros include __FILE__. Keep temporary build paths out of distributed binaries.
+CXXFLAGS="${CXXFLAGS:-} \"-ffile-prefix-map=$source=.\"" \
+    cmake -S "$source" -B "$build" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$build" --parallel "${FLUXGATE_BUILD_JOBS:-4}"
 ctest --test-dir "$build" --output-on-failure
 cmake --install "$build" --prefix "$payload"
