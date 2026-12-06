@@ -16,6 +16,7 @@ STRESS_WORKERS="${STRESS_WORKERS:-4}"
 AB_TIMEOUT_SECONDS="${AB_TIMEOUT_SECONDS:-60}"
 BASELINE_ONLY="${BASELINE_ONLY:-0}"
 BASELINE_REQUESTS="${BASELINE_REQUESTS:-100000}"
+BASELINE_CONCURRENCY="${BASELINE_CONCURRENCY:-32}"
 IDLE_TIMEOUT_SECONDS=30
 if [[ "$BASELINE_ONLY" == "1" ]]; then
     IDLE_TIMEOUT_SECONDS=180
@@ -239,6 +240,7 @@ if [[ "$BASELINE_ONLY" == "1" ]]; then
         --pid "$FLUXGATE_PID" --url "http://127.0.0.1:${LISTEN_PORT}/benchmark" \
         --config "${TMP_DIR}/stress.conf" --commit "$BASELINE_COMMIT" \
         --requests "$BASELINE_REQUESTS" --short-requests "$SHORT_REQUESTS" \
+        --concurrency "$BASELINE_CONCURRENCY" \
         --output "${RESULT_DIR}/baseline" --ab "$AB" --timeout "$AB_TIMEOUT_SECONDS"
     exit 0
 fi
