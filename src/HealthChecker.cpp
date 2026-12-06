@@ -46,10 +46,6 @@ HealthChecker::HealthChecker(BackendPool& pool, const AppConfig& config)
     if (!cancelFd_.valid()) {
         throw std::runtime_error(std::string("health checker eventfd failed: ") + std::strerror(errno));
     }
-    probeStates_.reserve(pool_.all().size());
-    for (const auto& backend : pool_.all()) {
-        probeStates_.emplace(backend.get(), ProbeState());
-    }
 }
 
 HealthChecker::~HealthChecker() {
@@ -109,7 +105,10 @@ void HealthChecker::run() {
 }
 
 void HealthChecker::checkOnce(Clock::time_point roundDeadline) {
-    const auto& backends = pool_.all();
+    //整轮保留路由所有权，探测完成时旧节点仍然有效。
+    const auto routing = pool_.routing();
+    const auto& backends = routing->backends;
+    nextBackend_ %= backends.size();
     const auto timeout = std::chrono::milliseconds(timeoutMs_);
     const auto capacity = std::min(maxInFlight_, backends.size());
     std::vector<Probe> probes;
@@ -124,7 +123,7 @@ void HealthChecker::checkOnce(Clock::time_point roundDeadline) {
             if (deadline > roundDeadline) {
                 break;
             }
-            auto& backend = *backends[nextBackend_];
+            auto& backend = *backends[nextBackend_].backend;
             nextBackend_ = (nextBackend_ + 1) % backends.size();
             ++started;
             try {
@@ -184,18 +183,17 @@ void HealthChecker::applyProbe(Backend& backend, int connectError) {
     if (!running_.load() || isConnectResourceError(connectError)) {
         return;
     }
-    auto& state = probeStates_.at(&backend);
     const bool previous = backend.healthy();
     if (connectError == 0) {
-        state.consecutiveFailures = 0;
-        ++state.consecutiveSuccesses;
-        if (!previous && state.consecutiveSuccesses >= successThreshold_) {
+        backend.consecutiveProbeFailures_ = 0;
+        ++backend.consecutiveProbeSuccesses_;
+        if (!previous && backend.consecutiveProbeSuccesses_ >= successThreshold_) {
             backend.setHealthy(true);
         }
     } else {
-        state.consecutiveSuccesses = 0;
-        ++state.consecutiveFailures;
-        if (previous && state.consecutiveFailures >= failureThreshold_) {
+        backend.consecutiveProbeSuccesses_ = 0;
+        ++backend.consecutiveProbeFailures_;
+        if (previous && backend.consecutiveProbeFailures_ >= failureThreshold_) {
             backend.setHealthy(false);
         }
     }
@@ -205,7 +203,7 @@ void HealthChecker::applyProbe(Backend& backend, int connectError) {
         FG_LOG_WARN("backend %s (%s) changed state to %s after %zu consecutive %s probe(s)",
                     backend.name().c_str(), backend.endpoint().text.c_str(),
                     current ? "HEALTHY" : "UNHEALTHY",
-                    current ? state.consecutiveSuccesses : state.consecutiveFailures,
+                    current ? backend.consecutiveProbeSuccesses_ : backend.consecutiveProbeFailures_,
                     current ? "successful" : "failed");
     }
 }

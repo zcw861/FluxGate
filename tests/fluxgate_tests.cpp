@@ -75,9 +75,10 @@ void testAutomaticWorkersAndBackendOrder() {
     const fluxgate::AppConfig config = fluxgate::ConfigLoader::load(path);
     require(config.workers >= 1 && config.workers <= 128, "automatic worker count out of range");
     const fluxgate::BackendPool pool(config.backends);
-    const auto& backends = pool.all();
-    require(backends[0]->name() == "first" && backends[1]->name() == "second" &&
-                backends[2]->name() == "third",
+    const auto routing = pool.routing();
+    const auto& backends = routing->backends;
+    require(backends[0].backend->name() == "first" && backends[1].backend->name() == "second" &&
+                backends[2].backend->name() == "third",
             "backend resolution changed configuration order");
 }
 
@@ -203,7 +204,8 @@ void testWorkerAdmissionOwnership() {
     worker.join();
     require(::fcntl(acceptedFd, F_GETFD) == -1 && errno == EBADF, "worker left the admitted socket open");
     require(budget.inUse() == 0, "worker did not return the admitted permit on stop");
-    require(metrics.snapshot().find(" active=0 ") != std::string::npos && pool.all().front()->activeConnections() == 0,
+    require(metrics.snapshot().find(" active=0 ") != std::string::npos &&
+                pool.routing()->backends.front().backend->activeConnections() == 0,
             "session lease was not released");
 
     require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) == 0,
@@ -240,7 +242,8 @@ void testWorkerAdmissionOwnership() {
     require(std::chrono::steady_clock::now() < deadline, "the drained worker waited for its deadline");
     require(::fcntl(pendingFd, F_GETFD) == -1 && errno == EBADF, "worker leaked a drained descriptor");
     require(budget.inUse() == 0, "draining worker did not return all permits");
-    require(metrics.snapshot().find(" active=0 ") != std::string::npos && pool.all().front()->activeConnections() == 0,
+    require(metrics.snapshot().find(" active=0 ") != std::string::npos &&
+                pool.routing()->backends.front().backend->activeConnections() == 0,
             "draining worker left an open session or active lease");
 }
 
@@ -333,12 +336,26 @@ void testWeightedLeastConnections() {
         require(leases.back().valid(), "pool returned an empty lease");
     }
 
-    require(pool.all()[0]->activeConnections() == 2U, "weight=1 backend should receive two leases");
-    require(pool.all()[1]->activeConnections() == 4U, "weight=2 backend should receive four leases");
+    const auto original = pool.routing();
+    const auto& firstBackend = original->backends[0].backend;
+    const auto& secondBackend = original->backends[1].backend;
+    require(firstBackend->activeConnections() == 2U, "weight=1 backend should receive two leases");
+    require(secondBackend->activeConnections() == 4U, "weight=2 backend should receive four leases");
 
     leases.clear();
-    require(pool.all()[0]->activeConnections() == 0U, "lease did not release first backend");
-    require(pool.all()[1]->activeConnections() == 0U, "lease did not release second backend");
+    require(firstBackend->activeConnections() == 0U, "lease did not release first backend");
+    require(secondBackend->activeConnections() == 0U, "lease did not release second backend");
+
+    configs[0].weight = 3;
+    configs[1].weight = 1;
+    pool.publishRouting(fluxgate::BackendPool::prepareRouting(configs, original.get()));
+    require(original->backends[0].weight == 1U && pool.routing()->backends[0].backend == firstBackend,
+            "a weight update changed the old view or replaced the backend identity");
+    for (std::size_t i = 0; i < 8U; ++i) {
+        leases.push_back(pool.acquire());
+    }
+    require(firstBackend->activeConnections() == 6U && secondBackend->activeConnections() == 2U,
+            "new leases did not use the updated weight ratio");
 }
 
 //手工摘除第一个节点，确保调度器不会返回不健康后端。
@@ -350,30 +367,63 @@ void testUnhealthyBackendIsSkipped() {
     configs.push_back(second);
 
     fluxgate::BackendPool pool(configs);
-    pool.all()[0]->setHealthy(false);
+    pool.routing()->backends[0].backend->setHealthy(false);
     fluxgate::BackendLease lease = pool.acquire();
     require(lease.valid(), "healthy backend was not selected");
     require(lease->name() == "second", "unhealthy backend was selected");
 }
 
 void testBackendDrainRouting() {
-    fluxgate::BackendPool pool({
+    std::vector<fluxgate::BackendConfig> configs = {
         {"first", "127.0.0.1", 19001, 1U, true},
         {"second", "127.0.0.1", 19002, 1U},
-    });
+    };
+    fluxgate::BackendPool pool(configs);
     const auto original = pool.routing();
     auto oldLease = pool.acquire();
     require(oldLease.valid() && oldLease->name() == "second", "startup drain did not exclude the first backend");
-    const auto generation = pool.publishDraining({false, true});
-    require(generation == original->generation + 1 && original->draining[0] && !original->draining[1],
+    configs[0].draining = false;
+    configs[1].draining = true;
+    const auto generation = pool.publishRouting(fluxgate::BackendPool::prepareRouting(configs, original.get()));
+    require(generation == original->generation + 1 && original->backends[0].draining && !original->backends[1].draining,
             "new drain state modified an existing routing view");
     auto newLease = pool.acquire();
     require(newLease.valid() && newLease->name() == "first", "new lease went to the draining backend");
     require(oldLease->activeConnections() == 1U, "publishing a drain revoked an existing lease");
-    require(pool.publishDraining({false, true}) == generation, "a no-op drain advanced the routing generation");
-    pool.all().front()->setHealthy(false);
+    std::swap(configs[0], configs[1]);
+    const auto current = pool.routing();
+    require(!fluxgate::BackendPool::prepareRouting(configs, current.get()),
+            "reordering identical backend definitions advanced the routing generation");
+    current->backends.front().backend->setHealthy(false);
     require(!pool.hasHealthyBackend() && !pool.acquire().valid(),
             "a healthy draining backend or an unhealthy resumed backend was eligible");
+}
+
+void testBackendTopologyRouting() {
+    fluxgate::BackendPool pool({
+        {"retired", "127.0.0.1", 19001, 1U},
+        {"shifted", "127.0.0.1", 19002, 1U},
+    });
+    auto lease = pool.acquire();
+    require(lease.valid() && lease->name() == "retired", "could not acquire the retiring backend");
+    const auto original = pool.routing();
+    pool.publishRouting(fluxgate::BackendPool::prepareRouting({
+        {"shifted", "127.0.0.1", 19003, 1U},
+        {"added", "127.0.0.1", 19004, 2U},
+    }, original.get()));
+
+    const auto updated = pool.routing();
+    require(updated->backends[0].backend->port() == 19003 &&
+                updated->backends[0].backend != original->backends[1].backend &&
+                updated->backends[1].backend->name() == "added",
+            "backend removal or address replacement did not take effect");
+    require(!pool.acquire().valid(), "a backend became eligible before its first successful probes");
+    require(lease->activeConnections() == 1U, "removing a backend revoked its live lease");
+    updated->backends[1].backend->setHealthy(true);
+    auto added = pool.acquire();
+    require(added.valid() && added->name() == "added", "a healthy added backend did not receive a lease");
+    lease.reset();
+    require(original->backends[0].backend->activeConnections() == 0U, "a retired backend leaked its lease");
 }
 
 }
@@ -393,6 +443,7 @@ int main() {
         testWeightedLeastConnections();
         testUnhealthyBackendIsSkipped();
         testBackendDrainRouting();
+        testBackendTopologyRouting();
         std::cout << "all FluxGate tests passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {

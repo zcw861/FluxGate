@@ -117,10 +117,22 @@ Options parseOptions(int argc, char* argv[]) {
     return options;
 }
 
-class BackendDrainReload {
+class BackendConfigReload {
 public:
-    BackendDrainReload(const std::string& path, const fluxgate::AppConfig& startup, fluxgate::BackendPool& pool)
+    BackendConfigReload(const std::string& path, const fluxgate::AppConfig& startup, fluxgate::BackendPool& pool)
         : path_(path), startup_(startup), pool_(pool), requestedAgain_(false) {}
+
+    ~BackendConfigReload() {
+        if (!loader_.joinable()) {
+            return;
+        }
+        if (pending_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            loader_.join();
+        } else {
+            //进程退出无需等待系统 DNS。任务只持有配置和视图副本，无法发布路由。
+            loader_.detach();
+        }
+    }
 
     void request() {
         if (pending_.valid()) {
@@ -128,10 +140,18 @@ public:
             return;
         }
         try {
-            pending_ = std::async(std::launch::async, &fluxgate::ConfigLoader::loadDrainUpdate,
-                                  std::cref(path_), std::cref(startup_));
+            const auto path = path_;
+            const auto startup = startup_;
+            const auto current = pool_.routing();
+            std::packaged_task<std::unique_ptr<fluxgate::BackendRouting>()> load([path, startup, current]() {
+                const auto configs = fluxgate::ConfigLoader::loadBackendUpdate(path, startup);
+                return fluxgate::BackendPool::prepareRouting(configs, current.get());
+            });
+            auto result = load.get_future();
+            loader_ = std::thread(std::move(load));
+            pending_ = std::move(result);
         } catch (const std::exception& error) {
-            FG_LOG_WARN("cannot start backend drain reload: %s", error.what());
+            FG_LOG_WARN("cannot start backend reload: %s", error.what());
         }
     }
 
@@ -141,11 +161,12 @@ public:
         if (!pending_.valid() || pending_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
             return;
         }
+        loader_.join();
         try {
-            const auto generation = pool_.publishDraining(pending_.get());
-            FG_LOG_INFO("backend drain configuration applied generation=%zu", generation);
+            const auto generation = pool_.publishRouting(pending_.get());
+            FG_LOG_INFO("backend configuration applied generation=%zu", generation);
         } catch (const std::exception& error) {
-            FG_LOG_WARN("backend drain reload rejected: %s", error.what());
+            FG_LOG_WARN("backend reload rejected: %s", error.what());
         }
         if (requestedAgain_) {
             requestedAgain_ = false;
@@ -158,7 +179,8 @@ private:
     const fluxgate::AppConfig& startup_;
     fluxgate::BackendPool& pool_;
     bool requestedAgain_;
-    std::future<std::vector<bool> > pending_;
+    std::thread loader_;
+    std::future<std::unique_ptr<fluxgate::BackendRouting> > pending_;
 };
 
 class ClientDispatcher {
@@ -266,15 +288,14 @@ private:
             const auto routing = pool.routing();
             FG_LOG_INFO("metrics %s connections_in_use=%zu connection_limit=%zu pending=%zu routing_generation=%zu",
                         metrics.snapshot().c_str(), budget.inUse(), budget.limit(), pending, routing->generation);
-            const auto& backends = pool.all();
-            for (std::size_t i = 0; i < backends.size(); ++i) {
-                const auto& backend = backends[i];
-                FG_LOG_INFO("backend=%s healthy=%s active=%zu total=%llu failed=%llu draining=%s",
+            for (const auto& route : routing->backends) {
+                const auto& backend = route.backend;
+                FG_LOG_INFO("backend=%s healthy=%s active=%zu total=%llu failed=%llu weight=%zu draining=%s",
                             backend->name().c_str(), backend->healthy() ? "yes" : "no",
                             backend->activeConnections(),
                             static_cast<unsigned long long>(backend->totalConnections()),
                             static_cast<unsigned long long>(backend->failedConnections()),
-                            routing->draining[i] ? "yes" : "no");
+                            route.weight, route.draining ? "yes" : "no");
             }
             lock.lock();
         }
@@ -306,7 +327,7 @@ int main(int argc, char* argv[]) {
         fluxgate::BackendPool backendPool(config.backends);
 
         if (options.checkOnly) {
-            std::cout << "configuration is valid; resolved " << backendPool.all().size() << " backend(s); "
+            std::cout << "configuration is valid; resolved " << backendPool.routing()->backends.size() << " backend(s); "
                       << config.workers << " worker(s)\n";
             return 0;
         }
@@ -342,7 +363,7 @@ int main(int argc, char* argv[]) {
         pollfd descriptors[] = {{signalFd.get(), POLLIN, 0}, {listenFd.get(), POLLIN, 0}};
         constexpr std::size_t acceptedPerPoll = 64;
         ClientDispatcher dispatcher(workers, acceptedPerPoll);
-        BackendDrainReload reload(options.configPath, config, backendPool);
+        BackendConfigReload reload(options.configPath, config, backendPool);
 
         for (;;) {
             const int retryInMs = fluxgate::pollTimeoutUntil(backoff.deadline(), 100);

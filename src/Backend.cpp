@@ -4,10 +4,12 @@
 namespace fluxgate {
 
 //构造阶段完成 DNS/IP 解析，后续每次连接无需重复调用 getaddrinfo。
-Backend::Backend(const BackendConfig& config)
-    : config_(config),
+Backend::Backend(const BackendConfig& config, bool initiallyHealthy)
+    : name_(config.name),
+      host_(config.host),
+      port_(config.port),
       endpoint_(resolveTcpEndpoint(config.host, config.port)),
-      healthy_(true),
+      healthy_(initiallyHealthy),
       activeConnections_(0),
       totalConnections_(0),
       failedConnections_(0) {}

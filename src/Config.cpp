@@ -328,26 +328,12 @@ AppConfig ConfigLoader::load(const std::string& path) {
     return parseConfig(input);
 }
 
-std::vector<bool> ConfigLoader::loadDrainUpdate(const std::string& path, const AppConfig& startup) {
-    const auto config = readReloadConfig(path);
-    if (!sameStartupSettings(config, startup) || config.backends.size() != startup.backends.size()) {
-        throw std::runtime_error("reload supports only changing backend draining settings");
+std::vector<BackendConfig> ConfigLoader::loadBackendUpdate(const std::string& path, const AppConfig& startup) {
+    auto config = readReloadConfig(path);
+    if (!sameStartupSettings(config, startup)) {
+        throw std::runtime_error("reload cannot change server or health check settings");
     }
-    std::map<std::string, const BackendConfig*> byName;
-    for (const auto& backend : config.backends) {
-        byName.emplace(backend.name, &backend);
-    }
-    std::vector<bool> draining;
-    draining.reserve(startup.backends.size());
-    for (const auto& backend : startup.backends) {
-        const auto it = byName.find(backend.name);
-        if (it == byName.end() || it->second->host != backend.host || it->second->port != backend.port ||
-            it->second->weight != backend.weight) {
-            throw std::runtime_error("backend identity and weight must match startup configuration: " + backend.name);
-        }
-        draining.push_back(it->second->draining);
-    }
-    return draining;
+    return std::move(config.backends);
 }
 
 }

@@ -61,8 +61,8 @@ public:
      */
     static AppConfig load(const std::string& path);
 
-    /** @brief 重新读取配置，校验仅变更排空状态，并按启动时的后端顺序返回结果。 */
-    static std::vector<bool> loadDrainUpdate(const std::string& path, const AppConfig& startup);
+    /** @brief 重新读取后端定义，校验服务和健康探测启动参数。 */
+    static std::vector<BackendConfig> loadBackendUpdate(const std::string& path, const AppConfig& startup);
 };
 
 }

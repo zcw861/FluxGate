@@ -119,18 +119,24 @@ std::string ManagementServer::renderMetrics() const {
            << "# TYPE fluxgate_ready gauge\n"
            << "fluxgate_ready " << (ready(*routing) ? 1 : 0) << '\n'
            << "# TYPE fluxgate_backend_healthy gauge\n";
-    for (const auto& backend : backends_.all()) {
+    for (const auto& route : routing->backends) {
+        const auto& backend = route.backend;
         stream << "fluxgate_backend_healthy{backend=\"" << escapeLabel(backend->name()) << "\"} "
                << (backend->healthy() ? 1 : 0) << '\n';
     }
     stream << "# TYPE fluxgate_backend_draining gauge\n";
-    const auto& backends = backends_.all();
-    for (std::size_t i = 0; i < backends.size(); ++i) {
-        stream << "fluxgate_backend_draining{backend=\"" << escapeLabel(backends[i]->name()) << "\"} "
-               << (routing->draining[i] ? 1 : 0) << '\n';
+    for (const auto& route : routing->backends) {
+        stream << "fluxgate_backend_draining{backend=\"" << escapeLabel(route.backend->name()) << "\"} "
+               << (route.draining ? 1 : 0) << '\n';
+    }
+    stream << "# TYPE fluxgate_backend_weight gauge\n";
+    for (const auto& route : routing->backends) {
+        stream << "fluxgate_backend_weight{backend=\"" << escapeLabel(route.backend->name()) << "\"} "
+               << route.weight << '\n';
     }
     stream << "# TYPE fluxgate_backend_active_connections gauge\n";
-    for (const auto& backend : backends) {
+    for (const auto& route : routing->backends) {
+        const auto& backend = route.backend;
         stream << "fluxgate_backend_active_connections{backend=\"" << escapeLabel(backend->name()) << "\"} "
                << backend->activeConnections() << '\n';
     }

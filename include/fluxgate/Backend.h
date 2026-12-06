@@ -22,13 +22,12 @@ public:
      * @brief 根据配置创建后端，并在启动阶段解析主机名和端口。
      * @throws std::runtime_error 当地址无法解析时抛出异常，使配置错误在启动阶段暴露。
      */
-    explicit Backend(const BackendConfig& config);
+    explicit Backend(const BackendConfig& config, bool initiallyHealthy = true);
 
     // 以下访问器返回后端的静态配置，不涉及锁竞争。
-    const std::string& name() const { return config_.name; }
-    const std::string& host() const { return config_.host; }
-    std::uint16_t port() const { return config_.port; }
-    std::size_t weight() const { return config_.weight; }
+    const std::string& name() const { return name_; }
+    const std::string& host() const { return host_; }
+    std::uint16_t port() const { return port_; }
     const ResolvedEndpoint& endpoint() const { return endpoint_; }
 
     /** @brief 查询或更新健康检查结果。 */
@@ -52,12 +51,18 @@ public:
     std::uint64_t failedConnections() const { return failedConnections_.load(); }
 
 private:
-    BackendConfig config_;                         //节点名称、地址、端口和调度权重。
+    friend class HealthChecker;
+
+    std::string name_;
+    std::string host_;
+    std::uint16_t port_;
     ResolvedEndpoint endpoint_;                    //getaddrinfo 解析后的 sockaddr，连接时可直接复用。
     std::atomic<bool> healthy_;                    //主动健康探测的状态。
     std::atomic<std::size_t> activeConnections_;   //当前正在使用该节点的代理会话数。
     std::atomic<std::uint64_t> totalConnections_;  //成功建立到该节点的累计次数。
     std::atomic<std::uint64_t> failedConnections_; //建立到该节点失败的累计次数。
+    std::size_t consecutiveProbeFailures_ = 0;     //由健康探测线程独占，生命周期与节点一致。
+    std::size_t consecutiveProbeSuccesses_ = 0;
 };
 
 }

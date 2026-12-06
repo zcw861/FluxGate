@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <mutex>
 #include <thread>
-#include <unordered_map>
 #include "fluxgate/BackendPool.h"
 #include "fluxgate/Config.h"
 #include "fluxgate/NonCopyable.h"
@@ -38,14 +37,6 @@ public:
 private:
     using Clock = std::chrono::steady_clock;
 
-    /** @brief 保存每个节点当前连续成功和连续失败次数。 */
-    struct ProbeState {
-        std::size_t consecutiveFailures;
-        std::size_t consecutiveSuccesses;
-
-        ProbeState() : consecutiveFailures(0), consecutiveSuccesses(0) {}
-    };
-
     void run();
     void checkOnce(Clock::time_point roundDeadline);
     void applyProbe(Backend& backend, int connectError);
@@ -57,7 +48,6 @@ private:
     std::size_t failureThreshold_;
     std::size_t successThreshold_;
     std::size_t nextBackend_;                       //上一轮未开始的节点优先进入下一轮。
-    std::unordered_map<const Backend*, ProbeState> probeStates_; //Backend 地址在进程生命周期内稳定。
     std::atomic<bool> running_;
     UniqueFd cancelFd_;
     std::thread thread_;

@@ -639,9 +639,15 @@ def test_backend_drain_reload(binary):
                     wait_until(lambda: "draining must be true or false" in log.read_text(encoding="utf-8"),
                                "invalid drain update was not rejected")
                     assert "fluxgate_routing_generation 2" in samples()
-                    reload(drained + "weight = 2\n")
-                    wait_until(lambda: "identity and weight must match" in log.read_text(encoding="utf-8"),
-                               "unsupported live weight change was not rejected")
+                    reload(drained.replace("workers = 2", "workers = 3"))
+                    wait_until(lambda: "reload cannot change server or health check settings" in
+                               log.read_text(encoding="utf-8"), "unsupported startup setting was not rejected")
+                    assert "fluxgate_routing_generation 2" in samples()
+
+                    unresolved = "x" * 64 + ".invalid"
+                    reload(drained.replace(f"\nhost = {ADDRESS}", f"\nhost = {unresolved}", 1))
+                    wait_until(lambda: "getaddrinfo failed" in log.read_text(encoding="utf-8"),
+                               "unresolvable replacement backend was not rejected")
                     assert "fluxgate_routing_generation 2" in samples()
 
                     fifo = config.with_suffix(".fifo")
@@ -664,13 +670,31 @@ def test_backend_drain_reload(binary):
                     with connection(first, port) as (new_client, new_upstream):
                         new_upstream.sendall(b"resumed")
                         assert new_client.recv(7, socket.MSG_WAITALL) == b"resumed"
+
+                    # Remove a live node and change the other node's weight in the same publish.
+                    spare_only = server + "[backend " + spare_section + "weight = 3\n"
+                    reload(spare_only)
+                    expect_generation(5)
+                    assert 'fluxgate_backend_weight{backend="spare"} 3' in samples()
+                    assert not any('{backend="test"}' in sample for sample in samples())
+                    with connection(spare, port) as (new_client, new_upstream):
+                        new_client.sendall(b"spare")
+                        assert new_upstream.recv(5, socket.MSG_WAITALL) == b"spare"
+
+                    reload(original)
+                    expect_generation(6)
+                    # The health interval spans the test. A re-added node starts a fresh probe lifecycle.
+                    assert 'fluxgate_backend_healthy{backend="test"} 0' in samples()
+                    assert 'fluxgate_backend_weight{backend="spare"} 1' in samples()
+                    assert management_get(admin_port, "/readyz")[0] == 200
                 finally:
                     stopped.set()
                     frames = relaying.result(timeout=IO_TIMEOUT)
-            wait_until(lambda: 'fluxgate_backend_active_connections{backend="test"} 0' in samples(),
-                       "the original backend lease was not returned")
-            print(f"SIGHUP drain published in {delay_ms:.1f} ms, 8 new sessions rerouted, "
-                  f"{frames} existing exchanges completed, invalid configurations preserved routing", flush=True)
+            wait_until(lambda: "fluxgate_connections_in_use 0" in samples(),
+                       "connections did not release their admission permits")
+            print(f"SIGHUP drain published in {delay_ms:.1f} ms, new sessions rerouted, "
+                  f"{frames} existing exchanges survived drain and removal, invalid updates preserved routing",
+                  flush=True)
 
 
 if __name__ == "__main__":

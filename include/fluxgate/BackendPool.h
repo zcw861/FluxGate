@@ -1,7 +1,6 @@
 #ifndef FLUXGATE_BACKENDPOOL_H
 #define FLUXGATE_BACKENDPOOL_H
 
-#include <atomic>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -11,11 +10,18 @@
 
 namespace fluxgate {
 
-/** @brief 同一代后端排空状态，按后端池的固定顺序索引。 */
+/** @brief 当前代的调度参数与可跨代复用的后端运行状态。 */
+struct BackendRoute {
+    std::shared_ptr<Backend> backend;
+    std::size_t weight;
+    bool draining;
+};
+
+/** @brief 同一代的完整后端列表和去掉排空节点后的候选索引。 */
 struct BackendRouting {
     std::size_t generation;
-    std::vector<bool> draining;
-    std::vector<std::shared_ptr<Backend> > candidates; //发布时过滤已排空的节点，选路时只判断健康。
+    std::vector<BackendRoute> backends;
+    std::vector<std::size_t> candidates;
 };
 
 /**
@@ -59,14 +65,15 @@ public:
      */
     BackendLease acquire();
 
-    /** @brief 返回后端列表，供健康检查和指标输出只读遍历。 */
-    const std::vector<std::shared_ptr<Backend> >& all() const { return backends_; }
-
     /** @brief 获取可独立持有的不可变路由视图。 */
     std::shared_ptr<const BackendRouting> routing() const;
 
-    /** @brief 在同一次发布中更新全部排空状态，返回生效代次。 */
-    std::size_t publishDraining(std::vector<bool> draining);
+    /** @brief 解析新增地址并准备新一代路由，等效配置返回空指针。 */
+    static std::unique_ptr<BackendRouting> prepareRouting(const std::vector<BackendConfig>& configs,
+                                                          const BackendRouting* current);
+
+    /** @brief 发布已准备的路由，返回生效代次。 */
+    std::size_t publishRouting(std::unique_ptr<BackendRouting> next);
 
     /** @brief 判断当前是否至少存在一个可调度节点。 */
     bool hasHealthyBackend() const;
@@ -74,11 +81,8 @@ public:
     bool hasHealthyBackend(const BackendRouting& routing) const;
 
 private:
-    std::shared_ptr<BackendRouting> buildRouting(std::vector<bool> draining) const;
-
-    std::vector<std::shared_ptr<Backend> > backends_; //配置中定义的全部节点。
     std::shared_ptr<const BackendRouting> routing_;  //仅在调度锁内读取或发布。
-    std::atomic<std::size_t> tieBreaker_;             //同分节点选择的轮转起点。
+    std::size_t tieBreaker_;                         //调度锁保护的轮转起点。
     mutable std::mutex selectionMutex_;                //序列化路由发布与选择租约。
 };
 
