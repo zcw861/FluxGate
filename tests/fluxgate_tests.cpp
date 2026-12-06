@@ -390,6 +390,7 @@ void testBackendDrainRouting() {
     };
     fluxgate::BackendPool pool(configs);
     const auto original = pool.routing();
+    original->backends[1].backend->setHealthy(true);
     auto oldLease = pool.acquire();
     require(oldLease.valid() && oldLease->name() == "second", "startup drain did not exclude the first backend");
     configs[0].draining = false;
@@ -417,6 +418,8 @@ void testBackendTopologyRouting() {
     auto lease = pool.acquire();
     require(lease.valid() && lease->name() == "retired", "could not acquire the retiring backend");
     const auto original = pool.routing();
+    original->backends[0].backend->setHealthy(true);
+    original->backends[1].backend->setHealthy(true);
     pool.publishRouting(fluxgate::BackendPool::prepareRouting({
         {"shifted", "127.0.0.1", 19003, 1U},
         {"added", "127.0.0.1", 19004, 2U},

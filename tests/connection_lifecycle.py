@@ -35,7 +35,7 @@ def wait_until(check, message, timeout=IO_TIMEOUT):
 
 
 @contextmanager
-def gateway(binary, *, backend_backlog=socket.SOMAXCONN, prefill_backend=False,
+def gateway(binary, *, backend_backlog=socket.SOMAXCONN, prefill_backend=False, backend_listening=True,
             health_timeout_ms=100, health_interval_ms=60000, health_failure_threshold=3,
             health_success_threshold=2, health_max_in_flight=4, extra_backends=(),
             **server_settings):
@@ -43,7 +43,8 @@ def gateway(binary, *, backend_backlog=socket.SOMAXCONN, prefill_backend=False,
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as backend:
             backend.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
             backend.bind((ADDRESS, 0))
-            backend.listen(backend_backlog)
+            if backend_listening:
+                backend.listen(backend_backlog)
             backend.settimeout(IO_TIMEOUT)
             if prefill_backend:
                 connections.enter_context(socket.create_connection(backend.getsockname(), timeout=IO_TIMEOUT))
@@ -86,7 +87,7 @@ def gateway(binary, *, backend_backlog=socket.SOMAXCONN, prefill_backend=False,
                         lambda: "FluxGate listening" in log.read_text(encoding="utf-8"),
                         "gateway did not start listening",
                     )
-                    if not prefill_backend:
+                    if backend_listening and not prefill_backend:
                         # The initial probe is the only backend connection before the test connects.
                         probe, _ = backend.accept()
                         with probe:
@@ -593,6 +594,20 @@ def test_management_backend_unavailable(binary):
         assert 'fluxgate_backend_healthy{backend="test"} 0' in management_get(admin_port, "/metrics")[2]
 
 
+def test_management_waits_for_first_probe(binary):
+    admin_port = management_port()
+    with gateway(binary, backend_listening=False, management_port=admin_port, health_interval_ms=300,
+                 health_failure_threshold=100) as (_, backend, _, _):
+        assert management_get(admin_port, "/livez")[0] == 200
+        assert management_get(admin_port, "/readyz")[0] == 503
+        assert 'fluxgate_backend_healthy{backend="test"} 0' in management_get(admin_port, "/metrics")[2]
+
+        backend.listen()
+        wait_until(lambda: management_get(admin_port, "/readyz")[0] == 200,
+                   "readiness did not follow the first successful probe")
+        assert 'fluxgate_backend_healthy{backend="test"} 1' in management_get(admin_port, "/metrics")[2]
+
+
 def test_backend_drain_reload(binary):
     admin_port = management_port()
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as spare:
@@ -755,6 +770,6 @@ if __name__ == "__main__":
                  test_connect_timeout, test_idle_timeout, test_parallel_health_probe,
                  test_health_probe_budget_and_rotation, test_stop_with_pending_probe,
                  test_graceful_shutdown, test_shutdown_deadline, test_management,
-                 test_management_backend_unavailable, test_backend_drain_reload):
+                 test_management_backend_unavailable, test_management_waits_for_first_probe, test_backend_drain_reload):
         test(sys.argv[1])
         print(f"{test.__name__} passed", flush=True)

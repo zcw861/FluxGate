@@ -175,7 +175,7 @@ BackendLease BackendPool::acquire() {
     for (std::size_t offset = 0; offset < candidates.size(); ++offset) {
         const std::size_t index = candidates[(start + offset) % candidates.size()];
         const auto& candidate = routing_->backends[index];
-        if (!candidate.backend->healthy()) {
+        if (!candidate.backend->routable()) {
             continue;
         }
         if (!selected) {

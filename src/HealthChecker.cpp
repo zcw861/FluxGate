@@ -183,28 +183,34 @@ void HealthChecker::applyProbe(Backend& backend, int connectError) {
     if (!running_.load() || isConnectResourceError(connectError)) {
         return;
     }
-    const bool previous = backend.healthy();
+    using State = Backend::ProbeState;
+    const auto previous = backend.probeState_.load();
+    auto current = previous;
     if (connectError == 0) {
         backend.consecutiveProbeFailures_ = 0;
         ++backend.consecutiveProbeSuccesses_;
-        if (!previous && backend.consecutiveProbeSuccesses_ >= successThreshold_) {
-            backend.setHealthy(true);
+        if (previous == State::AwaitingFirstProbe || backend.consecutiveProbeSuccesses_ >= successThreshold_) {
+            current = State::Healthy;
         }
     } else {
         backend.consecutiveProbeSuccesses_ = 0;
         ++backend.consecutiveProbeFailures_;
-        if (previous && backend.consecutiveProbeFailures_ >= failureThreshold_) {
-            backend.setHealthy(false);
+        if (backend.consecutiveProbeFailures_ >= failureThreshold_) {
+            current = State::Unhealthy;
         }
     }
 
-    const bool current = backend.healthy();
-    if (current != previous) {
+    if (current == previous) {
+        return;
+    }
+    backend.probeState_.store(current);
+    const bool healthy = current == State::Healthy;
+    if (previous != State::AwaitingFirstProbe || !healthy) {
         FG_LOG_WARN("backend %s (%s) changed state to %s after %zu consecutive %s probe(s)",
                     backend.name().c_str(), backend.endpoint().text.c_str(),
-                    current ? "HEALTHY" : "UNHEALTHY",
-                    current ? backend.consecutiveProbeSuccesses_ : backend.consecutiveProbeFailures_,
-                    current ? "successful" : "failed");
+                    healthy ? "HEALTHY" : "UNHEALTHY",
+                    healthy ? backend.consecutiveProbeSuccesses_ : backend.consecutiveProbeFailures_,
+                    healthy ? "successful" : "failed");
     }
 }
 

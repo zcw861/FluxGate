@@ -5,15 +5,15 @@
 namespace fluxgate {
 
 //构造阶段完成 DNS/IP 解析，后续每次连接无需重复调用 getaddrinfo。
-Backend::Backend(const BackendConfig& config, bool initiallyHealthy)
-    : Backend(config, resolveTcpEndpoint(config.host, config.port), initiallyHealthy) {}
+Backend::Backend(const BackendConfig& config, bool allowBeforeProbe)
+    : Backend(config, resolveTcpEndpoint(config.host, config.port), allowBeforeProbe) {}
 
-Backend::Backend(const BackendConfig& config, ResolvedEndpoint endpoint, bool initiallyHealthy)
+Backend::Backend(const BackendConfig& config, ResolvedEndpoint endpoint, bool allowBeforeProbe)
     : name_(config.name),
       host_(config.host),
       port_(config.port),
       endpoint_(std::move(endpoint)),
-      healthy_(initiallyHealthy),
+      probeState_(allowBeforeProbe ? ProbeState::AwaitingFirstProbe : ProbeState::Unhealthy),
       activeConnections_(0),
       totalConnections_(0),
       failedConnections_(0) {}
