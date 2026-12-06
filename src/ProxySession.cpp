@@ -8,6 +8,7 @@
 #include <sys/socket.h>
 #include <utility>
 #include "fluxgate/Logger.h"
+#include "fluxgate/Net.h"
 
 namespace fluxgate {
 namespace {
@@ -50,19 +51,20 @@ ProxySession::ProxySession(std::uint64_t id,
 ProxySession::~ProxySession() {}
 
 //统一处理两个端点的事件，由持有会话所有权的 Worker 回收完成或出错的连接。
-bool ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& metrics) {
+SessionResult ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& metrics) {
     const bool clientSide = fd == clientFd();
     if (!clientSide && fd != upstreamFd_.get()) {
-        return false;
+        return SessionResult::IoError;
     }
 
     //非阻塞connect完成时，EPOLLOUT只表示“结果可读取”，仍需SO_ERROR判断成功或失败。
     if (!clientSide && upstreamConnecting_) {
         if ((events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) == 0U) {
-            return true;
+            return SessionResult::Open;
         }
-        if (!finishUpstreamConnect(metrics)) {
-            return false;
+        const auto result = finishUpstreamConnect(metrics);
+        if (result != SessionResult::Open) {
+            return result;
         }
     }
 
@@ -81,7 +83,7 @@ bool ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& metrics) {
                         static_cast<unsigned long long>(id_), fd,
                         error == 0 ? "unknown" : std::strerror(error));
         }
-        return false;
+        return SessionResult::IoError;
     }
 
     auto& outgoing = clientSide ? clientToUpstream_ : upstreamToClient_;
@@ -89,26 +91,29 @@ bool ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& metrics) {
     bool& readClosed = clientSide ? clientReadClosed_ : upstreamReadClosed_;
     if (!readClosed && !outgoing.full() && (events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0U) {
         const bool bufferWasEmpty = outgoing.empty();
-        const auto result = readInto(fd, outgoing, metrics, clientSide);
+        const auto result = readInto(fd, outgoing);
         if (result == ReadResult::Error) {
-            return false;
+            return SessionResult::IoError;
         }
         readClosed = result == ReadResult::Eof;
 
         //没有积压时先尝试非阻塞转发。已有积压继续等待目标端点的可写通知。
         if (bufferWasEmpty && !outgoing.empty() && (!clientSide || !upstreamConnecting_)) {
             const int targetFd = clientSide ? upstreamFd_.get() : clientFd();
-            if (!writeFrom(targetFd, outgoing)) {
-                return false;
+            if (!writeFrom(targetFd, outgoing, metrics, clientSide)) {
+                return SessionResult::IoError;
             }
         }
     }
-    if ((events & (EPOLLOUT | EPOLLHUP)) != 0U && !writeFrom(fd, incoming)) {
-        return false;
+    if ((events & (EPOLLOUT | EPOLLHUP)) != 0U && !writeFrom(fd, incoming, metrics, !clientSide)) {
+        return SessionResult::IoError;
     }
 
     //两个读方向都结束且用户态缓冲区排空后，正常 close 负责发送剩余 FIN。
-    return !completed() && updateHalfClose();
+    if (completed()) {
+        return SessionResult::EndOfStream;
+    }
+    return updateHalfClose() ? SessionResult::Open : SessionResult::IoError;
 }
 
 //只有来源缓冲区还有空间时才继续读客户端；有响应待发送时才关注EPOLLOUT。
@@ -148,31 +153,36 @@ bool ProxySession::connectTimedOut(std::chrono::milliseconds timeout, std::chron
     return upstreamConnecting_ && now >= createdAt_ + timeout;
 }
 
-bool ProxySession::finishUpstreamConnect(Metrics& metrics) {
+SessionResult ProxySession::finishUpstreamConnect(Metrics& metrics) {
     int error = 0;
     socklen_t length = sizeof(error);
-    if (::getsockopt(upstreamFd_.get(), SOL_SOCKET, SO_ERROR, &error, &length) < 0 || error != 0) {
-        //单次业务连接失败可能来自临时端口耗尽、accept队列抖动或瞬时超时。
-        //数据面只记录失败，不直接摘除节点；节点健康状态统一由HealthChecker的独立探测维护，
-        //避免高并发下一个偶发错误触发级联摘除并放大故障。
-        backend_->recordConnectFailure();
+    if (::getsockopt(upstreamFd_.get(), SOL_SOCKET, SO_ERROR, &error, &length) < 0) {
+        error = errno;
+    }
+    if (error != 0) {
         metrics.onConnectFailure();
+        if (isConnectResourceError(error)) {
+            FG_LOG_DEBUG("session=%llu upstream resource exhaustion: %s",
+                         static_cast<unsigned long long>(id_), std::strerror(error));
+            return SessionResult::ResourceExhaustion;
+        }
+        backend_->recordConnectFailure();
         FG_LOG_WARN("session=%llu failed to connect backend=%s error=%s",
-                    static_cast<unsigned long long>(id_), backend_->name().c_str(),
-                    error == 0 ? std::strerror(errno) : std::strerror(error));
-        return false;
+                    static_cast<unsigned long long>(id_), backend_->name().c_str(), std::strerror(error));
+        return SessionResult::ConnectError;
     }
 
     upstreamConnecting_ = false;
+    metrics.onConnected();
     backend_->recordConnectSuccess();
     touch();
     FG_LOG_DEBUG("session=%llu connected backend=%s",
                  static_cast<unsigned long long>(id_), backend_->name().c_str());
-    return true;
+    return SessionResult::Open;
 }
 
 //循环recv直到内核无更多数据、缓冲区满、EOF或错误，适配epoll水平触发模式。
-ProxySession::ReadResult ProxySession::readInto(int fd, ByteBuffer& buffer, Metrics& metrics, bool clientSide) {
+ProxySession::ReadResult ProxySession::readInto(int fd, ByteBuffer& buffer) {
     for (;;) {
         buffer.makeWritable();
         if (buffer.writableBytes() == 0U) {
@@ -181,13 +191,7 @@ ProxySession::ReadResult ProxySession::readInto(int fd, ByteBuffer& buffer, Metr
 
         const ssize_t count = ::recv(fd, buffer.writeData(), buffer.writableBytes(), 0);
         if (count > 0) {
-            const std::size_t bytes = static_cast<std::size_t>(count);
-            buffer.hasWritten(bytes);
-            if (clientSide) {
-                metrics.addClientToBackend(bytes);
-            } else {
-                metrics.addBackendToClient(bytes);
-            }
+            buffer.hasWritten(static_cast<std::size_t>(count));
             touch();
             continue;
         }
@@ -205,7 +209,9 @@ ProxySession::ReadResult ProxySession::readInto(int fd, ByteBuffer& buffer, Metr
 }
 
 //循环send并处理短写；MSG_NOSIGNAL防止对已关闭连接写入时触发SIGPIPE。
-bool ProxySession::writeFrom(int fd, ByteBuffer& buffer) {
+bool ProxySession::writeFrom(int fd, ByteBuffer& buffer, Metrics& metrics, bool toBackend) {
+    const auto buffered = buffer.readableBytes();
+    bool usable = true;
     while (!buffer.empty()) {
         const ssize_t count = ::send(fd, buffer.readData(), buffer.readableBytes(), MSG_NOSIGNAL);
         if (count > 0) {
@@ -216,9 +222,18 @@ bool ProxySession::writeFrom(int fd, ByteBuffer& buffer) {
         if (count < 0 && errno == EINTR) {
             continue;
         }
-        return count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+        usable = count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+        break;
     }
-    return true;
+    const auto sent = buffered - buffer.readableBytes();
+    if (sent > 0) {
+        if (toBackend) {
+            metrics.addClientToBackend(sent);
+        } else {
+            metrics.addBackendToClient(sent);
+        }
+    }
+    return usable;
 }
 
 //一侧读EOF后先排空该方向缓存，再关闭目标侧写方向，保证已接收数据不丢失。

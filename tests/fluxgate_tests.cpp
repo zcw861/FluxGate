@@ -99,10 +99,12 @@ void testQueueOwnership() {
     require(queue.empty() && !queue.tryPop(output), "an empty queue returned an entry");
     require(queue.tryPush(std::unique_ptr<int>(new int(1))), "first entry was rejected");
     require(queue.tryPush(std::unique_ptr<int>(new int(2))), "second entry was rejected");
+    require(queue.sizeEstimate() == 2, "full queue size estimate was not two");
     std::unique_ptr<int> third(new int(3));
     require(!queue.tryPush(std::move(third)) && third, "full queue consumed a rejected entry");
     require(queue.tryPop(output) && *output == 1, "unexpected first entry");
     require(queue.tryPush(std::move(third)) && !third, "queue did not reuse the freed slot");
+    require(queue.sizeEstimate() == 2, "queue size estimate broke after wraparound");
     require(queue.tryPop(output) && *output == 2, "unexpected second entry");
     require(queue.tryPop(output) && *output == 3, "unexpected entry after wraparound");
     require(queue.empty() && !queue.tryPop(output), "queue did not become empty");
@@ -287,7 +289,8 @@ void testImmediateRelay() {
         char received[sizeof(payload)];
         require(::send(sender, payload, sizeof(payload), 0) == static_cast<ssize_t>(sizeof(payload)),
                 "could not send proxy input");
-        require(session.handleEvent(source, EPOLLIN, metrics), "proxy closed while receiving data");
+        require(session.handleEvent(source, EPOLLIN, metrics) == fluxgate::SessionResult::Open,
+                "proxy closed while receiving data");
         require(::recv(receiver, received, sizeof(received), 0) == static_cast<ssize_t>(sizeof(received)) &&
                     std::memcmp(payload, received, sizeof(payload)) == 0,
                 "read event should forward data without waiting for a write event");

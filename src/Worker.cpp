@@ -184,8 +184,12 @@ void Worker::run() {
                 continue;
             }
             const int fd = upstream ? session.upstreamFd() : session.clientFd();
-            if (!session.handleEvent(fd, event.events, metrics_)) {
-                closeSession(found, "connection completed or failed");
+            const auto result = session.handleEvent(fd, event.events, metrics_);
+            if (result != SessionResult::Open) {
+                if (result == SessionResult::ResourceExhaustion && backoff_.pause()) {
+                    FG_LOG_WARN("worker=%zu local resource exhaustion while completing upstream connect", index_);
+                }
+                closeSession(found, result);
                 continue;
             }
             try {
@@ -193,7 +197,7 @@ void Worker::run() {
             } catch (const std::exception& error) {
                 FG_LOG_WARN("worker=%zu session=%llu epoll update failed: %s",
                             index_, static_cast<unsigned long long>(session.id()), error.what());
-                closeSession(found, "epoll update failed");
+                closeSession(found, SessionResult::EpollError);
             }
         }
 
@@ -206,7 +210,7 @@ void Worker::run() {
         FG_LOG_INFO("worker=%zu drain deadline reached forced_sessions=%zu", index_, sessions_.size());
     }
     while (!sessions_.empty()) {
-        closeSession(sessions_.begin(), deadlineReached ? "drain deadline" : "worker stopping");
+        closeSession(sessions_.begin(), deadlineReached ? SessionResult::DrainDeadline : SessionResult::WorkerStopping);
     }
     FG_LOG_INFO("worker=%zu stopped", index_);
 }
@@ -279,7 +283,7 @@ void Worker::createSession(ClientConnection client) {
         return;
     }
 
-    metrics_.onOpened();
+    metrics_.onOpened(result.connecting);
 
     const auto& session = *created->second.session;
     nextSessionDeadline_ = std::min(nextSessionDeadline_, sessionDeadline(session));
@@ -296,12 +300,14 @@ void Worker::updateInterests(RegisteredSession& entry) {
 }
 
 //删除会话后独占的 fd 自动关闭。内核移除 epoll 注册，旧事件查不到这个会话编号。
-void Worker::closeSession(Sessions::iterator entry, const char* reason) {
+void Worker::closeSession(Sessions::iterator entry, SessionResult reason) {
     const auto id = entry->first;
+    const bool connecting = entry->second.session->connecting();
     sessions_.erase(entry);
-    metrics_.onClosed();
+    metrics_.onClosed(reason, connecting);
 
-    FG_LOG_DEBUG("worker=%zu session=%llu closed: %s", index_, static_cast<unsigned long long>(id), reason);
+    FG_LOG_DEBUG("worker=%zu session=%llu closed: %s", index_, static_cast<unsigned long long>(id),
+                 sessionCloseReason(reason));
 }
 
 Worker::Clock::time_point Worker::sessionDeadline(const ProxySession& session) const {
@@ -324,9 +330,9 @@ void Worker::expireSessions(Clock::time_point now) {
             //单次建连超时归入数据面指标，由主动探测独立决定后端状态。
             session.backend().recordConnectFailure();
             metrics_.onConnectFailure();
-            closeSession(entry, "connect timeout");
+            closeSession(entry, SessionResult::ConnectTimeout);
         } else {
-            closeSession(entry, "idle timeout");
+            closeSession(entry, SessionResult::IdleTimeout);
         }
     }
 }

@@ -47,6 +47,13 @@ public:
         return readIndex_.load(std::memory_order_relaxed) == writeIndex_.load(std::memory_order_acquire);
     }
 
+    //观测线程读取两个下标的近似快照，无需在入队和出队时额外更新计数。
+    std::size_t sizeEstimate() const noexcept {
+        const auto read = readIndex_.load(std::memory_order_relaxed);
+        const auto write = writeIndex_.load(std::memory_order_relaxed);
+        return write >= read ? write - read : slots_.size() - read + write;
+    }
+
 private:
     static std::size_t slotCount(std::size_t capacity) {
         if (capacity == 0 || capacity == std::numeric_limits<std::size_t>::max()) {

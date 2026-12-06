@@ -61,15 +61,16 @@ public:
     const std::string& clientAddress() const { return client_.address; }
     Backend& backend() { return *backend_; }
     const Backend& backend() const { return *backend_; }
+    bool connecting() const { return upstreamConnecting_; }
 
     /**
      * @brief 处理某个 Socket 的一组 epoll 事件。
      * @param fd 触发事件的客户端或后端文件描述符。
      * @param events epoll 返回的事件位集合。
      * @param metrics 用于累计连接失败和双向字节数。
-     * @return true 表示会话仍可继续。false 表示 Worker 应回收会话。
+     * @return Open 表示继续转发，其他返回值说明回收原因。
      */
-    bool handleEvent(int fd, std::uint32_t events, Metrics& metrics);
+    SessionResult handleEvent(int fd, std::uint32_t events, Metrics& metrics);
 
     /** @brief 根据缓冲区和半关闭状态计算客户端 Socket 当前应关注的 epoll 事件。 */
     std::uint32_t clientEvents() const;
@@ -88,9 +89,9 @@ private:
         Error
     };
 
-    bool finishUpstreamConnect(Metrics& metrics); // 用 SO_ERROR 确认 EINPROGRESS 连接结果。
-    ReadResult readInto(int fd, ByteBuffer& buffer, Metrics& metrics, bool clientSide);
-    bool writeFrom(int fd, ByteBuffer& buffer); //暂时无法写入时保留数据，真实错误才返回 false。
+    SessionResult finishUpstreamConnect(Metrics& metrics); //用 SO_ERROR 确认建连结果。
+    ReadResult readInto(int fd, ByteBuffer& buffer);
+    bool writeFrom(int fd, ByteBuffer& buffer, Metrics& metrics, bool toBackend);
     bool updateHalfClose(); //在一侧读 EOF 且缓存排空后，关闭另一侧写方向。
     bool completed() const; //双向均已读到 EOF，用户态数据全部交给目标 Socket。
     void touch();           //更新最近一次成功I/O时间。

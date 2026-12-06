@@ -247,12 +247,13 @@ def test_connect_timeout(binary):
         with socket.create_connection(backend.getsockname(), timeout=IO_TIMEOUT):
             with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as client:
                 started = time.monotonic()
+                client.sendall(b"will not reach the backend")
                 with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as excess:
                     assert excess.recv(1) == b"", "connecting session did not hold its budget"
                 client.settimeout(2)
                 assert client.recv(1) == b"", "expected EOF after upstream connect timeout"
                 elapsed = time.monotonic() - started
-        wait_until(lambda: "closed: connect timeout" in log.read_text(encoding="utf-8"),
+        wait_until(lambda: "closed: connect_timeout" in log.read_text(encoding="utf-8"),
                    "gateway did not record a connect timeout")
         probe, _ = backend.accept()
         probe.close()
@@ -263,6 +264,8 @@ def test_connect_timeout(binary):
         assert process.wait(timeout=IO_TIMEOUT) == 0
         output = log.read_text(encoding="utf-8")
         assert "connect_failures=1 " in output and "rejected_budget=1 " in output, output
+        assert "c2b_bytes=1 b2c_bytes=0 connecting=0 " in output, output
+        assert "closed_connect_timeout=1 " in output, output
         assert 0.10 <= elapsed < 0.90, f"200 ms connect timeout took {elapsed:.3f} s"
         print(f"connect timeout elapsed {elapsed:.3f} s", flush=True)
 
@@ -303,7 +306,7 @@ def test_idle_timeout(binary):
             elapsed = time.monotonic() - started
         wait_until(lambda: len(list(descriptors.iterdir())) == baseline_count,
                    "idle timeout left descriptors open")
-        assert "closed: idle timeout" in log.read_text(encoding="utf-8")
+        assert "closed: idle_timeout" in log.read_text(encoding="utf-8")
         assert 0.7 <= elapsed < 1.8, f"one-second idle timeout took {elapsed:.3f} s"
         print(f"idle timeout elapsed {elapsed:.3f} s", flush=True)
 

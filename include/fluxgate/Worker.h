@@ -44,6 +44,7 @@ public:
      */
     bool tryEnqueue(ClientConnection& client);
     void wake(); //通知事件循环处理已发布的接入任务或停止状态。
+    std::size_t pendingConnections() const noexcept { return queue_.sizeEstimate(); }
 
 private:
     struct RegisteredSession {
@@ -61,7 +62,7 @@ private:
     bool drainQueue(); //处理一批接入任务，达到批次上限时请求立即处理下一轮。
     void createSession(ClientConnection client); //选择后端、发起连接并注册两个Socket。
     void updateInterests(RegisteredSession& entry); //根据会话状态修改 epoll 注册。
-    void closeSession(Sessions::iterator entry, const char* reason);
+    void closeSession(Sessions::iterator entry, SessionResult reason);
     void expireSessions(Clock::time_point now); //检查到期会话并安排下一次唤醒。
     Clock::time_point sessionDeadline(const ProxySession& session) const;
     void setFdEvents(int fd, int operation, std::uint32_t events, std::uint64_t key);
