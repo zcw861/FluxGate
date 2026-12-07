@@ -3,6 +3,18 @@
 #include <utility>
 
 namespace fluxgate {
+namespace {
+
+std::string makeHealthRequest(const BackendConfig& config) {
+    if (config.healthHttpPath.empty()) {
+        return {};
+    }
+    const auto host = config.host.find(':') == std::string::npos ? config.host : "[" + config.host + "]";
+    return "GET " + config.healthHttpPath + " HTTP/1.1\r\nHost: " + host + ':' + std::to_string(config.port) +
+           "\r\nConnection: close\r\n\r\n";
+}
+
+}
 
 //构造阶段完成 DNS/IP 解析，后续每次连接无需重复调用 getaddrinfo。
 Backend::Backend(const BackendConfig& config, bool allowBeforeProbe)
@@ -13,7 +25,9 @@ Backend::Backend(const BackendConfig& config, ResolvedEndpoint endpoint, bool al
       host_(config.host),
       port_(config.port),
       endpoint_(std::move(endpoint)),
-      probeState_(allowBeforeProbe ? ProbeState::AwaitingFirstProbe : ProbeState::Unhealthy),
+      healthHttpPath_(config.healthHttpPath),
+      healthRequest_(makeHealthRequest(config)),
+      probeState_(allowBeforeProbe && healthRequest_.empty() ? ProbeState::AwaitingFirstProbe : ProbeState::Unhealthy),
       activeConnections_(0),
       totalConnections_(0),
       failedConnections_(0) {}

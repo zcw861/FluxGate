@@ -34,6 +34,8 @@ public:
     const std::string& host() const { return host_; }
     std::uint16_t port() const { return port_; }
     const ResolvedEndpoint& endpoint() const { return endpoint_; }
+    const std::string& healthHttpPath() const { return healthHttpPath_; }
+    const std::string& healthRequest() const { return healthRequest_; }
 
     /** @brief 就绪和健康指标要求探测已确认，初始节点可在首轮探测前参与转发。 */
     bool healthy() const { return probeState_.load() == ProbeState::Healthy; }
@@ -65,6 +67,8 @@ private:
     std::string host_;
     std::uint16_t port_;
     ResolvedEndpoint endpoint_;                    //getaddrinfo 解析后的 sockaddr，连接时可直接复用。
+    std::string healthHttpPath_;
+    std::string healthRequest_;
     std::atomic<ProbeState> probeState_;
     std::atomic<std::size_t> activeConnections_;   //当前正在使用该节点的代理会话数。
     std::atomic<std::uint64_t> totalConnections_;  //成功建立到该节点的累计次数。

@@ -40,7 +40,7 @@ def wait_until(check, message, timeout=IO_TIMEOUT):
 def gateway(binary, *, backend_backlog=socket.SOMAXCONN, prefill_backend=False, backend_listening=True,
             health_timeout_ms=100, health_interval_ms=60000, health_failure_threshold=3,
             health_success_threshold=2, health_max_in_flight=4, health_passive_threshold=None, extra_backends=(),
-            **server_settings):
+            backend_http_path=None, **server_settings):
     with tempfile.TemporaryDirectory(prefix="fluxgate-lifecycle-") as directory, ExitStack() as connections:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as backend:
             backend.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
@@ -74,6 +74,7 @@ def gateway(binary, *, backend_backlog=socket.SOMAXCONN, prefill_backend=False, 
                 + f"max_in_flight = {health_max_in_flight}\n"
                 + (f"passive_failure_threshold = {health_passive_threshold}\n" if health_passive_threshold is not None else "")
                 + f"\n[backend test]\nhost = {ADDRESS}\nport = {backend.getsockname()[1]}\n"
+                + (f"health_http_path = {backend_http_path}\n" if backend_http_path else "")
                 + "".join(f"\n[backend {name}]\nhost = {ADDRESS}\nport = {backend_port}\n"
                           for name, backend_port in extra_backends),
                 encoding="utf-8",
@@ -90,7 +91,7 @@ def gateway(binary, *, backend_backlog=socket.SOMAXCONN, prefill_backend=False, 
                         lambda: "FluxGate listening" in log.read_text(encoding="utf-8"),
                         "gateway did not start listening",
                     )
-                    if backend_listening and not prefill_backend:
+                    if backend_listening and not prefill_backend and not backend_http_path:
                         # The initial probe is the only backend connection before the test connects.
                         probe, _ = backend.accept()
                         with probe:
@@ -423,6 +424,43 @@ def test_passive_ejection_and_recovery(binary):
             primary.listen()
             wait_until(lambda: 'fluxgate_backend_healthy{backend="test"} 1' in samples(),
                        "backend did not recover through active probes")
+
+
+def test_http_health_probe(binary):
+    admin = management_port()
+    with gateway(binary, management_port=admin, backend_http_path="/readyz",
+                 health_interval_ms=400, health_timeout_ms=180,
+                 health_failure_threshold=1, health_success_threshold=2) as (_, backend, _, _):
+        def state():
+            return management_get(admin, "/readyz")[0]
+
+        def serve_status(status):
+            probe, _ = backend.accept()
+            with probe:
+                probe.settimeout(IO_TIMEOUT)
+                headers = bytearray()
+                while not headers.endswith(b"\r\n\r\n"):
+                    chunk = probe.recv(1024)
+                    assert chunk, "probe closed before sending its headers"
+                    headers.extend(chunk)
+                assert headers.startswith(b"GET /readyz HTTP/1.1\r\n")
+                if status is None:
+                    assert probe.recv(1) == b"", "unresponsive probe did not time out"
+                else:
+                    probe.sendall(b"HTTP/1.1 ")
+                    probe.sendall(status + b"\r\nContent-Length: 0\r\n\r\n")
+
+        assert state() == 503
+        serve_status(b"503 Unavailable")
+        serve_status(b"200 OK")
+        assert state() == 503
+        serve_status(b"200 OK")
+        wait_until(lambda: state() == 200, "two HTTP health successes did not enable routing")
+        serve_status(None)
+        wait_until(lambda: state() == 503, "an accepting but unresponsive HTTP backend remained healthy")
+        serve_status(b"200 OK")
+        serve_status(b"200 OK")
+        wait_until(lambda: state() == 200, "HTTP backend did not recover")
 
 
 def test_worker_dispatch_under_idle_skew(binary):
@@ -890,7 +928,7 @@ if __name__ == "__main__":
                  test_fd_reuse, test_connection_budget_recovery, test_pending_capacity_recovery,
                  test_fd_exhaustion_backoff,
                  test_worker_dispatch_under_idle_skew,
-                 test_connect_timeout, test_connect_retry, test_passive_ejection_and_recovery,
+                 test_connect_timeout, test_connect_retry, test_passive_ejection_and_recovery, test_http_health_probe,
                  test_idle_timeout, test_parallel_health_probe,
                  test_health_probe_budget_and_rotation, test_stop_with_pending_probe,
                  test_graceful_shutdown, test_shutdown_deadline, test_listener_configuration, test_management,

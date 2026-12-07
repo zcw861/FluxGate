@@ -16,6 +16,7 @@ struct BackendConfig {
     std::uint16_t port;
     std::size_t weight; //加权最少连接算法中的容量权重，必须大于 0。
     bool draining;      //停止为节点分配新会话，保留已获得租约的会话。
+    std::string healthHttpPath; //为空时只探测 TCP，配置路径时额外验证 HTTP 200。
 
     BackendConfig() : port(0), weight(1), draining(false) {}
 

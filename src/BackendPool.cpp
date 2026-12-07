@@ -88,7 +88,7 @@ std::unique_ptr<BackendRouting> BackendPool::prepareRouting(const std::vector<Ba
         }
     };
 
-    //保留仍在配置中的节点顺序，按名称、主机和端口复用健康与租约计数。
+    //保留节点顺序，沿用地址和探针配置相同的节点状态。
     if (current) {
         for (const auto& route : current->backends) {
             const auto match = remaining.find(route.backend->name());
@@ -96,8 +96,9 @@ std::unique_ptr<BackendRouting> BackendPool::prepareRouting(const std::vector<Ba
                 continue;
             }
             const auto& config = *match->second;
-            const bool sameAddress = config.host == route.backend->host() && config.port == route.backend->port();
-            append(config, sameAddress ? route.backend : nullptr);
+            const bool sameProbe = config.host == route.backend->host() && config.port == route.backend->port() &&
+                                   config.healthHttpPath == route.backend->healthHttpPath();
+            append(config, sameProbe ? route.backend : nullptr);
             remaining.erase(match);
         }
     }
@@ -153,7 +154,8 @@ std::unique_ptr<BackendRouting> BackendPool::prepareRollback(const BackendRoutin
     for (auto& route : next->backends) {
         const auto& backend = *route.backend;
         if (installed.count(&backend) == 0) {
-            const BackendConfig config(backend.name(), backend.host(), backend.port(), route.weight, route.draining);
+            BackendConfig config(backend.name(), backend.host(), backend.port(), route.weight, route.draining);
+            config.healthHttpPath = backend.healthHttpPath();
             //恢复可达地址，健康状态由新一轮探测确认，旧租约继续使用旧对象。
             route.backend = std::make_shared<Backend>(config, backend.endpoint(), false);
         }

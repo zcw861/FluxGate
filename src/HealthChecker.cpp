@@ -2,6 +2,7 @@
 #include "fluxgate/HealthChecker.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -19,17 +20,85 @@
 namespace fluxgate {
 namespace {
 
+enum class ProbeStage { Connecting, Sending, Reading };
+
 struct Probe {
+    Probe(Backend& target, UniqueFd connection, std::chrono::steady_clock::time_point stopAt,
+          std::uint64_t startedIn, bool connecting)
+        : backend(&target), fd(std::move(connection)), deadline(stopAt), generation(startedIn),
+          stage(connecting ? ProbeStage::Connecting : ProbeStage::Sending) {}
+
     Backend* backend;
     UniqueFd fd;
     std::chrono::steady_clock::time_point deadline;
     std::uint64_t generation;
+    ProbeStage stage;
+    std::size_t requestSent = 0;
+    std::size_t responseBytes = 0;
+    std::array<char, 512> response{};
 };
+
+constexpr int probePending = -1;
 
 int connectResult(int fd) {
     int error = 0;
     socklen_t length = sizeof(error);
     return ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0 ? error : errno;
+}
+
+int readHttpStatus(Probe& probe) {
+    auto& response = probe.response;
+    while (probe.responseBytes < response.size()) {
+        char* const tail = response.data() + probe.responseBytes;
+        const auto received = ::recv(probe.fd.get(), tail, response.size() - probe.responseBytes, 0);
+        if (received > 0) {
+            const char* const end = tail + received;
+            const auto newline = std::find(static_cast<const char*>(tail), end, '\n');
+            if (newline != end) {
+                const bool valid = newline - response.data() >= 13 && newline[-1] == '\r' &&
+                                   std::memcmp(response.data(), "HTTP/1.", 7) == 0 &&
+                                   (response[7] == '0' || response[7] == '1') &&
+                                   std::memcmp(response.data() + 8, " 200", 4) == 0 &&
+                                   (response[12] == ' ' || newline - response.data() == 13);
+                return valid ? 0 : EPROTO;
+            }
+            probe.responseBytes += static_cast<std::size_t>(received);
+            continue;
+        }
+        if (received == 0) {
+            return EPROTO;
+        }
+        if (errno != EINTR) {
+            return errno == EAGAIN || errno == EWOULDBLOCK ? probePending : errno;
+        }
+    }
+    return EPROTO;
+}
+
+int advanceProbe(Probe& probe) {
+    const auto& request = probe.backend->healthRequest();
+    if (probe.stage == ProbeStage::Connecting) {
+        const int error = connectResult(probe.fd.get());
+        if (error != 0 || request.empty()) {
+            return error;
+        }
+        probe.stage = ProbeStage::Sending;
+    }
+    if (probe.stage == ProbeStage::Sending) {
+        while (probe.requestSent < request.size()) {
+            const auto sent = ::send(probe.fd.get(), request.data() + probe.requestSent,
+                                     request.size() - probe.requestSent, MSG_NOSIGNAL);
+            if (sent > 0) {
+                probe.requestSent += static_cast<std::size_t>(sent);
+            } else if (sent == 0) {
+                return EPIPE;
+            } else if (errno != EINTR) {
+                return errno == EAGAIN || errno == EWOULDBLOCK ? probePending : errno;
+            }
+        }
+        probe.stage = ProbeStage::Reading;
+    }
+    return readHttpStatus(probe);
 }
 
 }
@@ -131,8 +200,8 @@ void HealthChecker::checkOnce(Clock::time_point roundDeadline) {
             try {
                 const auto result = connectNonBlocking(backend.endpoint());
                 UniqueFd fd(result.fd);
-                if (result.connecting) {
-                    probes.push_back({&backend, std::move(fd), deadline, generation});
+                if (result.connecting || !backend.healthRequest().empty()) {
+                    probes.emplace_back(backend, std::move(fd), deadline, generation, result.connecting);
                 } else {
                     applyProbe(backend, generation, 0);
                 }
@@ -148,7 +217,8 @@ void HealthChecker::checkOnce(Clock::time_point roundDeadline) {
         descriptors.clear();
         descriptors.push_back({cancelFd_.get(), POLLIN, 0});
         for (const auto& probe : probes) {
-            descriptors.push_back({probe.fd.get(), POLLOUT, 0});
+            const short events = probe.stage == ProbeStage::Reading ? POLLIN : POLLOUT;
+            descriptors.push_back({probe.fd.get(), events, 0});
             nextDeadline = std::min(nextDeadline, probe.deadline);
         }
         const int ready = ::poll(descriptors.data(), descriptors.size(), pollTimeoutUntil(nextDeadline, timeoutMs_));
@@ -173,7 +243,11 @@ void HealthChecker::checkOnce(Clock::time_point roundDeadline) {
                 continue;
             }
             if ((events & POLLNVAL) == 0) {
-                applyProbe(*probe.backend, probe.generation, events == 0 ? ETIMEDOUT : connectResult(probe.fd.get()));
+                const int error = now >= probe.deadline ? ETIMEDOUT : advanceProbe(probe);
+                if (error == probePending) {
+                    continue;
+                }
+                applyProbe(*probe.backend, probe.generation, error);
             }
             probes.erase(probes.begin() + static_cast<std::ptrdiff_t>(index));
         }

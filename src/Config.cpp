@@ -248,6 +248,12 @@ AppConfig parseConfig(std::istream& input) {
                     throw std::runtime_error("draining must be true or false at line " + std::to_string(lineNumber));
                 }
                 currentBackend.draining = normalized == "true";
+            } else if (key == "health_http_path") {
+                const auto isInvalid = [](char ch) { return ch < 0x21 || ch > 0x7e; };
+                if (value.front() != '/' || value.size() > 256 || std::any_of(value.begin(), value.end(), isInvalid)) {
+                    throw std::runtime_error("invalid health_http_path at line " + std::to_string(lineNumber));
+                }
+                currentBackend.healthHttpPath = value;
             } else {
                 throw std::runtime_error("unknown backend key at line " + std::to_string(lineNumber) + ": " + key);
             }
