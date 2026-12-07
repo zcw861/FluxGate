@@ -162,7 +162,7 @@ std::unique_ptr<BackendRouting> BackendPool::prepareRollback(const BackendRoutin
 }
 
 //从健康节点中选择 active/weight 最小者，并在同一临界区内创建租约。
-BackendLease BackendPool::acquire() {
+BackendLease BackendPool::acquire(const Backend* excluded) {
     //选择与占用必须在同一临界区完成，避免并发接入时多个工作线程同时命中同一节点。
     std::lock_guard<std::mutex> lock(selectionMutex_);
     const BackendRoute* selected = nullptr;
@@ -175,7 +175,8 @@ BackendLease BackendPool::acquire() {
     for (std::size_t offset = 0; offset < candidates.size(); ++offset) {
         const std::size_t index = candidates[(start + offset) % candidates.size()];
         const auto& candidate = routing_->backends[index];
-        if (!candidate.backend->routable()) {
+        if (candidate.backend.get() == excluded ||
+            !(excluded ? candidate.backend->healthy() : candidate.backend->routable())) {
             continue;
         }
         if (!selected) {

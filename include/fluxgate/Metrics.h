@@ -62,6 +62,8 @@ public:
     void onClosed(SessionResult reason, bool connecting);
     void onRejected(RejectReason reason);       //记录每条拒绝连接的唯一原因。
     void onConnectFailure();                    //业务连接后端失败或超时。
+    void onConnectRetry();
+    void onConnectRetrySuccess();
     void onAcceptResourceExhaustion();          //accept 未获得 fd，单独统计。
     ForwardingCounters& forwardingCounters(std::size_t worker);
 
@@ -83,6 +85,8 @@ private:
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(RejectReason::Count)> rejectedByReason_;
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(SessionResult::Count)> closedByReason_;
     std::atomic<std::uint64_t> connectFailures_;
+    std::atomic<std::uint64_t> connectRetries_{0};
+    std::atomic<std::uint64_t> connectRetrySuccesses_{0};
     std::atomic<std::uint64_t> acceptResourceExhaustion_;
     const std::size_t workerCount_;
     std::unique_ptr<ForwardingCounters[]> forwardingCounters_;

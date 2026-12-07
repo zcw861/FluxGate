@@ -56,12 +56,20 @@ private:
 
     using Sessions = std::unordered_map<std::uint64_t, RegisteredSession>;
     using Clock = std::chrono::steady_clock;
+    struct UpstreamAttempt {
+        UniqueFd fd;
+        bool connecting;
+        SessionResult result;
+    };
 
     void run(); //epoll事件循环和退出清理流程。
     Clock::time_point drainDeadline() const;
     bool drainExpired() const;
     bool drainQueue(); //处理一批接入任务，达到批次上限时请求立即处理下一轮。
     void createSession(ClientConnection client); //选择后端、发起连接并注册两个Socket。
+    UpstreamAttempt openUpstream(Backend& backend);
+    BackendLease retryBackend(const Backend& failed, Clock::time_point deadline);
+    SessionResult retryUpstream(RegisteredSession& entry);
     void updateInterests(RegisteredSession& entry); //根据会话状态修改 epoll 注册。
     void closeSession(Sessions::iterator entry, SessionResult reason);
     void expireSessions(Clock::time_point now); //检查到期会话并安排下一次唤醒。

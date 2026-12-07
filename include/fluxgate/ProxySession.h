@@ -52,7 +52,9 @@ public:
                  UniqueFd upstreamFd,
                  bool upstreamConnecting,
                  BackendLease backend,
-                 std::size_t bufferSize);
+                 std::size_t bufferSize,
+                 std::chrono::steady_clock::time_point startedAt = std::chrono::steady_clock::now(),
+                 bool retried = false);
     ~ProxySession();
 
     std::uint64_t id() const { return id_; }
@@ -62,6 +64,8 @@ public:
     Backend& backend() { return *backend_; }
     const Backend& backend() const { return *backend_; }
     bool connecting() const { return upstreamConnecting_; }
+    bool retried() const { return retried_; }
+    void replaceConnectingUpstream(UniqueFd fd, bool connecting, BackendLease backend);
 
     /**
      * @brief 处理某个 Socket 的一组 epoll 事件。
@@ -101,6 +105,7 @@ private:
     ClientConnection client_;          //析构时在后端 fd 回收之后归还全局额度。
     UniqueFd upstreamFd_;              //选中后端的连接，析构时自动关闭。
     bool upstreamConnecting_;          //后端 connect 是否仍处于 EINPROGRESS 阶段。
+    bool retried_;                     //同一会话至多切换一次后端。
     BackendLease backend_;             //被选中节点的 RAII 活动连接计数令牌。
     ByteBuffer clientToUpstream_;      //客户端已读、尚未写入后端的数据。
     ByteBuffer upstreamToClient_;      //后端已读、尚未写回客户端的数据。

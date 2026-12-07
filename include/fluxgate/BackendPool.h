@@ -63,7 +63,7 @@ public:
      * @brief 选择一个健康后端并返回占用令牌。
      * @return 没有健康节点时返回无效 BackendLease。
      */
-    BackendLease acquire();
+    BackendLease acquire(const Backend* excluded = nullptr);
 
     /** @brief 获取可独立持有的不可变路由视图。 */
     std::shared_ptr<const BackendRouting> routing() const;

@@ -29,11 +29,14 @@ ProxySession::ProxySession(std::uint64_t id,
                            UniqueFd upstreamFd,
                            bool upstreamConnecting,
                            BackendLease backend,
-                           std::size_t bufferSize)
+                           std::size_t bufferSize,
+                           std::chrono::steady_clock::time_point startedAt,
+                           bool retried)
     : id_(id),
       client_(std::move(client)),
       upstreamFd_(std::move(upstreamFd)),
       upstreamConnecting_(upstreamConnecting),
+      retried_(retried),
       backend_(std::move(backend)),
       clientToUpstream_(bufferSize),
       upstreamToClient_(bufferSize),
@@ -41,7 +44,7 @@ ProxySession::ProxySession(std::uint64_t id,
       upstreamReadClosed_(false),
       clientWriteShutdown_(false),
       upstreamWriteShutdown_(false),
-      createdAt_(std::chrono::steady_clock::now()),
+      createdAt_(startedAt),
       lastActivity_(createdAt_) {
     if (!upstreamConnecting_) {
         backend_->recordConnectSuccess();
@@ -49,6 +52,18 @@ ProxySession::ProxySession(std::uint64_t id,
 }
 
 ProxySession::~ProxySession() {}
+
+//建连失败后保留客户端及其缓冲，只置换尚未承载应用数据的上游。
+void ProxySession::replaceConnectingUpstream(UniqueFd fd, bool connecting, BackendLease backend) {
+    upstreamFd_ = std::move(fd);
+    backend_ = std::move(backend);
+    upstreamConnecting_ = connecting;
+    retried_ = true;
+    if (!connecting) {
+        backend_->recordConnectSuccess();
+        touch();
+    }
+}
 
 //统一处理两个端点的事件，由持有会话所有权的 Worker 回收完成或出错的连接。
 SessionResult ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& metrics, ForwardingCounters& forwarding) {
@@ -178,6 +193,9 @@ SessionResult ProxySession::finishUpstreamConnect(Metrics& metrics) {
 
     upstreamConnecting_ = false;
     metrics.onConnected();
+    if (retried_) {
+        metrics.onConnectRetrySuccess();
+    }
     backend_->recordConnectSuccess();
     touch();
     FG_LOG_DEBUG("session=%llu connected backend=%s",

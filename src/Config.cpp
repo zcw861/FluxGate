@@ -98,6 +98,8 @@ void assignServerValue(AppConfig& config, const std::string& key, const std::str
         config.bufferSize = static_cast<std::size_t>(parseLong(value, key, 4096, 16 * 1024 * 1024));
     } else if (key == "connect_timeout_ms") {
         config.connectTimeoutMs = static_cast<int>(parseLong(value, key, 50, 60000));
+    } else if (key == "connect_retry") {
+        config.connectRetry = parseLong(value, key, 0, 1) == 1;
     } else if (key == "idle_timeout_seconds") {
         config.idleTimeoutSeconds = static_cast<int>(parseLong(value, key, 1, 86400));
     } else if (key == "shutdown_timeout_ms") {
@@ -143,6 +145,7 @@ AppConfig::AppConfig()
       maxEvents(2048),
       bufferSize(64 * 1024),
       connectTimeoutMs(3000),
+      connectRetry(false),
       idleTimeoutSeconds(60),
       shutdownTimeoutMs(5000),
       statsIntervalSeconds(10),
@@ -277,14 +280,14 @@ bool sameStartupSettings(const AppConfig& first, const AppConfig& second) {
     return std::tie(first.listenHost, first.listenPort, first.managementPort, first.workers, first.backlog,
                     first.deferAcceptSeconds,
                     first.maxConnections, first.pendingPerWorker, first.maxEvents, first.bufferSize,
-                    first.connectTimeoutMs, first.idleTimeoutSeconds, first.shutdownTimeoutMs,
+                    first.connectTimeoutMs, first.connectRetry, first.idleTimeoutSeconds, first.shutdownTimeoutMs,
                     first.statsIntervalSeconds, first.healthCheckIntervalMs, first.healthCheckTimeoutMs,
                     first.healthCheckMaxInFlight, first.healthCheckFailureThreshold,
                     first.healthCheckSuccessThreshold, first.logLevel)
         == std::tie(second.listenHost, second.listenPort, second.managementPort, second.workers, second.backlog,
                     second.deferAcceptSeconds,
                     second.maxConnections, second.pendingPerWorker, second.maxEvents, second.bufferSize,
-                    second.connectTimeoutMs, second.idleTimeoutSeconds, second.shutdownTimeoutMs,
+                    second.connectTimeoutMs, second.connectRetry, second.idleTimeoutSeconds, second.shutdownTimeoutMs,
                     second.statsIntervalSeconds, second.healthCheckIntervalMs, second.healthCheckTimeoutMs,
                     second.healthCheckMaxInFlight, second.healthCheckFailureThreshold,
                     second.healthCheckSuccessThreshold, second.logLevel);

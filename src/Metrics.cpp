@@ -64,6 +64,8 @@ void Metrics::onRejected(RejectReason reason) {
     rejectedByReason_[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
 }
 void Metrics::onConnectFailure() { connectFailures_.fetch_add(1, std::memory_order_relaxed); }
+void Metrics::onConnectRetry() { connectRetries_.fetch_add(1, std::memory_order_relaxed); }
+void Metrics::onConnectRetrySuccess() { connectRetrySuccesses_.fetch_add(1, std::memory_order_relaxed); }
 void Metrics::onAcceptResourceExhaustion() { acceptResourceExhaustion_.fetch_add(1, std::memory_order_relaxed); }
 ForwardingCounters& Metrics::forwardingCounters(std::size_t worker) {
     if (worker >= workerCount_) {
@@ -96,6 +98,8 @@ std::string Metrics::snapshot() const {
            << " active=" << active_.load(std::memory_order_relaxed)
            << " rejected=" << rejected
            << " connect_failures=" << connectFailures_.load(std::memory_order_relaxed)
+           << " connect_retries=" << connectRetries_.load(std::memory_order_relaxed)
+           << " connect_retry_successes=" << connectRetrySuccesses_.load(std::memory_order_relaxed)
            << " accept_resource_exhaustion=" << acceptResourceExhaustion_.load(std::memory_order_relaxed)
            << " c2b_bytes=" << forwarded.clientToBackend
            << " b2c_bytes=" << forwarded.backendToClient
@@ -118,6 +122,11 @@ void Metrics::writePrometheus(std::ostream& stream) const {
            << "fluxgate_connections_accepted_total " << accepted_.load(std::memory_order_relaxed) << '\n'
            << "# TYPE fluxgate_upstream_connect_failures_total counter\n"
            << "fluxgate_upstream_connect_failures_total " << connectFailures_.load(std::memory_order_relaxed) << '\n'
+           << "# TYPE fluxgate_upstream_connect_retries_total counter\n"
+           << "fluxgate_upstream_connect_retries_total " << connectRetries_.load(std::memory_order_relaxed) << '\n'
+           << "# TYPE fluxgate_upstream_connect_retry_successes_total counter\n"
+           << "fluxgate_upstream_connect_retry_successes_total " << connectRetrySuccesses_.load(std::memory_order_relaxed)
+           << '\n'
            << "# TYPE fluxgate_accept_resource_exhaustion_total counter\n"
            << "fluxgate_accept_resource_exhaustion_total " << acceptResourceExhaustion_.load(std::memory_order_relaxed)
            << '\n'

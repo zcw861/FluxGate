@@ -12,6 +12,7 @@ import resource
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -335,6 +336,52 @@ def test_connect_timeout(binary):
         assert "closed_connect_timeout=1 " in output, output
         assert 0.10 <= elapsed < 0.90, f"200 ms connect timeout took {elapsed:.3f} s"
         print(f"connect timeout elapsed {elapsed:.3f} s", flush=True)
+
+
+def test_connect_retry(binary):
+    with socket.socket() as spare:
+        spare.bind((ADDRESS, 0))
+        spare.listen()
+        spare.settimeout(IO_TIMEOUT)
+        admin = management_port()
+        with gateway(binary, backend_listening=False, extra_backends=(("spare", spare.getsockname()[1]),),
+                     workers=1, management_port=admin, connect_retry=1) as (_, primary, port, _):
+            probe, _ = spare.accept()
+            with probe:
+                probe.settimeout(IO_TIMEOUT)
+                assert probe.recv(1) == b""
+            wait_until(lambda: management_get(admin, "/readyz")[0] == 200, "spare backend was not healthy")
+            payload = b"retained client payload"
+            with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as client:
+                client.sendall(payload)
+                client.shutdown(socket.SHUT_WR)
+                upstream, _ = spare.accept()
+                with upstream:
+                    upstream.settimeout(IO_TIMEOUT)
+                    assert upstream.recv(len(payload), socket.MSG_WAITALL) == payload
+                    assert upstream.recv(1) == b""
+                    upstream.sendall(b"retry succeeded")
+                    upstream.shutdown(socket.SHUT_WR)
+                    assert client.recv(15, socket.MSG_WAITALL) == b"retry succeeded"
+                    assert client.recv(1) == b""
+
+            def samples():
+                return set(management_get(admin, "/metrics")[2].splitlines())
+
+            wait_until(lambda: "fluxgate_connections_in_use 0" in samples(), "retry leaked the client's permit")
+            assert "fluxgate_upstream_connect_retries_total 1" in samples()
+            assert "fluxgate_upstream_connect_retry_successes_total 1" in samples()
+            assert 'fluxgate_sessions{state="connecting"} 0' in samples()
+
+            primary.listen()
+            with connection(primary, port) as (client, upstream):
+                client.sendall(b"delivered")
+                assert upstream.recv(9, socket.MSG_WAITALL) == b"delivered"
+                upstream.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                upstream.close()
+                assert client.recv(1) == b""
+            wait_until(lambda: "fluxgate_connections_in_use 0" in samples(), "closed session leaked its permit")
+            assert "fluxgate_upstream_connect_retries_total 1" in samples()
 
 
 def test_worker_dispatch_under_idle_skew(binary):
@@ -802,7 +849,7 @@ if __name__ == "__main__":
                  test_fd_reuse, test_connection_budget_recovery, test_pending_capacity_recovery,
                  test_fd_exhaustion_backoff,
                  test_worker_dispatch_under_idle_skew,
-                 test_connect_timeout, test_idle_timeout, test_parallel_health_probe,
+                 test_connect_timeout, test_connect_retry, test_idle_timeout, test_parallel_health_probe,
                  test_health_probe_budget_and_rotation, test_stop_with_pending_probe,
                  test_graceful_shutdown, test_shutdown_deadline, test_listener_configuration, test_management,
                  test_management_backend_unavailable, test_management_waits_for_first_probe, test_backend_drain_reload):

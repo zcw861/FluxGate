@@ -183,7 +183,10 @@ void Worker::run() {
                 continue;
             }
             const int fd = upstream ? session.upstreamFd() : session.clientFd();
-            const auto result = session.handleEvent(fd, event.events, metrics_, forwardingCounters_);
+            auto result = session.handleEvent(fd, event.events, metrics_, forwardingCounters_);
+            if (result == SessionResult::ConnectError && !session.retried()) {
+                result = retryUpstream(entry);
+            }
             if (result != SessionResult::Open) {
                 if (result == SessionResult::ResourceExhaustion && backoff_.pause()) {
                     FG_LOG_WARN("worker=%zu local resource exhaustion while completing upstream connect", index_);
@@ -240,33 +243,31 @@ void Worker::createSession(ClientConnection client) {
         return;
     }
 
-    ConnectResult result;
-    try {
-        result = connectNonBlocking(backend->endpoint());
-    } catch (const std::exception& error) {
-        metrics_.onConnectFailure();
-        const auto* systemError = dynamic_cast<const std::system_error*>(&error);
-        if (systemError && isConnectResourceError(systemError->code().value())) {
-            metrics_.onRejected(RejectReason::ResourceExhaustion);
-            if (backoff_.pause()) {
-                FG_LOG_WARN("worker=%zu upstream resource exhaustion: %s", index_, error.what());
-            }
-        } else {
-            backend->recordConnectFailure();
-            metrics_.onRejected(RejectReason::Connect);
-            FG_LOG_WARN("worker=%zu backend=%s connect failed: %s", index_, backend->name().c_str(), error.what());
+    const auto startedAt = Clock::now();
+    auto attempt = openUpstream(*backend);
+    bool retried = false;
+    if (attempt.result == SessionResult::ConnectError) {
+        auto alternate = retryBackend(*backend, startedAt + std::chrono::milliseconds(config_.connectTimeoutMs));
+        if (alternate.valid()) {
+            metrics_.onConnectRetry();
+            retried = true;
+            backend = std::move(alternate);
+            attempt = openUpstream(*backend);
         }
+    }
+    if (attempt.result != SessionResult::Open) {
+        metrics_.onRejected(attempt.result == SessionResult::ResourceExhaustion
+                                ? RejectReason::ResourceExhaustion : RejectReason::Connect);
         return;
     }
 
-    UniqueFd upstreamFd(result.fd);
     const std::uint64_t sessionId = nextSessionId_;
     nextSessionId_ = sessionId == (std::numeric_limits<std::uint64_t>::max() >> 1U) ? 1U : sessionId + 1;
     auto created = sessions_.end();
     try {
         std::unique_ptr<ProxySession> session(new ProxySession(
-            sessionId, std::move(client), std::move(upstreamFd), result.connecting,
-            std::move(backend), config_.bufferSize));
+            sessionId, std::move(client), std::move(attempt.fd), attempt.connecting,
+            std::move(backend), config_.bufferSize, startedAt, retried));
         const auto inserted = sessions_.emplace(sessionId, RegisteredSession{std::move(session), 0, 0});
         if (!inserted.second) {
             throw std::runtime_error("session id still in use");
@@ -283,13 +284,67 @@ void Worker::createSession(ClientConnection client) {
         return;
     }
 
-    metrics_.onOpened(result.connecting);
+    metrics_.onOpened(attempt.connecting);
+    if (retried && !attempt.connecting) {
+        metrics_.onConnectRetrySuccess();
+    }
 
     const auto& session = *created->second.session;
     nextSessionDeadline_ = std::min(nextSessionDeadline_, sessionDeadline(session));
     FG_LOG_DEBUG("worker=%zu session=%llu client=%s backend=%s(%s)",
                  index_, static_cast<unsigned long long>(sessionId), session.clientAddress().c_str(),
                  session.backend().name().c_str(), session.backend().endpoint().text.c_str());
+}
+
+Worker::UpstreamAttempt Worker::openUpstream(Backend& backend) {
+    try {
+        const auto result = connectNonBlocking(backend.endpoint());
+        return {UniqueFd(result.fd), result.connecting, SessionResult::Open};
+    } catch (const std::exception& error) {
+        metrics_.onConnectFailure();
+        const auto* systemError = dynamic_cast<const std::system_error*>(&error);
+        if (systemError && isConnectResourceError(systemError->code().value())) {
+            if (backoff_.pause()) {
+                FG_LOG_WARN("worker=%zu upstream resource exhaustion: %s", index_, error.what());
+            }
+            return {UniqueFd(), false, SessionResult::ResourceExhaustion};
+        }
+        backend.recordConnectFailure();
+        FG_LOG_WARN("worker=%zu backend=%s connect failed: %s", index_, backend.name().c_str(), error.what());
+        return {UniqueFd(), false, SessionResult::ConnectError};
+    }
+}
+
+BackendLease Worker::retryBackend(const Backend& failed, Clock::time_point deadline) {
+    if (!config_.connectRetry || !running_.load() || backoff_.active() || drainExpired() || Clock::now() >= deadline) {
+        return BackendLease(nullptr);
+    }
+    auto alternate = backendPool_.acquire(&failed);
+    if (Clock::now() >= deadline || drainExpired()) {
+        alternate.reset();
+    }
+    return alternate;
+}
+
+SessionResult Worker::retryUpstream(RegisteredSession& entry) {
+    auto& session = *entry.session;
+    auto backend = retryBackend(session.backend(), sessionDeadline(session));
+    if (!backend.valid()) {
+        return SessionResult::ConnectError;
+    }
+    metrics_.onConnectRetry();
+    auto attempt = openUpstream(*backend);
+    if (attempt.result != SessionResult::Open) {
+        return attempt.result;
+    }
+    //失败事件已经取走，关闭旧 fd 会自动注销它的 epoll 兴趣。
+    session.replaceConnectingUpstream(std::move(attempt.fd), attempt.connecting, std::move(backend));
+    entry.upstreamInterest = 0;
+    if (!attempt.connecting) {
+        metrics_.onConnected();
+        metrics_.onConnectRetrySuccess();
+    }
+    return SessionResult::Open;
 }
 
 void Worker::updateInterests(RegisteredSession& entry) {
