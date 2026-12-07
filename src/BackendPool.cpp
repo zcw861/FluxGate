@@ -29,15 +29,12 @@ BackendLease::BackendLease(const std::shared_ptr<Backend>& backend) : backend_(b
 }
 
 //移动构造只转移所有权，不重复增加 activeConnections。
-BackendLease::BackendLease(BackendLease&& other) : backend_(other.backend_) {
-    other.backend_.reset();
-}
+BackendLease::BackendLease(BackendLease&& other) : backend_(std::move(other.backend_)) {}
 
 BackendLease& BackendLease::operator=(BackendLease&& other) {
     if (this != &other) {
         reset();
-        backend_ = other.backend_;
-        other.backend_.reset();
+        backend_ = std::move(other.backend_);
     }
     return *this;
 }
@@ -169,28 +166,30 @@ BackendLease BackendPool::acquire(const Backend* excluded) {
     std::lock_guard<std::mutex> lock(selectionMutex_);
     const BackendRoute* selected = nullptr;
     const auto& candidates = routing_->candidates;
-    if (candidates.empty()) {
+    const std::size_t count = candidates.size();
+    if (count == 0) {
         return BackendLease(nullptr);
     }
-    const std::size_t start = tieBreaker_++ % candidates.size();
+    std::size_t position = tieBreaker_++ % count;
 
-    for (std::size_t offset = 0; offset < candidates.size(); ++offset) {
-        const std::size_t index = candidates[(start + offset) % candidates.size()];
-        const auto& candidate = routing_->backends[index];
+    for (std::size_t remaining = count; remaining > 0; --remaining) {
+        const auto& candidate = routing_->backends[candidates[position]];
+        if (++position == count) {
+            position = 0;
+        }
         if (candidate.backend.get() == excluded ||
             !(excluded ? candidate.backend->healthy() : candidate.backend->routable())) {
             continue;
         }
-        if (!selected) {
-            selected = &candidate;
-            continue;
-        }
 
         //比较 active/weight，避免浮点运算导致边界误差。
-        const std::size_t left = candidate.backend->activeConnections() * selected->weight;
-        const std::size_t right = selected->backend->activeConnections() * candidate.weight;
-        if (left < right) {
+        const auto active = candidate.backend->activeConnections();
+        if (!selected || active * selected->weight < selected->backend->activeConnections() * candidate.weight) {
             selected = &candidate;
+            //占用由同一把锁保护，为零的计数在本轮扫描中不会增长。
+            if (active == 0) {
+                break;
+            }
         }
     }
 

@@ -383,6 +383,28 @@ void testUnhealthyBackendIsSkipped() {
     require(lease->name() == "second", "unhealthy backend was selected");
 }
 
+void testBackendSelectionWrapsPastExcludedNode() {
+    fluxgate::BackendPool pool({
+        {"first", "127.0.0.1", 19001, 1U},
+        {"draining", "127.0.0.1", 19002, 1U, true},
+        {"last", "127.0.0.1", 19003, 1U},
+    });
+    const auto routing = pool.routing();
+    const auto& first = routing->backends[0].backend;
+    const auto& last = routing->backends[2].backend;
+    first->setHealthy(true);
+    last->setHealthy(true);
+
+    auto initial = pool.acquire();
+    require(initial.valid() && &*initial == first.get(), "equal scores did not follow the rotation start");
+    initial.reset();
+
+    auto wrapped = pool.acquire(last.get());
+    require(wrapped.valid() && &*wrapped == first.get(), "selection did not wrap past the excluded node");
+    auto idle = pool.acquire();
+    require(idle.valid() && &*idle == last.get(), "an idle candidate did not beat a busy one");
+}
+
 void testBackendDrainRouting() {
     std::vector<fluxgate::BackendConfig> configs = {
         {"first", "127.0.0.1", 19001, 1U, true},
@@ -462,6 +484,7 @@ int main() {
         testImmediateRelay();
         testWeightedLeastConnections();
         testUnhealthyBackendIsSkipped();
+        testBackendSelectionWrapsPastExcludedNode();
         testBackendDrainRouting();
         testBackendTopologyRouting();
         std::cout << "all FluxGate tests passed\n";
