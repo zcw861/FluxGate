@@ -184,18 +184,20 @@ void Worker::run() {
             }
             const int fd = upstream ? session.upstreamFd() : session.clientFd();
             auto result = session.handleEvent(fd, event.events, metrics_, forwardingCounters_);
-            if (result == SessionResult::ConnectError) {
-                recordBackendFailure(session.backend(), session.connectError());
-                if (!session.retried()) {
-                    result = retryUpstream(entry);
-                }
-            }
             if (result != SessionResult::Open) {
-                if (result == SessionResult::ResourceExhaustion && backoff_.pause()) {
-                    FG_LOG_WARN("worker=%zu local resource exhaustion while completing upstream connect", index_);
+                if (result == SessionResult::ConnectError) {
+                    recordBackendFailure(session.backend(), session.connectError());
+                    if (!session.retried()) {
+                        result = retryUpstream(entry);
+                    }
                 }
-                closeSession(found, result);
-                continue;
+                if (result != SessionResult::Open) {
+                    if (result == SessionResult::ResourceExhaustion && backoff_.pause()) {
+                        FG_LOG_WARN("worker=%zu local resource exhaustion while completing upstream connect", index_);
+                    }
+                    closeSession(found, result);
+                    continue;
+                }
             }
             try {
                 updateInterests(entry);
