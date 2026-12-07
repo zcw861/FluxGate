@@ -23,7 +23,7 @@ from baseline import process_sample, result_value
 
 PROFILES = {
     "keepalive": ((16, 64, 128), 5),
-    "short": ((32, 128, 256), 70),
+    "short": ((32, 128, 256), 80),
     "large": ((8, 32, 64), 100),
     "slow": ((8, 32, 64), 500),
     "mixed": ((16, 64, 128), 5),
