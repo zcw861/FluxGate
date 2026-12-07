@@ -23,6 +23,7 @@ struct Probe {
     Backend* backend;
     UniqueFd fd;
     std::chrono::steady_clock::time_point deadline;
+    std::uint64_t generation;
 };
 
 int connectResult(int fd) {
@@ -124,18 +125,19 @@ void HealthChecker::checkOnce(Clock::time_point roundDeadline) {
                 break;
             }
             auto& backend = *backends[nextBackend_].backend;
+            const auto generation = backend.probeGeneration_.load();
             nextBackend_ = (nextBackend_ + 1) % backends.size();
             ++started;
             try {
                 const auto result = connectNonBlocking(backend.endpoint());
                 UniqueFd fd(result.fd);
                 if (result.connecting) {
-                    probes.push_back({&backend, std::move(fd), deadline});
+                    probes.push_back({&backend, std::move(fd), deadline, generation});
                 } else {
-                    applyProbe(backend, 0);
+                    applyProbe(backend, generation, 0);
                 }
             } catch (const std::system_error& error) {
-                applyProbe(backend, error.code().value());
+                applyProbe(backend, generation, error.code().value());
             }
         }
         if (probes.empty() || !running_.load()) {
@@ -171,7 +173,7 @@ void HealthChecker::checkOnce(Clock::time_point roundDeadline) {
                 continue;
             }
             if ((events & POLLNVAL) == 0) {
-                applyProbe(*probe.backend, events == 0 ? ETIMEDOUT : connectResult(probe.fd.get()));
+                applyProbe(*probe.backend, probe.generation, events == 0 ? ETIMEDOUT : connectResult(probe.fd.get()));
             }
             probes.erase(probes.begin() + static_cast<std::ptrdiff_t>(index));
         }
@@ -179,11 +181,16 @@ void HealthChecker::checkOnce(Clock::time_point roundDeadline) {
 }
 
 //本机资源不足的结果跳过，健康状态只由有效的连续探测结果驱动。
-void HealthChecker::applyProbe(Backend& backend, int connectError) {
+void HealthChecker::applyProbe(Backend& backend, std::uint64_t generation, int connectError) {
     if (!running_.load() || isConnectResourceError(connectError)) {
         return;
     }
     using State = Backend::ProbeState;
+    std::unique_lock<std::mutex> lock(backend.healthMutex_);
+    //摘除前已经开始的探测不计入摘除后的恢复阈值。
+    if (generation != backend.probeGeneration_.load()) {
+        return;
+    }
     const auto previous = backend.probeState_.load();
     auto current = previous;
     if (connectError == 0) {
@@ -205,12 +212,17 @@ void HealthChecker::applyProbe(Backend& backend, int connectError) {
     }
     backend.probeState_.store(current);
     const bool healthy = current == State::Healthy;
+    const auto consecutive = healthy ? backend.consecutiveProbeSuccesses_ : backend.consecutiveProbeFailures_;
+    if (healthy && previous == State::Unhealthy) {
+        backend.passiveFailures_ = 0;
+        backend.passiveWindowEnd_ = {};
+    }
+    lock.unlock();
     if (previous != State::AwaitingFirstProbe || !healthy) {
         FG_LOG_WARN("backend %s (%s) changed state to %s after %zu consecutive %s probe(s)",
                     backend.name().c_str(), backend.endpoint().text.c_str(),
                     healthy ? "HEALTHY" : "UNHEALTHY",
-                    healthy ? backend.consecutiveProbeSuccesses_ : backend.consecutiveProbeFailures_,
-                    healthy ? "successful" : "failed");
+                    consecutive, healthy ? "successful" : "failed");
     }
 }
 

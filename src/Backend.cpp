@@ -39,4 +39,25 @@ void Backend::recordConnectFailure() {
     failedConnections_.fetch_add(1);
 }
 
+bool Backend::notePassiveFailure(std::size_t threshold, std::chrono::milliseconds window) {
+    const std::lock_guard<std::mutex> lock(healthMutex_);
+    if (probeState_.load() == ProbeState::Unhealthy) {
+        return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= passiveWindowEnd_) {
+        passiveWindowEnd_ = now + window;
+        passiveFailures_ = 0;
+    }
+    if (++passiveFailures_ < threshold) {
+        return false;
+    }
+    consecutiveProbeFailures_ = 0;
+    consecutiveProbeSuccesses_ = 0;
+    probeGeneration_.fetch_add(1);
+    probeState_.store(ProbeState::Unhealthy);
+    passiveEjections_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 }

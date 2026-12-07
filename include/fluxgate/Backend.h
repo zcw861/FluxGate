@@ -2,8 +2,10 @@
 #define FLUXGATE_BACKEND_H
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include "fluxgate/Config.h"
 #include "fluxgate/Net.h"
@@ -50,9 +52,11 @@ public:
     /** @brief 记录一次成功或失败的业务连接建立。 */
     void recordConnectSuccess();
     void recordConnectFailure();
+    bool notePassiveFailure(std::size_t threshold, std::chrono::milliseconds window);
 
     std::uint64_t totalConnections() const { return totalConnections_.load(); }
     std::uint64_t failedConnections() const { return failedConnections_.load(); }
+    std::uint64_t passiveEjections() const { return passiveEjections_.load(std::memory_order_relaxed); }
 
 private:
     friend class HealthChecker;
@@ -65,7 +69,12 @@ private:
     std::atomic<std::size_t> activeConnections_;   //当前正在使用该节点的代理会话数。
     std::atomic<std::uint64_t> totalConnections_;  //成功建立到该节点的累计次数。
     std::atomic<std::uint64_t> failedConnections_; //建立到该节点失败的累计次数。
-    std::size_t consecutiveProbeFailures_ = 0;     //由健康探测线程独占，生命周期与节点一致。
+    std::atomic<std::uint64_t> passiveEjections_{0};
+    std::atomic<std::uint64_t> probeGeneration_{0};
+    std::mutex healthMutex_;                      //主动探测提交和被动摘除共享，选路只读原子状态。
+    std::chrono::steady_clock::time_point passiveWindowEnd_{};
+    std::size_t passiveFailures_ = 0;
+    std::size_t consecutiveProbeFailures_ = 0;
     std::size_t consecutiveProbeSuccesses_ = 0;
 };
 

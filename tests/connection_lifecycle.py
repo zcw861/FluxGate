@@ -39,7 +39,7 @@ def wait_until(check, message, timeout=IO_TIMEOUT):
 @contextmanager
 def gateway(binary, *, backend_backlog=socket.SOMAXCONN, prefill_backend=False, backend_listening=True,
             health_timeout_ms=100, health_interval_ms=60000, health_failure_threshold=3,
-            health_success_threshold=2, health_max_in_flight=4, extra_backends=(),
+            health_success_threshold=2, health_max_in_flight=4, health_passive_threshold=None, extra_backends=(),
             **server_settings):
     with tempfile.TemporaryDirectory(prefix="fluxgate-lifecycle-") as directory, ExitStack() as connections:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as backend:
@@ -72,6 +72,7 @@ def gateway(binary, *, backend_backlog=socket.SOMAXCONN, prefill_backend=False, 
                 + f"\n[health_check]\ninterval_ms = {health_interval_ms}\ntimeout_ms = {health_timeout_ms}\n"
                 + f"failure_threshold = {health_failure_threshold}\nsuccess_threshold = {health_success_threshold}\n"
                 + f"max_in_flight = {health_max_in_flight}\n"
+                + (f"passive_failure_threshold = {health_passive_threshold}\n" if health_passive_threshold is not None else "")
                 + f"\n[backend test]\nhost = {ADDRESS}\nport = {backend.getsockname()[1]}\n"
                 + "".join(f"\n[backend {name}]\nhost = {ADDRESS}\nport = {backend_port}\n"
                           for name, backend_port in extra_backends),
@@ -382,6 +383,46 @@ def test_connect_retry(binary):
                 assert client.recv(1) == b""
             wait_until(lambda: "fluxgate_connections_in_use 0" in samples(), "closed session leaked its permit")
             assert "fluxgate_upstream_connect_retries_total 1" in samples()
+
+
+def test_passive_ejection_and_recovery(binary):
+    with socket.socket() as spare:
+        spare.bind((ADDRESS, 0))
+        spare.listen()
+        spare.settimeout(IO_TIMEOUT)
+        admin = management_port()
+        with gateway(binary, backend_listening=False, extra_backends=(("spare", spare.getsockname()[1]),),
+                     workers=1, management_port=admin, connect_retry=1, health_passive_threshold=2,
+                     health_interval_ms=800, health_failure_threshold=10) as (_, primary, port, _):
+            probe, _ = spare.accept()
+            with probe:
+                probe.settimeout(IO_TIMEOUT)
+                assert probe.recv(1) == b""
+            wait_until(lambda: management_get(admin, "/readyz")[0] == 200, "spare backend was not healthy")
+            for _ in range(4):
+                with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as client:
+                    client.sendall(b"request")
+                    while True:
+                        upstream, _ = spare.accept()
+                        with upstream:
+                            upstream.settimeout(IO_TIMEOUT)
+                            request = upstream.recv(7, socket.MSG_WAITALL)
+                            if request:
+                                assert request == b"request"
+                                upstream.sendall(b"response")
+                                break
+                    assert client.recv(8, socket.MSG_WAITALL) == b"response"
+
+            def samples():
+                return set(management_get(admin, "/metrics")[2].splitlines())
+
+            assert 'fluxgate_backend_passive_ejections_total{backend="test"} 1' in samples()
+            assert "fluxgate_upstream_connect_failures_total 2" in samples()
+            assert "fluxgate_upstream_connect_retry_successes_total 2" in samples()
+            assert 'fluxgate_backend_healthy{backend="test"} 0' in samples()
+            primary.listen()
+            wait_until(lambda: 'fluxgate_backend_healthy{backend="test"} 1' in samples(),
+                       "backend did not recover through active probes")
 
 
 def test_worker_dispatch_under_idle_skew(binary):
@@ -849,7 +890,8 @@ if __name__ == "__main__":
                  test_fd_reuse, test_connection_budget_recovery, test_pending_capacity_recovery,
                  test_fd_exhaustion_backoff,
                  test_worker_dispatch_under_idle_skew,
-                 test_connect_timeout, test_connect_retry, test_idle_timeout, test_parallel_health_probe,
+                 test_connect_timeout, test_connect_retry, test_passive_ejection_and_recovery,
+                 test_idle_timeout, test_parallel_health_probe,
                  test_health_probe_budget_and_rotation, test_stop_with_pending_probe,
                  test_graceful_shutdown, test_shutdown_deadline, test_listener_configuration, test_management,
                  test_management_backend_unavailable, test_management_waits_for_first_probe, test_backend_drain_reload):

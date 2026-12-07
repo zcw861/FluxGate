@@ -125,6 +125,8 @@ void assignHealthValue(AppConfig& config, const std::string& key, const std::str
         config.healthCheckFailureThreshold = static_cast<std::size_t>(parseLong(value, key, 1, 100));
     } else if (key == "success_threshold") {
         config.healthCheckSuccessThreshold = static_cast<std::size_t>(parseLong(value, key, 1, 100));
+    } else if (key == "passive_failure_threshold") {
+        config.passiveFailureThreshold = static_cast<std::size_t>(parseLong(value, key, 0, 100));
     } else {
         throw std::runtime_error("unknown key in [health_check]: " + key);
     }
@@ -154,6 +156,7 @@ AppConfig::AppConfig()
       healthCheckMaxInFlight(4),
       healthCheckFailureThreshold(3),
       healthCheckSuccessThreshold(2),
+      passiveFailureThreshold(0),
       logLevel("info") {}
 
 namespace {
@@ -283,14 +286,14 @@ bool sameStartupSettings(const AppConfig& first, const AppConfig& second) {
                     first.connectTimeoutMs, first.connectRetry, first.idleTimeoutSeconds, first.shutdownTimeoutMs,
                     first.statsIntervalSeconds, first.healthCheckIntervalMs, first.healthCheckTimeoutMs,
                     first.healthCheckMaxInFlight, first.healthCheckFailureThreshold,
-                    first.healthCheckSuccessThreshold, first.logLevel)
+                    first.healthCheckSuccessThreshold, first.passiveFailureThreshold, first.logLevel)
         == std::tie(second.listenHost, second.listenPort, second.managementPort, second.workers, second.backlog,
                     second.deferAcceptSeconds,
                     second.maxConnections, second.pendingPerWorker, second.maxEvents, second.bufferSize,
                     second.connectTimeoutMs, second.connectRetry, second.idleTimeoutSeconds, second.shutdownTimeoutMs,
                     second.statsIntervalSeconds, second.healthCheckIntervalMs, second.healthCheckTimeoutMs,
                     second.healthCheckMaxInFlight, second.healthCheckFailureThreshold,
-                    second.healthCheckSuccessThreshold, second.logLevel);
+                    second.healthCheckSuccessThreshold, second.passiveFailureThreshold, second.logLevel);
 }
 
 AppConfig readReloadConfig(const std::string& path) {

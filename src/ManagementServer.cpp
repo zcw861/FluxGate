@@ -134,6 +134,12 @@ std::string ManagementServer::renderMetrics() const {
         stream << "fluxgate_backend_weight{backend=\"" << escapeLabel(route.backend->name()) << "\"} "
                << route.weight << '\n';
     }
+    stream << "# TYPE fluxgate_backend_passive_ejections_total counter\n";
+    for (const auto& route : routing->backends) {
+        const auto& backend = route.backend;
+        stream << "fluxgate_backend_passive_ejections_total{backend=\"" << escapeLabel(backend->name()) << "\"} "
+               << backend->passiveEjections() << '\n';
+    }
     stream << "# TYPE fluxgate_backend_active_connections gauge\n";
     for (const auto& route : routing->backends) {
         const auto& backend = route.backend;

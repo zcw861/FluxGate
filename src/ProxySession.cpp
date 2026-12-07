@@ -179,13 +179,13 @@ SessionResult ProxySession::finishUpstreamConnect(Metrics& metrics) {
         error = errno;
     }
     if (error != 0) {
+        connectError_ = error;
         metrics.onConnectFailure();
         if (isConnectResourceError(error)) {
             FG_LOG_DEBUG("session=%llu upstream resource exhaustion: %s",
                          static_cast<unsigned long long>(id_), std::strerror(error));
             return SessionResult::ResourceExhaustion;
         }
-        backend_->recordConnectFailure();
         FG_LOG_WARN("session=%llu failed to connect backend=%s error=%s",
                     static_cast<unsigned long long>(id_), backend_->name().c_str(), std::strerror(error));
         return SessionResult::ConnectError;

@@ -47,6 +47,7 @@ struct AppConfig {
     std::size_t healthCheckMaxInFlight;       //同时进行的 TCP 探测上限。
     std::size_t healthCheckFailureThreshold; //连续失败多少次后摘除。
     std::size_t healthCheckSuccessThreshold; //连续成功多少次后恢复。
+    std::size_t passiveFailureThreshold;     //探测周期内业务建连失败多少次后摘除，0 为关闭。
     std::string logLevel;                    //debug/info/warn/error。
     std::vector<BackendConfig> backends;     //至少包含一个后端节点。
 

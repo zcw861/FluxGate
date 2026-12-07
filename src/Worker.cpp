@@ -184,8 +184,11 @@ void Worker::run() {
             }
             const int fd = upstream ? session.upstreamFd() : session.clientFd();
             auto result = session.handleEvent(fd, event.events, metrics_, forwardingCounters_);
-            if (result == SessionResult::ConnectError && !session.retried()) {
-                result = retryUpstream(entry);
+            if (result == SessionResult::ConnectError) {
+                recordBackendFailure(session.backend(), session.connectError());
+                if (!session.retried()) {
+                    result = retryUpstream(entry);
+                }
             }
             if (result != SessionResult::Open) {
                 if (result == SessionResult::ResourceExhaustion && backoff_.pause()) {
@@ -309,9 +312,31 @@ Worker::UpstreamAttempt Worker::openUpstream(Backend& backend) {
             }
             return {UniqueFd(), false, SessionResult::ResourceExhaustion};
         }
-        backend.recordConnectFailure();
+        recordBackendFailure(backend, systemError ? systemError->code().value() : 0);
         FG_LOG_WARN("worker=%zu backend=%s connect failed: %s", index_, backend.name().c_str(), error.what());
         return {UniqueFd(), false, SessionResult::ConnectError};
+    }
+}
+
+void Worker::recordBackendFailure(Backend& backend, int error) {
+    backend.recordConnectFailure();
+    const auto threshold = config_.passiveFailureThreshold;
+    if (threshold == 0) {
+        return;
+    }
+    switch (error) {
+        case ECONNREFUSED:
+        case ECONNRESET:
+        case ETIMEDOUT:
+        case EHOSTUNREACH:
+        case ENETUNREACH:
+            if (backend.notePassiveFailure(threshold, std::chrono::milliseconds(config_.healthCheckIntervalMs))) {
+                FG_LOG_WARN("backend %s (%s) passively ejected after upstream connect failures",
+                            backend.name().c_str(), backend.endpoint().text.c_str());
+            }
+            break;
+        default:
+            break;
     }
 }
 
@@ -382,8 +407,7 @@ void Worker::expireSessions(Clock::time_point now) {
             continue;
         }
         if (session.connectTimedOut(std::chrono::milliseconds(config_.connectTimeoutMs), now)) {
-            //单次建连超时归入数据面指标，由主动探测独立决定后端状态。
-            session.backend().recordConnectFailure();
+            recordBackendFailure(session.backend(), ETIMEDOUT);
             metrics_.onConnectFailure();
             closeSession(entry, SessionResult::ConnectTimeout);
         } else {

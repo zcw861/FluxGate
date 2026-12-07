@@ -68,6 +68,7 @@ private:
     bool drainQueue(); //处理一批接入任务，达到批次上限时请求立即处理下一轮。
     void createSession(ClientConnection client); //选择后端、发起连接并注册两个Socket。
     UpstreamAttempt openUpstream(Backend& backend);
+    void recordBackendFailure(Backend& backend, int error);
     BackendLease retryBackend(const Backend& failed, Clock::time_point deadline);
     SessionResult retryUpstream(RegisteredSession& entry);
     void updateInterests(RegisteredSession& entry); //根据会话状态修改 epoll 注册。

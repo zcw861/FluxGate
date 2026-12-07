@@ -5,6 +5,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <mutex>
 #include <thread>
 #include "fluxgate/BackendPool.h"
@@ -39,7 +40,7 @@ private:
 
     void run();
     void checkOnce(Clock::time_point roundDeadline);
-    void applyProbe(Backend& backend, int connectError);
+    void applyProbe(Backend& backend, std::uint64_t generation, int connectError);
 
     BackendPool& pool_;
     int intervalMs_;

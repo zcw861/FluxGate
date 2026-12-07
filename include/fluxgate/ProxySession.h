@@ -65,6 +65,7 @@ public:
     const Backend& backend() const { return *backend_; }
     bool connecting() const { return upstreamConnecting_; }
     bool retried() const { return retried_; }
+    int connectError() const { return connectError_; }
     void replaceConnectingUpstream(UniqueFd fd, bool connecting, BackendLease backend);
 
     /**
@@ -106,6 +107,7 @@ private:
     UniqueFd upstreamFd_;              //选中后端的连接，析构时自动关闭。
     bool upstreamConnecting_;          //后端 connect 是否仍处于 EINPROGRESS 阶段。
     bool retried_;                     //同一会话至多切换一次后端。
+    int connectError_ = 0;             //上游建连阶段的错误码。
     BackendLease backend_;             //被选中节点的 RAII 活动连接计数令牌。
     ByteBuffer clientToUpstream_;      //客户端已读、尚未写入后端的数据。
     ByteBuffer upstreamToClient_;      //后端已读、尚未写回客户端的数据。
