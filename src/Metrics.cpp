@@ -54,6 +54,7 @@ void Metrics::onConnected() {
     connecting_.fetch_sub(1, std::memory_order_relaxed);
 }
 void Metrics::onClosed(SessionResult reason, bool connecting) {
+    //还在建连的会话关闭时，要同时清理建连和活动两个计数。
     if (connecting) {
         onConnected();
     }

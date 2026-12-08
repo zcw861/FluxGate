@@ -46,6 +46,7 @@ int connectResult(int fd) {
     return ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0 ? error : errno;
 }
 
+//只在固定缓冲区内读取 HTTP 状态行，探测不需要下载响应正文。
 int readHttpStatus(Probe& probe) {
     auto& response = probe.response;
     while (probe.responseBytes < response.size()) {
@@ -190,6 +191,7 @@ void HealthChecker::checkOnce(Clock::time_point roundDeadline) {
     while (running_.load()) {
         while (started < backends.size() && probes.size() < capacity && running_.load()) {
             const auto deadline = Clock::now() + timeout;
+            //给每个新探测保留完整超时预算，剩余节点留到下轮继续。
             if (deadline > roundDeadline) {
                 break;
             }

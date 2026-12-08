@@ -121,6 +121,7 @@ Options parseOptions(int argc, char* argv[]) {
     return options;
 }
 
+//后台线程解析配置和地址，主线程负责发布路由和保存回滚点。
 class BackendConfigReload {
 public:
     BackendConfigReload(const std::string& path, const fluxgate::AppConfig& startup, fluxgate::BackendPool& pool)
@@ -140,6 +141,7 @@ public:
 
     void request() {
         if (pending_.valid()) {
+            //加载期间收到多次重载信号时，合并为完成后的一次重载。
             requestedAgain_ = true;
             return;
         }
@@ -162,6 +164,7 @@ public:
     bool pending() const { return pending_.valid(); }
 
     void rollback() {
+        //使回滚前启动的加载结果失效，避免它覆盖恢复后的路由。
         discardPending_ = pending_.valid();
         requestedAgain_ = false;
         if (!previous_) {
@@ -256,6 +259,7 @@ public:
 
     void wakeWorkers() {
         for (const auto index : workersToWake_) {
+            //仅有提前通知且之后未追加连接时，可以省去本批的末尾唤醒。
             if (wakeState_[index] != WakeState::Notified) {
                 workers_[index]->wake();
             }

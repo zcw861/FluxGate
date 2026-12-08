@@ -1,4 +1,4 @@
-// fluxgate_tests.cpp：验证配置、节点选择及单生产者单消费者队列。
+//fluxgate_tests.cpp 验证配置、节点选择、并发队列与会话资源管理。
 #include <atomic>
 #include <arpa/inet.h>
 #include <cerrno>
@@ -383,6 +383,7 @@ void testUnhealthyBackendIsSkipped() {
     require(lease->name() == "second", "unhealthy backend was selected");
 }
 
+//轮转从被排除的节点起步时，仍应回绕并检查列表开头的节点。
 void testBackendSelectionWrapsPastExcludedNode() {
     fluxgate::BackendPool pool({
         {"first", "127.0.0.1", 19001, 1U},

@@ -130,6 +130,7 @@ std::unique_ptr<BackendRouting> BackendPool::prepareRouting(const std::vector<Ba
         return nullptr;
     }
 
+    //排空节点仍保留在路由视图中供探测和监控使用，但不参与新连接选路。
     next->candidates.reserve(next->backends.size());
     for (std::size_t i = 0; i < next->backends.size(); ++i) {
         if (!next->backends[i].draining) {
@@ -160,7 +161,7 @@ std::unique_ptr<BackendRouting> BackendPool::prepareRollback(const BackendRoutin
     return next;
 }
 
-//从健康节点中选择 active/weight 最小者，并在同一临界区内创建租约。
+//从可选节点中选择 active/weight 最小者。故障切换只使用已确认健康的备用节点。
 BackendLease BackendPool::acquire(const Backend* excluded) {
     //选择与占用必须在同一临界区完成，避免并发接入时多个工作线程同时命中同一节点。
     std::lock_guard<std::mutex> lock(selectionMutex_);
@@ -209,6 +210,7 @@ std::size_t BackendPool::publishRouting(std::unique_ptr<BackendRouting> next) {
     const auto generation = ++next->generation;
     std::shared_ptr<const BackendRouting> published(std::move(next));
     std::lock_guard<std::mutex> lock(selectionMutex_);
+    //后台任务可能基于回滚前的旧视图准备路由，发布时核对代次。
     if (baseGeneration != routing_->generation) {
         throw std::invalid_argument("routing update was prepared from an older generation");
     }

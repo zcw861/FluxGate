@@ -46,7 +46,7 @@ public:
     void reset();
 
 private:
-    std::shared_ptr<Backend> backend_; // 保证会话存活期间后端对象不会被销毁。
+    std::shared_ptr<Backend> backend_; //保证会话存活期间后端对象不会被销毁。
 };
 
 /**

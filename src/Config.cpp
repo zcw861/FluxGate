@@ -326,6 +326,7 @@ AppConfig readReloadConfig(const std::string& path) {
         contents.append(buffer, static_cast<std::size_t>(readBytes));
         remaining -= readBytes;
     }
+    //读取前后核对大小和修改时间，发现变化时拒绝本次重载。
     struct stat current;
     if (::fstat(file.get(), &current) != 0 || current.st_size != original.st_size ||
         current.st_mtim.tv_sec != original.st_mtim.tv_sec || current.st_mtim.tv_nsec != original.st_mtim.tv_nsec) {

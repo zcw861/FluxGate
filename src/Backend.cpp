@@ -54,6 +54,7 @@ void Backend::recordConnectFailure() {
 }
 
 bool Backend::notePassiveFailure(std::size_t threshold, std::chrono::milliseconds window) {
+    //与主动探测串行提交健康状态，并通过代次使摘除前的在途探测失效。
     const std::lock_guard<std::mutex> lock(healthMutex_);
     if (probeState_.load() == ProbeState::Unhealthy) {
         return false;

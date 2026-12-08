@@ -12,16 +12,16 @@ namespace fluxgate {
 struct ResolvedEndpoint {
     sockaddr_storage address;
     socklen_t length;
-    std::string text; // 用于日志显示的 ip:port。
+    std::string text; //用于日志显示的 ip:port。
 };
 
 /** @brief 非阻塞 connect() 的返回结果。 */
 struct ConnectResult {
-    int fd;          // 新建的后端 Socket，所有权转交给调用者。
-    bool connecting; // true 表示 connect 返回 EINPROGRESS，需等待 EPOLLOUT 完成。
+    int fd;          //新建的后端 Socket，所有权转交给调用者。
+    bool connecting; //true 表示 connect 返回 EINPROGRESS，需等待 EPOLLOUT 完成。
 };
 
-void setTcpNoDelay(int fd);  // 设置 TCP_NODELAY，降低小包交互延迟。
+void setTcpNoDelay(int fd);  //设置 TCP_NODELAY，降低小包交互延迟。
 
 /** @brief 将单调时钟截止时间换算为 poll 的毫秒等待值。 */
 int pollTimeoutUntil(std::chrono::steady_clock::time_point deadline, int maximumMs);

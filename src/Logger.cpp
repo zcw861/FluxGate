@@ -38,11 +38,11 @@ std::string lower(std::string value) {
     return value;
 }
 
-} // namespace
+} //namespace
 
 Logger::Logger() : level_(LogLevel::Info) {}
 
-// C++11 保证函数局部静态对象只初始化一次。
+//C++11 保证函数局部静态对象只初始化一次。
 Logger& Logger::instance() {
     static Logger logger;
     return logger;

@@ -49,6 +49,7 @@ int pollTimeoutUntil(std::chrono::steady_clock::time_point deadline, int maximum
     }
     const auto remaining = deadline - now;
     const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(remaining);
+    //不足一毫秒的剩余时间向上取整，避免 poll 在截止前以零超时轮询。
     const auto rounded = milliseconds.count() + (milliseconds < remaining ? 1 : 0);
     return static_cast<int>(std::min<std::chrono::milliseconds::rep>(rounded, maximumMs));
 }
@@ -59,6 +60,7 @@ bool notifyEventFd(int fd) {
     do {
         result = ::write(fd, &signal, sizeof(signal));
     } while (result < 0 && errno == EINTR);
+    //非阻塞 eventfd 的计数器满时已经可读，等待方仍会被唤醒。
     return result == static_cast<ssize_t>(sizeof(signal)) || (result < 0 && errno == EAGAIN);
 }
 

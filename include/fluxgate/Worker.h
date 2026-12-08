@@ -50,6 +50,7 @@ public:
 private:
     struct RegisteredSession {
         std::unique_ptr<ProxySession> session;
+        //缓存内核中已注册的事件掩码，状态不变时无需再次调用 epoll_ctl。
         std::uint32_t clientInterest;
         std::uint32_t upstreamInterest;
     };

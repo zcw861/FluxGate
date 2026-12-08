@@ -164,6 +164,7 @@ std::uint32_t ProxySession::upstreamEvents() const {
 
 std::chrono::steady_clock::time_point ProxySession::deadline(std::chrono::milliseconds connectTimeout,
                                                            std::chrono::seconds idleTimeout) const {
+    //建连期间同时受空闲和首次建连的截止时间约束，切换上游不会重置建连计时。
     const auto idleDeadline = lastActivity_ + idleTimeout;
     return upstreamConnecting_ ? std::min(idleDeadline, createdAt_ + connectTimeout) : idleDeadline;
 }

@@ -170,6 +170,7 @@ void Worker::run() {
                 continue;
             }
 
+            //事件键的高位是会话编号，最低位区分客户端和上游。会话回收后的旧事件会查找失败。
             const auto found = sessions_.find(key >> 1U);
             if (found == sessions_.end()) {
                 continue;
@@ -266,6 +267,7 @@ void Worker::createSession(ClientConnection client) {
         return;
     }
 
+    //将最低位留给端点标记，并保留零作为 eventfd 的事件键。
     const std::uint64_t sessionId = nextSessionId_;
     nextSessionId_ = sessionId == (std::numeric_limits<std::uint64_t>::max() >> 1U) ? 1U : sessionId + 1;
     auto created = sessions_.end();
@@ -346,6 +348,7 @@ BackendLease Worker::retryBackend(const Backend& failed, Clock::time_point deadl
     if (!config_.connectRetry || !running_.load() || backoff_.active() || drainExpired() || Clock::now() >= deadline) {
         return BackendLease(nullptr);
     }
+    //选路也消耗时间。拿到备用节点后再次核对截止时间，超时就归还租约。
     auto alternate = backendPool_.acquire(&failed);
     if (Clock::now() >= deadline || drainExpired()) {
         alternate.reset();
@@ -434,7 +437,7 @@ void Worker::updateFdInterest(int fd, std::uint32_t events, std::uint64_t key, s
 
     int operation = EPOLL_CTL_MOD;
     if (events == 0U) {
-        // 暂停无读写任务的端点，避免持续上报 HUP。
+        //暂停无读写任务的端点，避免持续上报 HUP。
         operation = EPOLL_CTL_DEL;
     } else if (installed == 0U) {
         operation = EPOLL_CTL_ADD;

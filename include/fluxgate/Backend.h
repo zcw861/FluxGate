@@ -29,7 +29,7 @@ public:
     explicit Backend(const BackendConfig& config, bool allowBeforeProbe = true);
     Backend(const BackendConfig& config, ResolvedEndpoint endpoint, bool allowBeforeProbe);
 
-    // 以下访问器返回后端的静态配置，不涉及锁竞争。
+    //以下访问器返回后端的静态配置，不涉及锁竞争。
     const std::string& name() const { return name_; }
     const std::string& host() const { return host_; }
     std::uint16_t port() const { return port_; }

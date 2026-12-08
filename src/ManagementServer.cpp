@@ -1,3 +1,4 @@
+//ManagementServer.cpp 负责本机指标、存活检查和就绪检查。
 #include "fluxgate/ManagementServer.h"
 
 #include <algorithm>
@@ -86,6 +87,7 @@ void ManagementServer::beginDrain() noexcept {
     state_.store(State::Draining, std::memory_order_relaxed);
 }
 
+//就绪表示仍可接入新会话。排空中的进程仍可提供存活检查。
 bool ManagementServer::ready(const BackendRouting& routing) const {
     if (state_.load(std::memory_order_relaxed) != State::Serving ||
         budget_.inUse() >= budget_.limit() || backoff_.active()) {
@@ -99,6 +101,7 @@ bool ManagementServer::ready(const BackendRouting& routing) const {
 
 std::string ManagementServer::renderMetrics() const {
     std::ostringstream stream;
+    //本次输出的路由代次、后端指标和就绪状态共用同一份路由视图。
     const auto routing = backends_.routing();
     metrics_.writePrometheus(stream);
 
@@ -169,6 +172,7 @@ bool ManagementServer::waitFor(int fd, short events, Clock::time_point deadline)
 }
 
 void ManagementServer::serve(int fd) {
+    //一个管理连接只服务一次请求，读取请求头和发送响应共享时间预算。
     const auto deadline = Clock::now() + std::chrono::milliseconds(requestTimeoutMs);
     std::array<char, maxHeaderBytes> buffer;
     std::size_t used = 0;
@@ -182,6 +186,7 @@ void ManagementServer::serve(int fd) {
             }
             return;
         }
+        //保留三字节重叠，处理头部结束标记跨越两次 recv 的情况。
         const auto searchFrom = used > 3 ? used - 3 : 0;
         used += static_cast<std::size_t>(count);
         const auto end = buffer.data() + used;
