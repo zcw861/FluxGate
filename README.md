@@ -1,14 +1,82 @@
 # FluxGate
 
-FluxGate 是一个基于 C++11、Linux epoll 和 CMake 的四层 TCP 负载均衡网关，使用 Acceptor 分批轮转接入和多 Worker Reactor 双向转发，支持 TCP 半关闭和限时停机排空。
+FluxGate 是一个用 C++11 和 Linux epoll 实现的四层 TCP 负载均衡网关。它按加权最少连接算法为新连接选择健康后端，支持非阻塞双向转发、TCP 半关闭、慢端背压和后端在线排空。
 
-内置全局连接预算、独立的待接入队列和本机资源退避，可通过回环管理端口获取 Prometheus 指标及存活、就绪状态。
+[快速开始](#快速开始) · [本机演示](#在本机观察一次转发) · [连接处理与运维](#连接处理与运维) · [短连接性能](#短连接性能)
 
-支持可选的上游建连切换、被动摘除和 HTTP 就绪探针。 [健康检查与连接管理](docs/架构设计.md#7-主动健康检查)
+## 快速开始
 
-独立的健康检查线程在有限并发与固定周期内探测后端，按连续失败和成功阈值摘除并恢复节点。
-通过 `SIGHUP` 更新后端列表、权重和排空状态，通过 `SIGUSR1` 回滚上一份生效路由。已有会话继续使用原来的后端。
+在 Linux 或 WSL 2 的仓库根目录运行以下命令。构建需要 CMake 3.16 及以上版本和支持 C++11 的编译器，完整测试还需要 Bash、Python 3 和 curl。
 
-HTTP 短连接的本机容量验收采用逐轮 P99 上限 80 ms。 [验收条件与复现方式](docs/性能压测.md#25-当前短连接验收口径) · [性能优化详录](docs/性能优化详录.md)
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel 2
+(cd build && ctest --output-on-failure)
+./build/fluxgate -c config/fluxgate.conf --check
+bash tools/smoke_test.sh ./build/fluxgate
+```
 
-[项目说明](项目说明.md) · [架构设计](docs/架构设计.md) · [构建与验证](docs/构建与验证.md) · [性能压测](docs/性能压测.md) · [部署与运维](docs/部署与运维.md)
+`--check` 校验配置并解析地址，随后退出。要验证实际转发，可运行上面的冒烟脚本。它会启动两个临时 HTTP 后端和网关，停止其中一个后端，再验证另一个仍能响应。成功时输出 `smoke test passed`。
+
+## 在本机观察一次转发
+
+[默认配置](config/fluxgate.conf)监听 `0.0.0.0:8080`，管理端口和延迟采样均关闭。下面的演示生成独立配置，将业务监听限制在本机，并开启管理端口和全量采样。请先确认端口 8080、9001、9002 和 9090 空闲。
+
+在第一个 Bash 终端启动两个[演示后端](tools/demo_upstream.py)和网关。演示结束时按 `Ctrl+C` 停止网关，子 Shell 退出时会清理两个后端。
+
+```bash
+(
+  set -e
+  sed -e 's/^listen_host = .*/listen_host = 127.0.0.1/' \
+      -e 's/^management_port = .*/management_port = 9090/' \
+      -e 's/^latency_sample_interval = .*/latency_sample_interval = 1/' \
+      config/fluxgate.conf > build/demo.conf
+
+  python3 tools/demo_upstream.py --name app-1 --port 9001 &
+  app1=$!
+  python3 tools/demo_upstream.py --name app-2 --port 9002 &
+  app2=$!
+  trap 'kill "$app1" "$app2" 2>/dev/null || true' EXIT
+  ./build/fluxgate -c build/demo.conf
+)
+```
+
+在第二个终端检查网关状态。等 `/readyz` 返回 `ready` 后请求 `/demo`，响应中的 `backend` 字段会标明处理请求的节点。
+
+```bash
+curl -fsS http://127.0.0.1:9090/livez
+curl -fsS http://127.0.0.1:9090/readyz
+curl -fsS --write-out '\n' http://127.0.0.1:8080/demo
+curl -fsS http://127.0.0.1:9090/metrics | grep '^fluxgate_first_response_seconds_count '
+```
+
+最后一条命令显示已采样且成功向客户端写回数据的连接数。每条连接只在首次写回时计一次，首个业务响应后可看到计数增加。
+
+管理端口固定监听 `127.0.0.1`。`/livez` 检查进程存活。`/readyz` 仅在网关处于服务状态、有剩余连接额度、未进入资源退避且有可接入的 Worker 和健康后端时返回 HTTP 200。排空期间，存活检查仍可返回 200，就绪检查返回 503。
+
+## 连接处理与运维
+
+- **接入与转发**　单个 Acceptor 按批轮转派发连接，通过有界 SPSC 队列交给 Worker，并用 eventfd 合并唤醒。每个 Worker 独占 epoll 和会话，发送缓冲区满时暂停对应方向的读取。
+- **容量保护**　默认启用 4 个 Worker，全局连接额度为 4,096，每个 Worker 最多排队 1,024 条连接。排队、建连和转发共用全局额度。启动时按预算和进程软限制预扩容文件描述符表，失败时保留按需扩容行为。
+- **故障恢复**　后台线程执行有界并发[健康检查](docs/架构设计.md#7-主动健康检查)。默认使用 TCP 探测，可为后端设置 `health_http_path` 改用 HTTP。将 `passive_failure_threshold` 设为正值可启用被动摘除。开启 `connect_retry = 1` 后，上游建连失败可在原超时时限内切换一次后端。
+- **路由更新**　`SIGHUP` 只重载后端配置，包括节点列表、权重和 `draining`。同时更改 `[server]` 或 `[health_check]` 会导致整次重载被拒绝。`SIGUSR1` 恢复上一份内存路由，磁盘配置保持原样。已有会话继续使用原后端。
+- **停机排空**　收到 `SIGTERM` 或 `SIGINT` 后停止接入，默认最多等待 5 秒排空已有会话和已入队的连接。
+- **延迟观测**　`latency_sample_interval` 设为 `0` 关闭采样，`1` 全量采样，`64` 表示每 64 次随机抽取一次。调整采样间隔或管理端口后需重启。启用后可从 `/metrics` 查看派发等待、首次选路、上游建连、首次写回、各 Worker 的循环耗时和队列深度。[指标定义与 PromQL 示例](docs/性能优化详录.md#prometheus导出与读取)
+
+## 短连接性能
+
+启动时预扩容文件描述符表的收益集中在**冷启动突发接入**。下表对比 `0cd35db` 和 `471501a`。测试在 Ryzen 5 9600X、WSL 2、Ubuntu 24.04、GCC 13.3 Release 下进行，两个本机 NGINX 进程作为后端，各返回 39 字节正文。每轮 256 并发、12,000 次 HTTP 短连接请求，预热组先在同一进程完成等量请求。
+
+| 场景 | 每版轮数 | 客户端 P99 中位数 | 成功吞吐中位数（请求/秒） | 吞吐变化 |
+| --- | ---: | ---: | ---: | ---: |
+| 冷启动，2 个 Worker | 7 | 59 → 19 ms | 21,495 → 23,576 | +9.7% |
+| 冷启动，4 个 Worker | 5 | 59 → 12 ms | 25,572 → 29,925 | +17.0% |
+| 预热后，2 个 Worker | 5 | 20 → 20 ms | 23,952 → 24,374 | +1.8% |
+
+在后续版本 `4ced71a` 的双 Worker 全量采样对照中，256 并发冷启动时，从派发到首次写回平均约 10.368 ms，其中等待 Worker 接管约 8.475 ms。两项均为五轮均值的中位数。首次写回包含排队等待，各阶段的 P99 不能相加。
+
+回环结果仅供同环境对照。32、128、256 并发短连接的本机验收要求每轮 P99 ≤ 80 ms、失败率 ≤ 0.1%。[验收条件与复现方式](docs/性能压测.md#25-当前短连接验收口径) · [采样开销与复测结果](docs/性能优化详录.md#采样对照方法)
+
+## 延伸阅读
+
+[项目说明](项目说明.md) · [架构设计](docs/架构设计.md) · [构建与验证](docs/构建与验证.md) · [性能压测](docs/性能压测.md) · [性能优化详录](docs/性能优化详录.md) · [部署与运维](docs/部署与运维.md)
