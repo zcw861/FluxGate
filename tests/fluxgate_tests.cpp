@@ -254,6 +254,8 @@ void testWorkerAdmissionOwnership() {
     require(budget.inUse() == 0, "worker did not return the admitted permit on stop");
     require(metrics.forwardingCounters(0).queueWait.snapshot().cumulative.back() == 1,
             "worker did not count the sampled handoff exactly once");
+    require(metrics.forwardingCounters(0).backendSelect.snapshot().cumulative.back() == 1,
+            "worker did not record initial backend selection");
     require(metrics.snapshot().find(" active=0 ") != std::string::npos &&
                 pool.routing()->backends.front().backend->activeConnections() == 0,
             "session lease was not released");
@@ -291,6 +293,8 @@ void testWorkerAdmissionOwnership() {
     worker.join();
     require(std::chrono::steady_clock::now() < deadline, "the drained worker waited for its deadline");
     require(::fcntl(pendingFd, F_GETFD) == -1 && errno == EBADF, "worker leaked a drained descriptor");
+    require(metrics.forwardingCounters(0).backendSelect.snapshot().cumulative.back() == 1,
+            "unsampled connection changed the selection histogram");
     require(budget.inUse() == 0, "draining worker did not return all permits");
     require(metrics.snapshot().find(" active=0 ") != std::string::npos &&
                 pool.routing()->backends.front().backend->activeConnections() == 0,

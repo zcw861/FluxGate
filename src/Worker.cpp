@@ -245,7 +245,12 @@ void Worker::createSession(ClientConnection client) {
         metrics_.onRejected(RejectReason::ResourceBackoff);
         return;
     }
+    //只计首次选路，包含等锁和候选扫描。故障切换的选路耗时归入同一次上游建连。
+    const auto selectStart = client.sampled() ? Clock::now() : Clock::time_point{};
     BackendLease backend = backendPool_.acquire();
+    if (client.sampled()) {
+        forwardingCounters_.backendSelect.observe(Clock::now() - selectStart);
+    }
     if (!backend.valid()) {
         FG_LOG_WARN("worker=%zu rejected client=%s because no backend is available", index_, client.address.c_str());
         metrics_.onRejected(RejectReason::NoHealthyBackend);
