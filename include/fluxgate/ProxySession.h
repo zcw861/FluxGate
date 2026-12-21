@@ -103,7 +103,7 @@ private:
     SessionResult finishUpstreamConnect(Metrics& metrics, LatencyHistogram& latency);
     void onConnected(LatencyHistogram& latency);
     ReadResult readInto(int fd, ByteBuffer& buffer);
-    bool writeFrom(int fd, ByteBuffer& buffer, std::atomic<std::uint64_t>& forwarded);
+    bool writeFrom(int fd, ByteBuffer& buffer, ForwardingCounters& forwarding);
     bool updateHalfClose(); //在一侧读 EOF 且缓存排空后，关闭另一侧写方向。
     bool completed() const; //双向均已读到 EOF，用户态数据全部交给目标 Socket。
     void touch();           //更新最近一次成功I/O时间。

@@ -124,15 +124,13 @@ SessionResult ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& m
         //没有积压时先尝试非阻塞转发。已有积压继续等待目标端点的可写通知。
         if (bufferWasEmpty && !outgoing.empty() && (!clientSide || !upstreamConnecting_)) {
             const int targetFd = clientSide ? upstreamFd_.get() : clientFd();
-            auto& counter = clientSide ? forwarding.clientToBackend : forwarding.backendToClient;
-            if (!writeFrom(targetFd, outgoing, counter)) {
+            if (!writeFrom(targetFd, outgoing, forwarding)) {
                 return SessionResult::IoError;
             }
         }
     }
     if ((events & (EPOLLOUT | EPOLLHUP)) != 0U) {
-        auto& counter = clientSide ? forwarding.backendToClient : forwarding.clientToBackend;
-        if (!writeFrom(fd, incoming, counter)) {
+        if (!writeFrom(fd, incoming, forwarding)) {
             return SessionResult::IoError;
         }
     }
@@ -240,7 +238,7 @@ ProxySession::ReadResult ProxySession::readInto(int fd, ByteBuffer& buffer) {
 }
 
 //循环send并处理短写；MSG_NOSIGNAL防止对已关闭连接写入时触发SIGPIPE。
-bool ProxySession::writeFrom(int fd, ByteBuffer& buffer, std::atomic<std::uint64_t>& forwarded) {
+bool ProxySession::writeFrom(int fd, ByteBuffer& buffer, ForwardingCounters& forwarding) {
     const auto buffered = buffer.readableBytes();
     bool usable = true;
     while (!buffer.empty()) {
@@ -248,6 +246,11 @@ bool ProxySession::writeFrom(int fd, ByteBuffer& buffer, std::atomic<std::uint64
         if (count > 0) {
             buffer.consume(static_cast<std::size_t>(count));
             touch();
+            //立即转发和EPOLLOUT续写共用此处。仅首次成功写回客户端时结束采样，EAGAIN保留起点。
+            if (client_.sampled() && fd == clientFd()) {
+                forwarding.firstResponse.observe(lastActivity_ - client_.dispatchedAt);
+                client_.dispatchedAt = {};
+            }
             continue;
         }
         if (count < 0 && errno == EINTR) {
@@ -258,6 +261,7 @@ bool ProxySession::writeFrom(int fd, ByteBuffer& buffer, std::atomic<std::uint64
     }
     const auto sent = buffered - buffer.readableBytes();
     if (sent > 0) {
+        auto& forwarded = fd == clientFd() ? forwarding.backendToClient : forwarding.clientToBackend;
         //所属 Worker 是唯一写者。原子读写避免与观测线程的数据竞争。
         forwarded.store(forwarded.load(std::memory_order_relaxed) + sent, std::memory_order_relaxed);
     }

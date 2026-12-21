@@ -358,8 +358,9 @@ void testImmediateRelay() {
     fluxgate::BackendPool pool({{"test", "127.0.0.1", 19001, 1U}});
     fluxgate::Metrics metrics(2);
     fluxgate::ConnectionBudget budget(1);
-    fluxgate::ProxySession session(1, {budget.tryAcquire(), std::move(clientFd), "test"},
-                                   std::move(backendFd), false, pool.acquire(), 4096);
+    fluxgate::ClientConnection client{budget.tryAcquire(), std::move(clientFd), "test"};
+    client.dispatchedAt = std::chrono::steady_clock::now();
+    fluxgate::ProxySession session(1, std::move(client), std::move(backendFd), false, pool.acquire(), 4096);
     const char payload[] = "immediate relay";
     const auto relay = [&](int sender, int source, int receiver) {
         char received[sizeof(payload)];
@@ -373,7 +374,10 @@ void testImmediateRelay() {
                 "read event should forward data without waiting for a write event");
     };
     relay(clientPeer.get(), session.clientFd(), backendPeer.get());
+    const auto& response = metrics.forwardingCounters(0).firstResponse;
+    require(response.snapshot().cumulative.back() == 0, "request counted as a response");
     relay(backendPeer.get(), session.upstreamFd(), clientPeer.get());
+    require(response.snapshot().cumulative.back() == 1, "first response was not counted");
     auto& secondWorker = metrics.forwardingCounters(1);
     secondWorker.clientToBackend.store(1, std::memory_order_relaxed);
     secondWorker.backendToClient.store(2, std::memory_order_relaxed);
@@ -381,6 +385,8 @@ void testImmediateRelay() {
     const std::string totals = " c2b_bytes=" + std::to_string(payloadBytes + 1) +
         " b2c_bytes=" + std::to_string(payloadBytes + 2) + " ";
     require(metrics.snapshot().find(totals) != std::string::npos, "forwarded bytes from workers did not aggregate");
+    relay(backendPeer.get(), session.upstreamFd(), clientPeer.get());
+    require(response.snapshot().cumulative.back() == 1, "response was counted twice");
 }
 
 //权重 1:2 的两个空闲节点获得 6 个租约后，期望分配为 2:4。
