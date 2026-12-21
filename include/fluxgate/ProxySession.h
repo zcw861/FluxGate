@@ -71,7 +71,7 @@ public:
     bool connecting() const { return upstreamConnecting_; }
     bool retried() const { return retried_; }
     int connectError() const { return connectError_; }
-    void replaceConnectingUpstream(UniqueFd fd, bool connecting, BackendLease backend);
+    void replaceConnectingUpstream(UniqueFd fd, bool connecting, BackendLease backend, LatencyHistogram& latency);
 
     /**
      * @brief 处理某个 Socket 的一组 epoll 事件。
@@ -100,7 +100,8 @@ private:
         Error
     };
 
-    SessionResult finishUpstreamConnect(Metrics& metrics); //用 SO_ERROR 确认建连结果。
+    SessionResult finishUpstreamConnect(Metrics& metrics, LatencyHistogram& latency);
+    void onConnected(LatencyHistogram& latency);
     ReadResult readInto(int fd, ByteBuffer& buffer);
     bool writeFrom(int fd, ByteBuffer& buffer, std::atomic<std::uint64_t>& forwarded);
     bool updateHalfClose(); //在一侧读 EOF 且缓存排空后，关闭另一侧写方向。

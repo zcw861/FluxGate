@@ -54,14 +54,23 @@ ProxySession::ProxySession(std::uint64_t id,
 ProxySession::~ProxySession() {}
 
 //建连失败后保留客户端及其缓冲，只置换尚未承载应用数据的上游。
-void ProxySession::replaceConnectingUpstream(UniqueFd fd, bool connecting, BackendLease backend) {
+void ProxySession::replaceConnectingUpstream(UniqueFd fd, bool connecting, BackendLease backend,
+                                             LatencyHistogram& latency) {
     upstreamFd_ = std::move(fd);
     backend_ = std::move(backend);
     upstreamConnecting_ = connecting;
     retried_ = true;
     if (!connecting) {
-        backend_->recordConnectSuccess();
-        touch();
+        onConnected(latency);
+    }
+}
+
+//切换上游也沿用首个建连起点。只对最终成功计一次，复用更新空闲期限时读取的时间。
+void ProxySession::onConnected(LatencyHistogram& latency) {
+    backend_->recordConnectSuccess();
+    touch();
+    if (client_.sampled()) {
+        latency.observe(lastActivity_ - createdAt_);
     }
 }
 
@@ -77,7 +86,7 @@ SessionResult ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& m
         if ((events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) == 0U) {
             return SessionResult::Open;
         }
-        const auto result = finishUpstreamConnect(metrics);
+        const auto result = finishUpstreamConnect(metrics, forwarding.upstreamConnect);
         if (result != SessionResult::Open) {
             return result;
         }
@@ -173,7 +182,7 @@ bool ProxySession::connectTimedOut(std::chrono::milliseconds timeout, std::chron
     return upstreamConnecting_ && now >= createdAt_ + timeout;
 }
 
-SessionResult ProxySession::finishUpstreamConnect(Metrics& metrics) {
+SessionResult ProxySession::finishUpstreamConnect(Metrics& metrics, LatencyHistogram& latency) {
     int error = 0;
     socklen_t length = sizeof(error);
     if (::getsockopt(upstreamFd_.get(), SOL_SOCKET, SO_ERROR, &error, &length) < 0) {
@@ -197,8 +206,7 @@ SessionResult ProxySession::finishUpstreamConnect(Metrics& metrics) {
     if (retried_) {
         metrics.onConnectRetrySuccess();
     }
-    backend_->recordConnectSuccess();
-    touch();
+    onConnected(latency);
     FG_LOG_DEBUG("session=%llu connected backend=%s",
                  static_cast<unsigned long long>(id_), backend_->name().c_str());
     return SessionResult::Open;

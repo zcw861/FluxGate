@@ -248,6 +248,12 @@ void testWorkerAdmissionOwnership() {
             "queued connection was not processed after notification failure");
     fluxgate::UniqueFd upstream(::accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC));
     require(upstream.valid(), "backend did not receive the queued connection");
+    //accept成功时Worker可能仍在等待上游EPOLLOUT，用真实转发确认建连结果已经处理。
+    require(::send(peer.get(), "a", 1, 0) == 1, "could not send sampled request");
+    pollfd forwarded = {upstream.get(), POLLIN, 0};
+    char request;
+    require(::poll(&forwarded, 1, 3000) == 1 && ::recv(upstream.get(), &request, 1, MSG_DONTWAIT) == 1 &&
+                request == 'a', "sampled request not forwarded");
     worker.stop();
     worker.join();
     require(::fcntl(acceptedFd, F_GETFD) == -1 && errno == EBADF, "worker left the admitted socket open");
@@ -256,6 +262,8 @@ void testWorkerAdmissionOwnership() {
             "worker did not count the sampled handoff exactly once");
     require(metrics.forwardingCounters(0).backendSelect.snapshot().cumulative.back() == 1,
             "worker did not record initial backend selection");
+    require(metrics.forwardingCounters(0).upstreamConnect.snapshot().cumulative.back() == 1,
+            "worker did not record successful connect exactly once");
     require(metrics.snapshot().find(" active=0 ") != std::string::npos &&
                 pool.routing()->backends.front().backend->activeConnections() == 0,
             "session lease was not released");

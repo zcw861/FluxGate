@@ -275,6 +275,11 @@ void Worker::createSession(ClientConnection client) {
         return;
     }
 
+    //同步建连成功不会收到建连完成事件，须在会话构造前单独记录。
+    if (!attempt.connecting && client.sampled()) {
+        forwardingCounters_.upstreamConnect.observe(Clock::now() - startedAt);
+    }
+
     //将最低位留给端点标记，并保留零作为 eventfd 的事件键。
     const std::uint64_t sessionId = nextSessionId_;
     nextSessionId_ = sessionId == (std::numeric_limits<std::uint64_t>::max() >> 1U) ? 1U : sessionId + 1;
@@ -376,7 +381,8 @@ SessionResult Worker::retryUpstream(RegisteredSession& entry) {
         return attempt.result;
     }
     //失败事件已经取走，关闭旧 fd 会自动注销它的 epoll 兴趣。
-    session.replaceConnectingUpstream(std::move(attempt.fd), attempt.connecting, std::move(backend));
+    session.replaceConnectingUpstream(std::move(attempt.fd), attempt.connecting, std::move(backend),
+                                      forwardingCounters_.upstreamConnect);
     entry.upstreamInterest = 0;
     if (!attempt.connecting) {
         metrics_.onConnected();
