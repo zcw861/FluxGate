@@ -56,6 +56,7 @@ void testConfigParser() {
     const fluxgate::AppConfig config = fluxgate::ConfigLoader::load(path);
     require(config.listenHost == "127.0.0.1", "listen host was not parsed");
     require(config.listenPort == 18080, "listen port was not parsed");
+    require(config.latencySampleInterval == 64, "latency sample interval was not parsed");
     require(config.managementPort == 0, "management should be opt-in for older configurations");
     require(config.deferAcceptSeconds == 0, "deferred accept should be opt-in for older configurations");
     require(config.workers == 2U, "worker count was not parsed");
@@ -76,6 +77,7 @@ void testAutomaticWorkersAndBackendOrder() {
     const fluxgate::AppConfig config = fluxgate::ConfigLoader::load(path);
     require(config.workers >= 1 && config.workers <= 128, "automatic worker count out of range");
     require(config.deferAcceptSeconds == 1, "deferred accept configuration was not parsed");
+    require(config.latencySampleInterval == 0, "sampling must be disabled by default");
     const fluxgate::BackendPool pool(config.backends);
     const auto routing = pool.routing();
     const auto& backends = routing->backends;
@@ -166,6 +168,27 @@ void testConnectionBudgetOwnership() {
     require(budget.inUse() == 0 && budget.tryAcquire(), "released permit was not reusable");
 }
 
+void testLatencySampling() {
+    fluxgate::LatencySampler disabled(0), all(1), sparse(64);
+    fluxgate::SpscQueue<fluxgate::ClientConnection> queue(1);
+    fluxgate::ClientConnection output;
+    for (int group = 0; group < 8; ++group) {
+        int samples = 0;
+        for (int i = 0; i < 64; ++i) {
+            require(!disabled.next() && all.next(), "unexpected sampling mode");
+            fluxgate::ClientConnection client;
+            const bool selected = sparse.next();
+            if (selected) {
+                client.dispatchedAt = std::chrono::steady_clock::now();
+                ++samples;
+            }
+            require(queue.tryPush(std::move(client)) && queue.tryPop(output) && output.sampled() == selected,
+                    "queue reused a stale sample or lost a timestamp");
+        }
+        require(samples == 1, "sampling must select one connection per complete group");
+    }
+}
+
 void testLatencyHistogram() {
     fluxgate::Metrics metrics(2);
     auto& histogram = metrics.forwardingCounters(0).queueWait;
@@ -207,6 +230,7 @@ void testWorkerAdmissionOwnership() {
     fluxgate::ClientConnection accepted{budget.tryAcquire(), fluxgate::UniqueFd(pair[0]), "test"};
     fluxgate::UniqueFd peer(pair[1]);
     const int acceptedFd = accepted.fd.get();
+    accepted.dispatchedAt = std::chrono::steady_clock::now();
     require(!worker.tryEnqueue(accepted), "stopped worker accepted a connection");
     require(accepted.permit && accepted.fd.get() == acceptedFd && ::fcntl(acceptedFd, F_GETFD) >= 0,
             "rejected admission must leave the socket and permit with the dispatcher");
@@ -228,6 +252,8 @@ void testWorkerAdmissionOwnership() {
     worker.join();
     require(::fcntl(acceptedFd, F_GETFD) == -1 && errno == EBADF, "worker left the admitted socket open");
     require(budget.inUse() == 0, "worker did not return the admitted permit on stop");
+    require(metrics.forwardingCounters(0).queueWait.snapshot().cumulative.back() == 1,
+            "worker did not count the sampled handoff exactly once");
     require(metrics.snapshot().find(" active=0 ") != std::string::npos &&
                 pool.routing()->backends.front().backend->activeConnections() == 0,
             "session lease was not released");
@@ -502,6 +528,7 @@ int main() {
         testConcurrentQueue();
         testConnectionBudgetOwnership();
         testLatencyHistogram();
+        testLatencySampling();
         testWorkerAdmissionOwnership();
         testTcpSocketFlags();
         testByteBufferCompaction();

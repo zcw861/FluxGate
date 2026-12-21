@@ -7,8 +7,35 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <random>
 
 namespace fluxgate {
+
+//采样器由一个线程独占。每组随机换一个位置，避免与Acceptor的固定派发批次同频。
+class LatencySampler {
+public:
+    explicit LatencySampler(std::size_t interval, unsigned seed = 1) : interval_(interval), random_(seed) {}
+
+    bool next() noexcept {
+        if (interval_ <= 1) {
+            return interval_ == 1;
+        }
+        if (position_ == 0) {
+            selected_ = std::uniform_int_distribution<std::size_t>(0, interval_ - 1)(random_);
+        }
+        const bool sample = position_ == selected_;
+        if (++position_ == interval_) {
+            position_ = 0;
+        }
+        return sample;
+    }
+
+private:
+    const std::size_t interval_;
+    std::minstd_rand random_;
+    std::size_t position_ = 0;
+    std::size_t selected_ = 0;
+};
 
 //每个直方图只有所属Worker写入。管理线程只读，计数不承担发布会话状态的职责。
 class LatencyHistogram {

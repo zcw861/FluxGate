@@ -21,6 +21,10 @@ struct ClientConnection {
     ConnectionBudget::Permit permit; //声明在 fd 之前，确保析构时先关 fd。
     UniqueFd fd;
     std::string address;
+    //空时间点表示未采样。与fd一起由SPSC队列发布，无需额外原子标志。
+    std::chrono::steady_clock::time_point dispatchedAt{};
+
+    bool sampled() const noexcept { return dispatchedAt != std::chrono::steady_clock::time_point{}; }
 
     ClientConnection() = default;
     ClientConnection(ConnectionBudget::Permit reservation, UniqueFd socket, std::string peer) noexcept
@@ -31,6 +35,7 @@ struct ClientConnection {
         fd = std::move(other.fd);
         permit = std::move(other.permit);
         address = std::move(other.address);
+        dispatchedAt = other.dispatchedAt; //复用槽位时未采样连接也必须覆盖旧时间戳。
         return *this;
     }
 };

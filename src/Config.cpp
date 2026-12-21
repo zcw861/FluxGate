@@ -106,6 +106,8 @@ void assignServerValue(AppConfig& config, const std::string& key, const std::str
         config.shutdownTimeoutMs = static_cast<int>(parseLong(value, key, 0, 60000));
     } else if (key == "stats_interval_seconds") {
         config.statsIntervalSeconds = static_cast<int>(parseLong(value, key, 0, 3600));
+    } else if (key == "latency_sample_interval") {
+        config.latencySampleInterval = static_cast<std::size_t>(parseLong(value, key, 0, 1000000));
     } else if (key == "log_level") {
         config.logLevel = lower(value);
     } else {
@@ -151,6 +153,7 @@ AppConfig::AppConfig()
       idleTimeoutSeconds(60),
       shutdownTimeoutMs(5000),
       statsIntervalSeconds(10),
+      latencySampleInterval(0),
       healthCheckIntervalMs(3000),
       healthCheckTimeoutMs(800),
       healthCheckMaxInFlight(4),
@@ -290,14 +293,16 @@ bool sameStartupSettings(const AppConfig& first, const AppConfig& second) {
                     first.deferAcceptSeconds,
                     first.maxConnections, first.pendingPerWorker, first.maxEvents, first.bufferSize,
                     first.connectTimeoutMs, first.connectRetry, first.idleTimeoutSeconds, first.shutdownTimeoutMs,
-                    first.statsIntervalSeconds, first.healthCheckIntervalMs, first.healthCheckTimeoutMs,
+                    first.statsIntervalSeconds, first.latencySampleInterval,
+                    first.healthCheckIntervalMs, first.healthCheckTimeoutMs,
                     first.healthCheckMaxInFlight, first.healthCheckFailureThreshold,
                     first.healthCheckSuccessThreshold, first.passiveFailureThreshold, first.logLevel)
         == std::tie(second.listenHost, second.listenPort, second.managementPort, second.workers, second.backlog,
                     second.deferAcceptSeconds,
                     second.maxConnections, second.pendingPerWorker, second.maxEvents, second.bufferSize,
                     second.connectTimeoutMs, second.connectRetry, second.idleTimeoutSeconds, second.shutdownTimeoutMs,
-                    second.statsIntervalSeconds, second.healthCheckIntervalMs, second.healthCheckTimeoutMs,
+                    second.statsIntervalSeconds, second.latencySampleInterval,
+                    second.healthCheckIntervalMs, second.healthCheckTimeoutMs,
                     second.healthCheckMaxInFlight, second.healthCheckFailureThreshold,
                     second.healthCheckSuccessThreshold, second.passiveFailureThreshold, second.logLevel);
 }

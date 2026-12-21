@@ -238,6 +238,9 @@ bool Worker::drainQueue() {
 
 //会话构造、索引和 epoll 注册使用同一条异常回收路径。
 void Worker::createSession(ClientConnection client) {
+    if (client.sampled()) {
+        forwardingCounters_.queueWait.observe(Clock::now() - client.dispatchedAt);
+    }
     if (backoff_.active()) {
         metrics_.onRejected(RejectReason::ResourceBackoff);
         return;

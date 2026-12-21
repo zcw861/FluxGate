@@ -446,6 +446,7 @@ int main(int argc, char* argv[]) {
         pollfd descriptors[] = {{signalFd.get(), POLLIN, 0}, {listenFd.get(), POLLIN, 0}};
         constexpr std::size_t acceptedPerPoll = 64;
         ClientDispatcher dispatcher(workers, acceptedPerPoll);
+        fluxgate::LatencySampler admissionSamples(config.latencySampleInterval);
         BackendConfigReload reload(options.configPath, config, backendPool);
 
         for (;;) {
@@ -516,6 +517,10 @@ int main(int argc, char* argv[]) {
                 }
                 fluxgate::ClientConnection client(std::move(permit), std::move(clientFd), {});
                 client.address = fluxgate::peerAddress(address);
+                //派发重试仍属于同一次接入，时间戳只在首次投递前获取。
+                if (admissionSamples.next()) {
+                    client.dispatchedAt = std::chrono::steady_clock::now();
+                }
                 if (!dispatcher.dispatch(client)) {
                     metrics.onRejected(fluxgate::RejectReason::PendingQueue);
                 }

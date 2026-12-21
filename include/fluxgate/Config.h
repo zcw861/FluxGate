@@ -43,6 +43,7 @@ struct AppConfig {
     int idleTimeoutSeconds;                  //会话无读写活动后的清理时间。
     int shutdownTimeoutMs;                   //停止接入后为存量连接保留的排空时间。
     int statsIntervalSeconds;                //指标日志输出周期，0表示关闭周期输出。
+    std::size_t latencySampleInterval;        //每组采样一次，0关闭，1全量。
     int healthCheckIntervalMs;               //主动探测周期。
     int healthCheckTimeoutMs;                //单次TCP探测超时。
     std::size_t healthCheckMaxInFlight;       //同时进行的 TCP 探测上限。
