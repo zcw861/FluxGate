@@ -8,6 +8,7 @@
 #include <iosfwd>
 #include <memory>
 #include <string>
+#include "fluxgate/Latency.h"
 
 namespace fluxgate {
 
@@ -44,6 +45,11 @@ const char* sessionCloseReason(SessionResult result) noexcept;
 struct ForwardingCounters {
     std::atomic<std::uint64_t> clientToBackend{0};
     std::atomic<std::uint64_t> backendToClient{0};
+    LatencyHistogram queueWait;
+    LatencyHistogram backendSelect;
+    LatencyHistogram upstreamConnect;
+    LatencyHistogram firstResponse;
+    LatencyHistogram loopWork;
     std::array<char, 64> padding{};
 };
 

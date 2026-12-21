@@ -1,0 +1,65 @@
+#ifndef FLUXGATE_LATENCY_H
+#define FLUXGATE_LATENCY_H
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+
+namespace fluxgate {
+
+//每个直方图只有所属Worker写入。管理线程只读，计数不承担发布会话状态的职责。
+class LatencyHistogram {
+public:
+    //微秒级区分选路和排队，另保留短连接验收线与秒级建连区间。最后一个桶无上限。
+    static const std::array<std::uint64_t, 20>& boundsNs() noexcept {
+        static constexpr std::array<std::uint64_t, 20> limits{{
+            500, 1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000, 500000,
+            1000000, 2000000, 5000000, 10000000, 20000000, 30000000, 80000000,
+            200000000, 1000000000, 3000000000
+        }};
+        return limits;
+    }
+
+    struct Snapshot {
+        std::array<std::uint64_t, 21> cumulative;
+        std::uint64_t sumNs;
+    };
+
+    LatencyHistogram() noexcept {
+        for (auto& bucket : buckets_) {
+            std::atomic_init(&bucket, std::uint64_t{0});
+        }
+    }
+
+    void observe(std::chrono::nanoseconds duration) noexcept {
+        const auto ns = static_cast<std::uint64_t>(duration.count());
+        const auto& bounds = boundsNs();
+        const auto index = static_cast<std::size_t>(std::lower_bound(bounds.begin(), bounds.end(), ns) - bounds.begin());
+        //单写者只更新命中的桶，等于上界时归入当前桶。读取方负责累加。
+        auto& bucket = buckets_[index];
+        bucket.store(bucket.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        sumNs_.store(sumNs_.load(std::memory_order_relaxed) + ns, std::memory_order_relaxed);
+    }
+
+    Snapshot snapshot() const noexcept {
+        Snapshot result{};
+        std::uint64_t total = 0;
+        for (std::size_t i = 0; i < buckets_.size(); ++i) {
+            total += buckets_[i].load(std::memory_order_relaxed);
+            result.cumulative[i] = total;
+        }
+        result.sumNs = sumNs_.load(std::memory_order_relaxed);
+        return result;
+    }
+
+private:
+    std::array<std::atomic<std::uint64_t>, 21> buckets_;
+    std::atomic<std::uint64_t> sumNs_{0};
+};
+
+}
+
+#endif

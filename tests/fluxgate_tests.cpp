@@ -166,6 +166,28 @@ void testConnectionBudgetOwnership() {
     require(budget.inUse() == 0 && budget.tryAcquire(), "released permit was not reusable");
 }
 
+void testLatencyHistogram() {
+    fluxgate::Metrics metrics(2);
+    auto& histogram = metrics.forwardingCounters(0).queueWait;
+    const auto& bounds = fluxgate::LatencyHistogram::boundsNs();
+    require(histogram.snapshot().cumulative.back() == 0, "unexpected initial samples");
+    std::uint64_t sum = 0;
+    histogram.observe(std::chrono::nanoseconds(0));
+    for (const auto limit : bounds) {
+        histogram.observe(std::chrono::nanoseconds(limit));
+        histogram.observe(std::chrono::nanoseconds(limit + 1));
+        sum += 2 * limit + 1;
+    }
+    const auto snapshot = histogram.snapshot();
+    for (std::size_t i = 0; i < bounds.size(); ++i) {
+        require(snapshot.cumulative[i] == 2 * (i + 1), "incorrect inclusive histogram boundary");
+    }
+    require(snapshot.cumulative.back() == 2 * bounds.size() + 1 && snapshot.sumNs == sum,
+            "overflow samples or total time lost");
+    require(metrics.forwardingCounters(1).queueWait.snapshot().cumulative.back() == 0,
+            "worker latency counters must be independent");
+}
+
 void testWorkerAdmissionOwnership() {
     fluxgate::UniqueFd listener(fluxgate::createListenSocket("127.0.0.1", 0, 16));
     sockaddr_in address{};
@@ -479,6 +501,7 @@ int main() {
         testQueueOwnership();
         testConcurrentQueue();
         testConnectionBudgetOwnership();
+        testLatencyHistogram();
         testWorkerAdmissionOwnership();
         testTcpSocketFlags();
         testByteBufferCompaction();
