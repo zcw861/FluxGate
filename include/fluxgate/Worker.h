@@ -66,7 +66,7 @@ private:
     void run(); //epoll事件循环和退出清理流程。
     Clock::time_point drainDeadline() const;
     bool drainExpired() const;
-    bool drainQueue(); //处理一批接入任务，达到批次上限时请求立即处理下一轮。
+    std::size_t drainQueue(std::size_t limit); //返回本轮实际接管数，用满限额时立即处理下一轮。
     void createSession(ClientConnection client); //选择后端、发起连接并注册两个Socket。
     UpstreamAttempt openUpstream(Backend& backend);
     void recordBackendFailure(Backend& backend, int error);

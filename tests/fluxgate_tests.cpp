@@ -249,6 +249,14 @@ void testWorkerAdmissionOwnership() {
             "queued connection was not processed after notification failure");
     fluxgate::UniqueFd upstream(::accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC));
     require(upstream.valid(), "backend did not receive the queued connection");
+    //通知被模拟为失败，若首轮靠超时接管，也必须计入工作轮次。
+    const auto observationDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (metrics.forwardingCounters(0).loopWork.snapshot().cumulative.back() == 0 &&
+           std::chrono::steady_clock::now() < observationDeadline) {
+        std::this_thread::yield();
+    }
+    require(metrics.forwardingCounters(0).loopWork.snapshot().cumulative.back() > 0,
+            "timeout admission was omitted from active loop samples");
     //accept成功时Worker可能仍在等待上游EPOLLOUT，用真实转发确认建连结果已经处理。
     require(::send(peer.get(), "a", 1, 0) == 1, "could not send sampled request");
     pollfd forwarded = {upstream.get(), POLLIN, 0};
@@ -265,8 +273,6 @@ void testWorkerAdmissionOwnership() {
             "worker did not record initial backend selection");
     require(metrics.forwardingCounters(0).upstreamConnect.snapshot().cumulative.back() == 1,
             "worker did not record successful connect exactly once");
-    require(metrics.forwardingCounters(0).loopWork.snapshot().cumulative.back() > 0,
-            "active worker loop did not record processing time");
     require(metrics.snapshot().find(" active=0 ") != std::string::npos &&
                 pool.routing()->backends.front().backend->activeConnections() == 0,
             "session lease was not released");

@@ -132,6 +132,7 @@ void Worker::run() {
     std::vector<epoll_event> events(config_.maxEvents);
     nextSessionDeadline_ = Clock::time_point::max();
     bool moreAdmissions = false;
+    const auto admissionLimit = std::min<std::size_t>(16, config_.maxEvents);
     bool deadlineReached = false;
     //循环采样与接入抽样独立，避免繁忙连接多的Worker缺少事件处理样本。
     LatencySampler loopSamples(config_.latencySampleInterval, static_cast<unsigned>(index_ + 2));
@@ -156,9 +157,8 @@ void Worker::run() {
         if (deadlineReached || !running_.load()) {
             break;
         }
-        //从epoll_wait返回后的既有时间点开始，不计内核等待和纯空闲轮询。
-        const bool sampleLoop = (count > 0 || moreAdmissions || now >= nextSessionDeadline_) && loopSamples.next();
-        if (now >= nextSessionDeadline_) {
+        const bool deadlineDue = now >= nextSessionDeadline_;
+        if (deadlineDue) {
             expireSessions(now);
         }
 
@@ -213,8 +213,10 @@ void Worker::run() {
             }
         }
 
-        moreAdmissions = drainQueue();
-        if (sampleLoop) {
+        const auto admitted = drainQueue(admissionLimit);
+        moreAdmissions = admitted == admissionLimit;
+        //上一批用满只决定是否立即轮询。按本轮实际接管数统计，覆盖通知失败后超时接管的情况。
+        if ((count > 0 || admitted > 0 || deadlineDue) && loopSamples.next()) {
             forwardingCounters_.loopWork.observe(Clock::now() - now);
         }
     }
@@ -231,16 +233,15 @@ void Worker::run() {
 }
 
 //接入突发时分小批建连，让已注册的 Socket 可以穿插处理就绪 I/O。
-bool Worker::drainQueue() {
+std::size_t Worker::drainQueue(std::size_t limit) {
     ClientConnection client;
-    const auto limit = std::min<std::size_t>(16, config_.maxEvents);
     for (std::size_t handled = 0; handled < limit; ++handled) {
         if (!running_.load() || drainExpired() || !queue_.tryPop(client)) {
-            return false;
+            return handled;
         }
         createSession(std::move(client));
     }
-    return true;
+    return limit;
 }
 
 //会话构造、索引和 epoll 注册使用同一条异常回收路径。
