@@ -1,6 +1,7 @@
 //Metrics.cpp：实现无锁原子计数和日志文本快照。
 #include "fluxgate/Metrics.h"
 
+#include <iomanip>
 #include <sstream>
 #include <stdexcept>
 
@@ -20,19 +21,35 @@ static_assert(sizeof(rejectReasons) / sizeof(rejectReasons[0]) == static_cast<st
 static_assert(sizeof(closeReasons) / sizeof(closeReasons[0]) == static_cast<std::size_t>(SessionResult::Count),
               "every close reason must have a name");
 
+//仅管理线程格式化秒数。+Inf和_count使用同一快照的最后一个累计值，避免并发抓取时两者不一致。
+void writeHistogram(std::ostream& stream, const char* name, const LatencyHistogram::Snapshot& snapshot,
+                    const std::string& label = {}) {
+    const auto& bounds = LatencyHistogram::boundsNs();
+    const auto prefix = label.empty() ? "{" : "{" + label + ",";
+    const auto suffix = label.empty() ? "" : "{" + label + "}";
+    for (std::size_t i = 0; i < bounds.size(); ++i) {
+        stream << name << "_bucket" << prefix << "le=\"" << static_cast<double>(bounds[i]) / 1e9
+               << "\"} " << snapshot.cumulative[i] << '\n';
+    }
+    stream << name << "_bucket" << prefix << "le=\"+Inf\"} " << snapshot.cumulative.back() << '\n'
+           << name << "_sum" << suffix << ' ' << static_cast<double>(snapshot.sumNs) / 1e9 << '\n'
+           << name << "_count" << suffix << ' ' << snapshot.cumulative.back() << '\n';
+}
+
 }
 
 const char* sessionCloseReason(SessionResult result) noexcept {
     return closeReasons[static_cast<std::size_t>(result)];
 }
 
-Metrics::Metrics(std::size_t workers)
+Metrics::Metrics(std::size_t workers, std::size_t latencySampleInterval)
     : accepted_(0),
       active_(0),
       connecting_(0),
       connectFailures_(0),
       acceptResourceExhaustion_(0),
       workerCount_(workers),
+      latencySampleInterval_(latencySampleInterval),
       forwardingCounters_(new ForwardingCounters[workers]) {
     for (auto& counter : rejectedByReason_) {
         std::atomic_init(&counter, std::uint64_t{0});
@@ -149,6 +166,37 @@ void Metrics::writePrometheus(std::ostream& stream) const {
         stream << "fluxgate_session_closures_total{reason=\"" << closeReasons[index] << "\"} "
                << closedByReason_[index].load(std::memory_order_relaxed) << '\n';
     }
+    if (!latencyEnabled()) {
+        return;
+    }
+
+    //连接阶段按进程合并，避免为每个后端或来源地址生成时间序列。
+    const auto precision = stream.precision();
+    stream << std::setprecision(15)
+           << "# TYPE fluxgate_latency_sample_interval gauge\n"
+           << "fluxgate_latency_sample_interval " << latencySampleInterval_ << '\n';
+    const auto writeStage = [&](const char* name, LatencyHistogram ForwardingCounters::*member) {
+        LatencyHistogram::Snapshot total{};
+        for (std::size_t i = 0; i < workerCount_; ++i) {
+            const auto sample = (forwardingCounters_[i].*member).snapshot();
+            total.sumNs += sample.sumNs;
+            for (std::size_t bucket = 0; bucket < total.cumulative.size(); ++bucket) {
+                total.cumulative[bucket] += sample.cumulative[bucket];
+            }
+        }
+        stream << "# TYPE " << name << " histogram\n";
+        writeHistogram(stream, name, total);
+    };
+    writeStage("fluxgate_queue_wait_seconds", &ForwardingCounters::queueWait);
+    writeStage("fluxgate_backend_select_seconds", &ForwardingCounters::backendSelect);
+    writeStage("fluxgate_upstream_connect_seconds", &ForwardingCounters::upstreamConnect);
+    writeStage("fluxgate_first_response_seconds", &ForwardingCounters::firstResponse);
+    stream << "# TYPE fluxgate_worker_loop_seconds histogram\n";
+    for (std::size_t i = 0; i < workerCount_; ++i) {
+        writeHistogram(stream, "fluxgate_worker_loop_seconds", forwardingCounters_[i].loopWork.snapshot(),
+                       "worker=\"" + std::to_string(i) + "\"");
+    }
+    stream.precision(precision);
 }
 
 }

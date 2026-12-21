@@ -380,7 +380,7 @@ def test_connect_retry(binary):
         spare.settimeout(IO_TIMEOUT)
         admin = management_port()
         with gateway(binary, backend_listening=False, extra_backends=(("spare", spare.getsockname()[1]),),
-                     workers=1, management_port=admin, connect_retry=1) as (_, primary, port, _):
+                     workers=1, management_port=admin, connect_retry=1, latency_sample_interval=1) as (_, primary, port, _):
             probe, _ = spare.accept()
             with probe:
                 probe.settimeout(IO_TIMEOUT)
@@ -406,6 +406,9 @@ def test_connect_retry(binary):
             wait_until(lambda: "fluxgate_connections_in_use 0" in samples(), "retry leaked the client's permit")
             assert "fluxgate_upstream_connect_retries_total 1" in samples()
             assert "fluxgate_upstream_connect_retry_successes_total 1" in samples()
+            assert "fluxgate_backend_select_seconds_count 1" in samples()
+            assert "fluxgate_upstream_connect_seconds_count 1" in samples()
+            assert "fluxgate_first_response_seconds_count 1" in samples()
             assert 'fluxgate_sessions{state="connecting"} 0' in samples()
 
             primary.listen()
@@ -724,6 +727,41 @@ def test_listener_configuration(binary):
         assert startup.returncode != 0 and "management_port conflicts with the data listener" in startup.stdout
 
 
+def test_latency_metrics(binary):
+    admin = management_port()
+    with gateway(binary, workers=2, management_port=admin, latency_sample_interval=1) as (_, backend, port, _):
+        def metrics():
+            status, _, text = management_get(admin, "/metrics")
+            assert status == 200
+            return dict(line.rsplit(" ", 1) for line in text.splitlines() if not line.startswith("#"))
+
+        #超过一批连续派发，覆盖两个Worker。最后一条连接没有上游业务响应。
+        for i in range(18):
+            with connection(backend, port) as (client, upstream):
+                if i < 17:
+                    for payload in (b"x", b"y"):
+                        upstream.sendall(payload)
+                        assert client.recv(1) == payload
+                client.shutdown(socket.SHUT_WR)
+                assert upstream.recv(1) == b""
+                upstream.shutdown(socket.SHUT_WR)
+                assert client.recv(1) == b""
+        wait_until(lambda: metrics()["fluxgate_connections_in_use"] == "0", "sampled connections not reclaimed")
+        data = metrics()
+        assert data["fluxgate_latency_sample_interval"] == "1"
+        for name, count in (("queue_wait", 18), ("backend_select", 18), ("upstream_connect", 18),
+                            ("first_response", 17)):
+            key = f"fluxgate_{name}_seconds"
+            buckets = [int(value) for label, value in data.items() if label.startswith(key + "_bucket{")]
+            assert len(buckets) == 21 and buckets == sorted(buckets)
+            assert int(data[key + '_bucket{le="+Inf"}']) == int(data[key + "_count"]) == count
+            assert float(data[key + "_sum"]) >= 0
+        for i in range(2):
+            label = f'{{worker="{i}"}}'
+            assert data["fluxgate_worker_pending_connections" + label] == "0"
+            assert int(data["fluxgate_worker_loop_seconds_count" + label]) > 0
+
+
 def test_management(binary):
     admin_port = management_port()
     with gateway(binary, management_port=admin_port, max_connections=1, shutdown_timeout_ms=2000) as (
@@ -753,6 +791,7 @@ def test_management(binary):
 
             status, content_type, metrics = management_get(admin_port, "/metrics")
             assert status == 200 and "version=0.0.4" in content_type
+            assert "fluxgate_queue_wait_seconds" not in metrics, "sampling should be opt-in"
             for sample in (
                 "fluxgate_connection_limit 1",
                 "fluxgate_connections_in_use 1",
@@ -968,6 +1007,7 @@ if __name__ == "__main__":
                  test_idle_timeout, test_parallel_health_probe,
                  test_health_probe_budget_and_rotation, test_stop_with_pending_probe,
                  test_graceful_shutdown, test_shutdown_deadline, test_listener_configuration, test_management,
+                 test_latency_metrics,
                  test_management_backend_unavailable, test_management_waits_for_first_probe, test_backend_drain_reload):
         test(sys.argv[1])
         print(f"{test.__name__} passed", flush=True)

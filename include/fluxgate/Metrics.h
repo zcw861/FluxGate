@@ -60,7 +60,8 @@ struct ForwardingCounters {
  */
 class Metrics {
 public:
-    explicit Metrics(std::size_t workers = 1);
+    explicit Metrics(std::size_t workers = 1, std::size_t latencySampleInterval = 0);
+    bool latencyEnabled() const noexcept { return latencySampleInterval_ != 0; }
 
     void onAccepted();                          //Acceptor 成功 accept 一个客户端。
     void onOpened(bool connecting);             //Worker 已注册一个代理会话。
@@ -95,6 +96,7 @@ private:
     std::atomic<std::uint64_t> connectRetrySuccesses_{0};
     std::atomic<std::uint64_t> acceptResourceExhaustion_;
     const std::size_t workerCount_;
+    const std::size_t latencySampleInterval_;
     std::unique_ptr<ForwardingCounters[]> forwardingCounters_;
 };
 

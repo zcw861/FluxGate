@@ -41,8 +41,9 @@ private:
 class LatencyHistogram {
 public:
     //微秒级区分选路和排队，另保留短连接验收线与秒级建连区间。最后一个桶无上限。
-    static const std::array<std::uint64_t, 20>& boundsNs() noexcept {
-        static constexpr std::array<std::uint64_t, 20> limits{{
+    static constexpr std::size_t finiteBuckets = 20;
+    static const std::array<std::uint64_t, finiteBuckets>& boundsNs() noexcept {
+        static constexpr std::array<std::uint64_t, finiteBuckets> limits{{
             500, 1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000, 500000,
             1000000, 2000000, 5000000, 10000000, 20000000, 30000000, 80000000,
             200000000, 1000000000, 3000000000
@@ -51,7 +52,7 @@ public:
     }
 
     struct Snapshot {
-        std::array<std::uint64_t, 21> cumulative;
+        std::array<std::uint64_t, finiteBuckets + 1> cumulative;
         std::uint64_t sumNs;
     };
 
@@ -83,7 +84,7 @@ public:
     }
 
 private:
-    std::array<std::atomic<std::uint64_t>, 21> buckets_;
+    std::array<std::atomic<std::uint64_t>, finiteBuckets + 1> buckets_;
     std::atomic<std::uint64_t> sumNs_{0};
 };
 

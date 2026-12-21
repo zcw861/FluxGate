@@ -65,7 +65,8 @@ def gateway_metrics(port):
     status, body = http_get(port, "/metrics")
     if status != 200:
         raise AssertionError(f"metrics returned HTTP {status}")
-    return {key: int(value) for key, value in
+    # 保留整型计数精度，直方图的秒数可能包含小数或科学计数法。
+    return {key: int(value) if value.isdecimal() else float(value) for key, value in
             (line.rsplit(" ", 1) for line in body.splitlines() if line and not line.startswith("#"))}
 
 

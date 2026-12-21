@@ -106,8 +106,16 @@ std::string ManagementServer::renderMetrics() const {
     metrics_.writePrometheus(stream);
 
     std::size_t pending = 0;
-    for (const auto& worker : workers_) {
-        pending += worker->pendingConnections();
+    if (metrics_.latencyEnabled()) {
+        stream << "# TYPE fluxgate_worker_pending_connections gauge\n";
+    }
+    for (std::size_t i = 0; i < workers_.size(); ++i) {
+        //总量和分项使用同一次队列快照。
+        const auto count = workers_[i]->pendingConnections();
+        pending += count;
+        if (metrics_.latencyEnabled()) {
+            stream << "fluxgate_worker_pending_connections{worker=\"" << i << "\"} " << count << '\n';
+        }
     }
     stream << "# TYPE fluxgate_connection_limit gauge\n"
            << "fluxgate_connection_limit " << budget_.limit() << '\n'
