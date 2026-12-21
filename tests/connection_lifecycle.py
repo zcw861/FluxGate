@@ -40,7 +40,7 @@ def wait_until(check, message, timeout=IO_TIMEOUT):
 def gateway(binary, *, backend_backlog=socket.SOMAXCONN, prefill_backend=False, backend_listening=True,
             health_timeout_ms=100, health_interval_ms=60000, health_failure_threshold=3,
             health_success_threshold=2, health_max_in_flight=4, health_passive_threshold=None, extra_backends=(),
-            backend_http_path=None, **server_settings):
+            backend_http_path=None, nofile_soft=None, **server_settings):
     with tempfile.TemporaryDirectory(prefix="fluxgate-lifecycle-") as directory, ExitStack() as connections:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as backend:
             backend.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
@@ -80,9 +80,18 @@ def gateway(binary, *, backend_backlog=socket.SOMAXCONN, prefill_backend=False, 
                 encoding="utf-8",
             )
             log = Path(directory, "gateway.log")
+            command = [binary, "-c", str(config)]
+            if nofile_soft is not None:
+                #仅在子进程中调整启动软上限，exec后仍可用同一个PID检查网关。
+                command = [sys.executable, "-c", """
+import os, resource, sys
+_, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+resource.setrlimit(resource.RLIMIT_NOFILE, (int(sys.argv[1]), hard))
+os.execv(sys.argv[2], sys.argv[2:])
+""", str(nofile_soft), *command]
             with log.open("wb") as output:
                 process = subprocess.Popen(
-                    [binary, "-c", str(config)],
+                    command,
                     stdout=output,
                     stderr=subprocess.STDOUT,
                 )
@@ -197,6 +206,30 @@ def test_simultaneous_half_close(binary):
             response = transfers.submit(transfer_and_half_close, upstream, client, RESPONSE)
             request.result(timeout=2 * IO_TIMEOUT)
             response.result(timeout=2 * IO_TIMEOUT)
+
+
+def test_startup_fd_table(binary):
+    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    for soft in (48, 96, 1024):
+        if hard != resource.RLIM_INFINITY and soft > hard:
+            continue
+        with gateway(binary, nofile_soft=soft, max_connections=512) as (process, backend, port, log):
+            assert resource.prlimit(process.pid, resource.RLIMIT_NOFILE) == (soft, hard)
+            proc = Path(f"/proc/{process.pid}")
+            status = (proc / "status").read_text()
+            slots = int(re.search(r"^FDSize:\s+(\d+)", status, re.MULTILINE)[1])
+            #内核可向上取整槽位数。启动时只有原有的signalfd仍应打开，不能遗留高位副本。
+            if soft > 64:
+                assert slots >= soft, (soft, slots)
+            targets = list(gateway_fd_targets(process))
+            assert targets.count("anon_inode:[signalfd]") == 1, targets
+            assert "cannot prepare fd table" not in log.read_text(encoding="utf-8")
+            with connection(backend, port) as (client, upstream):
+                client.sendall(b"a")
+                assert upstream.recv(1) == b"a"
+                upstream.sendall(b"b")
+                assert client.recv(1) == b"b"
+            print(f"startup RLIMIT_NOFILE={soft}, FDSize={slots}, relay and signalfd ownership verified", flush=True)
 
 
 def test_fd_reuse(binary):
@@ -504,14 +537,17 @@ def test_idle_timeout(binary):
         print(f"idle timeout elapsed {elapsed:.3f} s", flush=True)
 
 
-def gateway_socket_count(process):
-    count = 0
+def gateway_fd_targets(process):
+    #健康探测可能在列出fd之后、读取链接之前释放Socket。
     for descriptor in Path(f"/proc/{process.pid}/fd").iterdir():
         try:
-            count += os.readlink(descriptor).startswith("socket:")
+            yield os.readlink(descriptor)
         except FileNotFoundError:
             continue
-    return count
+
+
+def gateway_socket_count(process):
+    return sum(target.startswith("socket:") for target in gateway_fd_targets(process))
 
 
 def test_parallel_health_probe(binary):
@@ -925,7 +961,7 @@ def test_backend_drain_reload(binary):
 
 if __name__ == "__main__":
     for test in (test_client_half_close, test_backend_half_close, test_deferred_client_first, test_simultaneous_half_close,
-                 test_fd_reuse, test_connection_budget_recovery, test_pending_capacity_recovery,
+                 test_startup_fd_table, test_fd_reuse, test_connection_budget_recovery, test_pending_capacity_recovery,
                  test_fd_exhaustion_backoff,
                  test_worker_dispatch_under_idle_skew,
                  test_connect_timeout, test_connect_retry, test_passive_ejection_and_recovery, test_http_health_probe,

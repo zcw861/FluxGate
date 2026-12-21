@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <csignal>
 #include <cstring>
+#include <fcntl.h>
 #include <functional>
 #include <future>
 #include <iostream>
@@ -14,6 +15,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdexcept>
+#include <sys/resource.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <thread>
@@ -52,6 +54,42 @@ fluxgate::UniqueFd createSignalFd() {
         throw std::runtime_error(std::string("signalfd failed: ") + std::strerror(errno));
     }
     return descriptor;
+}
+
+//趁主线程独占描述符表时预扩容，避免首次突发接入时accept4和上游socket同时等待共享表扩容。
+void prepareDescriptorTable(int signalFd, const fluxgate::AppConfig& config) {
+    rlimit limit{};
+    if (::getrlimit(RLIMIT_NOFILE, &limit) != 0) {
+        FG_LOG_WARN("cannot read RLIMIT_NOFILE, skipping fd table preparation: %s", std::strerror(errno));
+        return;
+    }
+
+    //每条会话至多两个Socket，每个Worker有epoll和eventfd。另计标准流、信号、监听、
+    //探测取消通知和一次超额接入，管理端口开启时再计监听、取消通知和一个客户端。
+    constexpr std::size_t fixedSlots = 7;
+    const std::size_t slots = fixedSlots + 2 * config.maxConnections + 2 * config.workers
+                            + config.healthCheckMaxInFlight + (config.managementPort ? 3U : 0U);
+    //最多预备16K个槽位，覆盖默认4096条双向会话并限制大配置的启动开销，更大规模由内核按需增长。
+    constexpr std::size_t maxStartupSlots = 16384;
+    const auto target = std::min<rlim_t>(limit.rlim_cur, std::min(slots, maxStartupSlots));
+    if (target <= 64) { //小额度下沿用内核初始表，也避免在软上限为零时做减法。
+        return;
+    }
+
+    const int last = static_cast<int>(target - 1); //软上限约束的是fd编号加一。
+    if (::fcntl(last, F_GETFD) >= 0) {
+        //继承的fd已经覆盖目标，避免向更高编号继续查找空位。
+        return;
+    }
+    if (errno != EBADF) {
+        FG_LOG_WARN("cannot check fd table slot %d, skipping preparation: %s", last, std::strerror(errno));
+        return;
+    }
+    //复制已有的signalfd即可触发扩表。UniqueFd在返回时释放副本，既不占用连接额度也不修改软上限。
+    const fluxgate::UniqueFd temporary(::fcntl(signalFd, F_DUPFD_CLOEXEC, last));
+    if (!temporary.valid()) {
+        FG_LOG_WARN("cannot prepare fd table for %d slots, continuing on demand: %s", last + 1, std::strerror(errno));
+    }
 }
 
 struct ControlSignals {
@@ -362,6 +400,7 @@ int main(int argc, char* argv[]) {
         fluxgate::UniqueFd signalFd;
         if (!options.checkOnly) {
             signalFd = createSignalFd();
+            prepareDescriptorTable(signalFd.get(), config);
         }
         const auto listenEndpoint = fluxgate::resolveTcpEndpoint(config.listenHost, config.listenPort);
         if (config.managementPort == config.listenPort && fluxgate::listenerCoversIpv4Loopback(listenEndpoint)) {
