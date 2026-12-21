@@ -135,7 +135,7 @@ void Worker::run() {
     const auto admissionLimit = std::min<std::size_t>(16, config_.maxEvents);
     bool deadlineReached = false;
     //循环采样与接入抽样独立，避免繁忙连接多的Worker缺少事件处理样本。
-    LatencySampler loopSamples(config_.latencySampleInterval, static_cast<unsigned>(index_ + 2));
+    LatencySampler loopSamples(config_.latencySampleInterval);
 
     while (running_.load()) {
         const auto deadline = drainDeadline();

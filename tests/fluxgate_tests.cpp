@@ -169,7 +169,7 @@ void testConnectionBudgetOwnership() {
 }
 
 void testLatencySampling() {
-    fluxgate::LatencySampler disabled(0), all(1), sparse(64);
+    fluxgate::LatencySampler disabled(0), all(1), sparse(64, 1234U), replay(64, 1234U);
     fluxgate::SpscQueue<fluxgate::ClientConnection> queue(1);
     fluxgate::ClientConnection output;
     for (int group = 0; group < 8; ++group) {
@@ -178,6 +178,7 @@ void testLatencySampling() {
             require(!disabled.next() && all.next(), "unexpected sampling mode");
             fluxgate::ClientConnection client;
             const bool selected = sparse.next();
+            require(selected == replay.next(), "seeded sampling sequence changed on replay");
             if (selected) {
                 client.dispatchedAt = std::chrono::steady_clock::now();
                 ++samples;

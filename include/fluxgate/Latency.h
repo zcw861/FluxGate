@@ -14,7 +14,14 @@ namespace fluxgate {
 //采样器由一个线程独占。每组随机换一个位置，避免与Acceptor的固定派发批次同频。
 class LatencySampler {
 public:
-    explicit LatencySampler(std::size_t interval, unsigned seed = 1) : interval_(interval), random_(seed) {}
+    //只在稀疏采样器初始化时读钟，减少进程反复启动时首组总抽中同一位置的偏差。
+    explicit LatencySampler(std::size_t interval)
+        : LatencySampler(interval, interval > 1
+            ? static_cast<unsigned>(std::chrono::steady_clock::now().time_since_epoch().count())
+            : 1U) {}
+
+    //显式种子用于复现采样序列。随机数仅供统计抽样使用。
+    LatencySampler(std::size_t interval, unsigned seed) : interval_(interval), random_(seed) {}
 
     bool next() noexcept {
         if (interval_ <= 1) {
