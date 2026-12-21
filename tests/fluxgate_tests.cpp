@@ -222,6 +222,7 @@ void testWorkerAdmissionOwnership() {
     fluxgate::ConnectionBudget budget(2);
     fluxgate::AdmissionBackoff backoff;
     fluxgate::AppConfig config;
+    config.latencySampleInterval = 1;
     fluxgate::Worker worker(0, config, pool, metrics, backoff);
 
     int pair[2];
@@ -264,6 +265,8 @@ void testWorkerAdmissionOwnership() {
             "worker did not record initial backend selection");
     require(metrics.forwardingCounters(0).upstreamConnect.snapshot().cumulative.back() == 1,
             "worker did not record successful connect exactly once");
+    require(metrics.forwardingCounters(0).loopWork.snapshot().cumulative.back() > 0,
+            "active worker loop did not record processing time");
     require(metrics.snapshot().find(" active=0 ") != std::string::npos &&
                 pool.routing()->backends.front().backend->activeConnections() == 0,
             "session lease was not released");

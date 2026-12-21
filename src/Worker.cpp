@@ -133,6 +133,8 @@ void Worker::run() {
     nextSessionDeadline_ = Clock::time_point::max();
     bool moreAdmissions = false;
     bool deadlineReached = false;
+    //循环采样与接入抽样独立，避免繁忙连接多的Worker缺少事件处理样本。
+    LatencySampler loopSamples(config_.latencySampleInterval, static_cast<unsigned>(index_ + 2));
 
     while (running_.load()) {
         const auto deadline = drainDeadline();
@@ -154,6 +156,8 @@ void Worker::run() {
         if (deadlineReached || !running_.load()) {
             break;
         }
+        //从epoll_wait返回后的既有时间点开始，不计内核等待和纯空闲轮询。
+        const bool sampleLoop = (count > 0 || moreAdmissions || now >= nextSessionDeadline_) && loopSamples.next();
         if (now >= nextSessionDeadline_) {
             expireSessions(now);
         }
@@ -210,6 +214,9 @@ void Worker::run() {
         }
 
         moreAdmissions = drainQueue();
+        if (sampleLoop) {
+            forwardingCounters_.loopWork.observe(Clock::now() - now);
+        }
     }
 
     running_.store(false);
