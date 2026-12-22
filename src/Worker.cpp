@@ -34,6 +34,8 @@ Worker::Worker(std::size_t index, const AppConfig& config, BackendPool& backendP
       forwardingCounters_(metrics.forwardingCounters(index)),
       backoff_(backoff),
       connectingBudget_(connectingBudget),
+      unavailableWarnings_(config.warningIntervalMs),
+      connectWarnings_(config.warningIntervalMs),
       epollFd_(::epoll_create1(EPOLL_CLOEXEC)),
       wakeFd_(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)),
       running_(false),
@@ -189,6 +191,7 @@ void Worker::run() {
                 continue;
             }
             const int fd = upstream ? session.upstreamFd() : session.clientFd();
+            const bool wasConnecting = session.connecting();
             auto result = session.handleEvent(fd, event.events, metrics_, forwardingCounters_);
             if (result != SessionResult::Open) {
                 if (result == SessionResult::ConnectError) {
@@ -204,6 +207,10 @@ void Worker::run() {
                     closeSession(found, result);
                     continue;
                 }
+            }
+            //只以新建连确认恢复。混合好坏节点时要求本Worker先经历一个无失败窗口。
+            if (wasConnecting && !session.connecting() && connectWarnings_.active() && connectWarnings_.quiet(now)) {
+                finishWarnings(connectWarnings_, "connect", "recovered");
             }
             try {
                 updateInterests(entry);
@@ -230,6 +237,8 @@ void Worker::run() {
     while (!sessions_.empty()) {
         closeSession(sessions_.begin(), deadlineReached ? SessionResult::DrainDeadline : SessionResult::WorkerStopping);
     }
+    finishWarnings(unavailableWarnings_, "no_healthy_backend", "stopped");
+    finishWarnings(connectWarnings_, "connect", "stopped");
     FG_LOG_INFO("worker=%zu stopped", index_);
 }
 
@@ -269,9 +278,16 @@ void Worker::createSession(ClientConnection client) {
         forwardingCounters_.backendSelect.observe(Clock::now() - selectStart);
     }
     if (!backend.valid()) {
-        FG_LOG_WARN("worker=%zu rejected client=%s because no backend is available", index_, client.address.c_str());
+        if (unavailableWarnings_.record(Clock::now())) {
+            FG_LOG_WARN("worker=%zu reason=no_healthy_backend total=%llu suppressed=%llu rejected client=%s",
+                        index_, static_cast<unsigned long long>(unavailableWarnings_.total()),
+                        static_cast<unsigned long long>(unavailableWarnings_.suppressed()), client.address.c_str());
+        }
         metrics_.onRejected(RejectReason::NoHealthyBackend);
         return;
+    }
+    if (unavailableWarnings_.active()) {
+        finishWarnings(unavailableWarnings_, "no_healthy_backend", "recovered");
     }
 
     //在创建上游Socket前占位，首次尝试和可能的切换共享这份额度。
@@ -306,6 +322,9 @@ void Worker::createSession(ClientConnection client) {
     //同步建连成功不会收到建连完成事件，须在会话构造前单独记录。
     if (!attempt.connecting) {
         connectingPermit.reset();
+        if (connectWarnings_.active() && connectWarnings_.quiet(Clock::now())) {
+            finishWarnings(connectWarnings_, "connect", "recovered");
+        }
         if (client.sampled()) {
             forwardingCounters_.upstreamConnect.observe(Clock::now() - startedAt);
         }
@@ -361,13 +380,28 @@ Worker::UpstreamAttempt Worker::openUpstream(Backend& backend) {
             return {UniqueFd(), false, SessionResult::ResourceExhaustion};
         }
         recordBackendFailure(backend, systemError ? systemError->code().value() : 0);
-        FG_LOG_WARN("worker=%zu backend=%s connect failed: %s", index_, backend.name().c_str(), error.what());
         return {UniqueFd(), false, SessionResult::ConnectError};
+    }
+}
+
+void Worker::finishWarnings(WarningBatch& batch, const char* reason, const char* state) {
+    if (batch.active()) {
+        FG_LOG_WARN("worker=%zu reason=%s state=%s total=%llu suppressed=%llu", index_, reason, state,
+                    static_cast<unsigned long long>(batch.total()),
+                    static_cast<unsigned long long>(batch.suppressed()));
+        batch.clear();
     }
 }
 
 void Worker::recordBackendFailure(Backend& backend, int error) {
     backend.recordConnectFailure();
+    //同步失败、异步失败和超时统一汇总。计数与被动摘除仍逐次处理。
+    if (connectWarnings_.record(Clock::now())) {
+        FG_LOG_WARN("worker=%zu reason=connect total=%llu suppressed=%llu backend=%s error=%s", index_,
+                    static_cast<unsigned long long>(connectWarnings_.total()),
+                    static_cast<unsigned long long>(connectWarnings_.suppressed()),
+                    backend.name().c_str(), error ? std::strerror(error) : "unknown");
+    }
     const auto threshold = config_.passiveFailureThreshold;
     if (threshold == 0) {
         return;

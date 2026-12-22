@@ -275,6 +275,20 @@ void testLatencyHistogram() {
     require(single.snapshot().sumNs == 2e19, "worker duration wrapped");
 }
 
+void testWarningBatch() {
+    using namespace std::chrono;
+    fluxgate::WarningBatch batch(100);
+    const auto start = steady_clock::time_point{};
+    require(batch.record(start) && !batch.record(start + milliseconds(99)) &&
+            batch.record(start + milliseconds(100)), "warning interval boundary failed");
+    require(batch.total() == 3 && batch.suppressed() == 1 && !batch.quiet(start + milliseconds(199)) &&
+            batch.quiet(start + milliseconds(200)), "warning summary lost events");
+    batch.clear();
+    require(!batch.active() && batch.record(start) && batch.total() == 1, "warning episode not reset");
+    fluxgate::WarningBatch verbose(0);
+    require(verbose.record(start) && verbose.record(start), "per-event logging disabled");
+}
+
 void testQueueTimeout() {
     for (const bool observe : {false, true}) {
         for (const bool sample : {false, true}) {
@@ -667,6 +681,7 @@ int main() {
         testSourceTable();
         testTokenBucket();
         testLatencySampling();
+        testWarningBatch();
         testQueueTimeout();
         testWorkerAdmissionOwnership();
         testTcpSocketFlags();

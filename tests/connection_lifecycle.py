@@ -820,6 +820,44 @@ def test_connecting_limit(binary):
             assert limit_count(admin, "connecting_limit") == 1 - observe
 
 
+def test_warning_recovery(binary):
+    admin = management_port()
+    with gateway(binary, backend_listening=False, workers=1, management_port=admin, health_interval_ms=300,
+                 health_failure_threshold=1, health_success_threshold=1, warning_interval_ms=10000) as (
+            process, backend, port, log):
+        def failures():
+            return limit_count(admin, "no_healthy_backend")
+
+        def reject():
+            with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as client:
+                assert client.recv(1) == b""
+
+        # 等待首次探测明确摘除，不能仅根据启动阶段的503推断已经摘除。
+        wait_until(lambda: "changed state to UNHEALTHY" in log.read_text(encoding="utf-8"), "no failed health probe")
+        for _ in range(20):
+            reject()
+        assert failures() == 20
+        assert management_get(admin, "/livez")[0] == 200 and management_get(admin, "/readyz")[0] == 503
+        assert log.read_text(encoding="utf-8").count("reason=no_healthy_backend ") == 1
+        backend.listen()
+        wait_until(lambda: management_get(admin, "/readyz")[0] == 200, "backend did not recover")
+        with backend.accept()[0] as probe:
+            probe.settimeout(IO_TIMEOUT)
+            assert probe.recv(1) == b""
+        with connection(backend, port) as (client, upstream):
+            upstream.sendall(b"r")
+            assert client.recv(1) == b"r"
+        assert "reason=no_healthy_backend state=recovered total=20 suppressed=19" in log.read_text(encoding="utf-8")
+        backend.close()
+        wait_until(lambda: management_get(admin, "/readyz")[0] == 503, "backend remained healthy")
+        reject()
+        reject()
+        assert failures() == 22
+        process.terminate()
+        assert process.wait(timeout=IO_TIMEOUT) == 0
+        assert "reason=no_healthy_backend state=stopped total=2 suppressed=1" in log.read_text(encoding="utf-8")
+
+
 def test_latency_metrics(binary):
     admin = management_port()
     with gateway(binary, workers=2, management_port=admin, latency_sample_interval=1) as (_, backend, port, _):
@@ -1104,6 +1142,7 @@ if __name__ == "__main__":
                  test_source_rate,
                  test_source_limit,
                  test_connecting_limit,
+                 test_warning_recovery,
                  test_latency_metrics,
                  test_management_backend_unavailable, test_management_waits_for_first_probe, test_backend_drain_reload):
         test(sys.argv[1])

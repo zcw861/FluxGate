@@ -197,8 +197,7 @@ SessionResult ProxySession::finishUpstreamConnect(Metrics& metrics, LatencyHisto
                          static_cast<unsigned long long>(id_), std::strerror(error));
             return SessionResult::ResourceExhaustion;
         }
-        FG_LOG_WARN("session=%llu failed to connect backend=%s error=%s",
-                    static_cast<unsigned long long>(id_), backend_->name().c_str(), std::strerror(error));
+        //Worker汇总重复告警，保留错误码供被动摘除策略使用。
         return SessionResult::ConnectError;
     }
 

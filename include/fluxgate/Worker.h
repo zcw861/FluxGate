@@ -18,6 +18,7 @@
 #include "fluxgate/ProxySession.h"
 #include "fluxgate/SpscQueue.h"
 #include "fluxgate/UniqueFd.h"
+#include "fluxgate/WarningBatch.h"
 
 namespace fluxgate {
 
@@ -69,6 +70,7 @@ private:
     std::size_t drainQueue(std::size_t limit); //返回本轮实际接管数，用满限额时立即处理下一轮。
     void createSession(ClientConnection client); //选择后端、发起连接并注册两个Socket。
     UpstreamAttempt openUpstream(Backend& backend);
+    void finishWarnings(WarningBatch& batch, const char* reason, const char* state);
     void recordBackendFailure(Backend& backend, int error);
     BackendLease retryBackend(const Backend& failed, Clock::time_point deadline);
     SessionResult retryUpstream(RegisteredSession& entry);
@@ -86,6 +88,8 @@ private:
     ForwardingCounters& forwardingCounters_; //本 Worker 独占写入的字节统计。
     AdmissionBackoff& backoff_;          //本地资源耗尽时暂停接入。
     ConnectionBudget& connectingBudget_; //业务建连额度由所有Worker共享，独立于健康检查。
+    WarningBatch unavailableWarnings_;
+    WarningBatch connectWarnings_;
     UniqueFd epollFd_;                   //本 Worker 独占的 epoll 实例。
     UniqueFd wakeFd_;                    //主线程通知新连接或停止事件的 eventfd。
     std::atomic<bool> running_;
