@@ -23,6 +23,7 @@
 #include "fluxgate/Config.h"
 #include "fluxgate/Net.h"
 #include "fluxgate/ProxySession.h"
+#include "fluxgate/SourceTable.h"
 #include "fluxgate/SpscQueue.h"
 #include "fluxgate/TokenBucket.h"
 #include "fluxgate/Worker.h"
@@ -168,6 +169,32 @@ void testConnectionBudgetOwnership() {
     require(second.permit && !client.permit && budget.inUse() == 1, "move assignment leaked or duplicated a permit");
     second = fluxgate::ClientConnection();
     require(budget.inUse() == 0 && budget.tryAcquire(), "released permit was not reusable");
+}
+
+void testSourceTable() {
+    using namespace std::chrono;
+    fluxgate::SourceTable table(2, seconds(5), 1, 1);
+    const auto start = steady_clock::time_point{};
+    sockaddr_storage address{};
+    auto& v4 = reinterpret_cast<sockaddr_in&>(address);
+    v4.sin_family = AF_INET;
+    v4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    auto* first = table.lookup(address, start);
+    require(first && first->rate.take(start), "initial source not recorded");
+    v4.sin_port = htons(9000);
+    require(table.lookup(address, start) == first, "source port changed quota");
+    sockaddr_storage other{};
+    auto& v6 = reinterpret_cast<sockaddr_in6&>(other);
+    v6.sin6_family = AF_INET6;
+    require(::inet_pton(AF_INET6, "::ffff:127.0.0.1", &v6.sin6_addr) == 1 &&
+            table.lookup(other, start) == first, "mapped address created second bucket");
+    v6.sin6_addr = in6addr_loopback;
+    require(table.lookup(other, start) != nullptr, "second source missing");
+    v6.sin6_scope_id = 2;
+    require(!table.lookup(other, start), "capacity or IPv6 scope ignored");
+    require(table.lookup(address, start + seconds(4)) == first, "existing source displaced");
+    require(table.lookup(other, start + seconds(5)) != nullptr, "expired source not reclaimed");
+    require(table.lookup(address, start + seconds(5)) == first, "recently used source dropped");
 }
 
 void testTokenBucket() {
@@ -586,6 +613,7 @@ int main() {
         testConcurrentQueue();
         testConnectionBudgetOwnership();
         testLatencyHistogram();
+        testSourceTable();
         testTokenBucket();
         testLatencySampling();
         testWorkerAdmissionOwnership();
