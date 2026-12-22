@@ -60,7 +60,7 @@ public:
 
     struct Snapshot {
         std::array<std::uint64_t, finiteBuckets + 1> cumulative;
-        std::uint64_t sumNs;
+        double sumNs;
     };
 
     LatencyHistogram() noexcept {
@@ -76,7 +76,12 @@ public:
         //单写者只更新命中的桶，等于上界时归入当前桶。读取方负责累加。
         auto& bucket = buckets_[index];
         bucket.store(bucket.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-        sumNs_.store(sumNs_.load(std::memory_order_relaxed) + ns, std::memory_order_relaxed);
+        //并行连接的耗时会叠加，整数纳秒总和可能回绕。单写者保留本次舍入误差。
+        const double previous = sumNs_.load(std::memory_order_relaxed);
+        const double increment = static_cast<double>(ns) - roundingError_;
+        const double total = previous + increment;
+        roundingError_ = (total - previous) - increment;
+        sumNs_.store(total, std::memory_order_relaxed);
     }
 
     Snapshot snapshot() const noexcept {
@@ -92,7 +97,8 @@ public:
 
 private:
     std::array<std::atomic<std::uint64_t>, finiteBuckets + 1> buckets_;
-    std::atomic<std::uint64_t> sumNs_{0};
+    std::atomic<double> sumNs_{0.0};
+    double roundingError_ = 0.0; //只由所属Worker访问，快照只读原子累计值。
 };
 
 }

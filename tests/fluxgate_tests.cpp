@@ -10,6 +10,7 @@
 #include <memory>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <sys/epoll.h>
@@ -206,10 +207,26 @@ void testLatencyHistogram() {
     for (std::size_t i = 0; i < bounds.size(); ++i) {
         require(snapshot.cumulative[i] == 2 * (i + 1), "incorrect inclusive histogram boundary");
     }
-    require(snapshot.cumulative.back() == 2 * bounds.size() + 1 && snapshot.sumNs == sum,
+    require(snapshot.cumulative.back() == 2 * bounds.size() + 1 && snapshot.sumNs == static_cast<double>(sum),
             "overflow samples or total time lost");
     require(metrics.forwardingCounters(1).queueWait.snapshot().cumulative.back() == 0,
             "worker latency counters must be independent");
+
+    //先跨分片越过uint64纳秒上限，再单独让一个分片越界。
+    fluxgate::Metrics large(2, 1);
+    const std::chrono::nanoseconds duration(5000000000000000000LL);
+    for (std::size_t i = 0; i < 2; ++i) {
+        large.forwardingCounters(i).queueWait.observe(duration);
+        large.forwardingCounters(i).queueWait.observe(duration);
+    }
+    std::ostringstream report;
+    large.writePrometheus(report);
+    require(report.str().find("fluxgate_queue_wait_seconds_sum 20000000000\n") != std::string::npos,
+            "aggregated duration wrapped");
+    auto& single = large.forwardingCounters(0).queueWait;
+    single.observe(duration);
+    single.observe(duration);
+    require(single.snapshot().sumNs == 2e19, "worker duration wrapped");
 }
 
 void testWorkerAdmissionOwnership() {
