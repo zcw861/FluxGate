@@ -24,6 +24,7 @@
 #include "fluxgate/Net.h"
 #include "fluxgate/ProxySession.h"
 #include "fluxgate/SpscQueue.h"
+#include "fluxgate/TokenBucket.h"
 #include "fluxgate/Worker.h"
 
 namespace {
@@ -167,6 +168,18 @@ void testConnectionBudgetOwnership() {
     require(second.permit && !client.permit && budget.inUse() == 1, "move assignment leaked or duplicated a permit");
     second = fluxgate::ClientConnection();
     require(budget.inUse() == 0 && budget.tryAcquire(), "released permit was not reusable");
+}
+
+void testTokenBucket() {
+    using namespace std::chrono;
+    fluxgate::TokenBucket bucket(4, 2);
+    const auto start = steady_clock::time_point{};
+    require(bucket.take(start) && bucket.take(start) && !bucket.take(start), "incorrect initial burst");
+    require(!bucket.take(start + milliseconds(249)) && bucket.take(start + milliseconds(250)),
+            "fractional refill lost");
+    fluxgate::TokenBucket fast(1000000, 1);
+    require(fast.take(start) && fast.take(start + hours(48)) && !fast.take(start + hours(48)),
+            "idle refill exceeded capacity");
 }
 
 void testLatencySampling() {
@@ -573,6 +586,7 @@ int main() {
         testConcurrentQueue();
         testConnectionBudgetOwnership();
         testLatencyHistogram();
+        testTokenBucket();
         testLatencySampling();
         testWorkerAdmissionOwnership();
         testTcpSocketFlags();

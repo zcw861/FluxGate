@@ -10,7 +10,7 @@ namespace {
 
 constexpr const char* rejectReasons[] = {
     "budget", "pending_queue", "socket_setup", "no_healthy_backend", "connect",
-    "resource_exhaustion", "resource_backoff", "session_setup", "shutdown"
+    "resource_exhaustion", "resource_backoff", "session_setup", "shutdown", "global_rate"
 };
 constexpr const char* closeReasons[] = {
     "end_of_stream", "io_error", "connect_error", "resource_exhaustion", "connect_timeout",
@@ -54,6 +54,9 @@ Metrics::Metrics(std::size_t workers, std::size_t latencySampleInterval)
     for (auto& counter : rejectedByReason_) {
         std::atomic_init(&counter, std::uint64_t{0});
     }
+    for (auto& counter : observedByReason_) {
+        std::atomic_init(&counter, std::uint64_t{0});
+    }
     for (auto& counter : closedByReason_) {
         std::atomic_init(&counter, std::uint64_t{0});
     }
@@ -81,6 +84,16 @@ void Metrics::onClosed(SessionResult reason, bool connecting) {
 void Metrics::onRejected(RejectReason reason) {
     rejectedByReason_[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
 }
+//观察模式下可以命中多项策略，但不增加实际拒绝总数。
+bool Metrics::rejectLimit(RejectReason reason, bool observeOnly) {
+    if (observeOnly) {
+        observedByReason_[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    onRejected(reason);
+    return true;
+}
+
 void Metrics::onConnectFailure() { connectFailures_.fetch_add(1, std::memory_order_relaxed); }
 void Metrics::onConnectRetry() { connectRetries_.fetch_add(1, std::memory_order_relaxed); }
 void Metrics::onConnectRetrySuccess() { connectRetrySuccesses_.fetch_add(1, std::memory_order_relaxed); }
@@ -128,6 +141,9 @@ std::string Metrics::snapshot() const {
     for (std::size_t index = 0; index < closedByReason_.size(); ++index) {
         stream << " closed_" << closeReasons[index] << '=' << closedByReason_[index].load(std::memory_order_relaxed);
     }
+    for (std::size_t i = static_cast<std::size_t>(RejectReason::GlobalRate); i < observedByReason_.size(); ++i) {
+        stream << " observed_" << rejectReasons[i] << '=' << observedByReason_[i].load(std::memory_order_relaxed);
+    }
     return stream.str();
 }
 
@@ -160,6 +176,11 @@ void Metrics::writePrometheus(std::ostream& stream) const {
     for (std::size_t index = 0; index < rejectedByReason_.size(); ++index) {
         stream << "fluxgate_connections_rejected_total{reason=\"" << rejectReasons[index] << "\"} "
                << rejectedByReason_[index].load(std::memory_order_relaxed) << '\n';
+    }
+    stream << "# TYPE fluxgate_admission_observed_total counter\n";
+    for (std::size_t i = static_cast<std::size_t>(RejectReason::GlobalRate); i < observedByReason_.size(); ++i) {
+        stream << "fluxgate_admission_observed_total{reason=\"" << rejectReasons[i] << "\"} "
+               << observedByReason_[i].load(std::memory_order_relaxed) << '\n';
     }
     stream << "# TYPE fluxgate_session_closures_total counter\n";
     for (std::size_t index = 0; index < closedByReason_.size(); ++index) {

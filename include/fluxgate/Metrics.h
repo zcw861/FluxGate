@@ -22,6 +22,7 @@ enum class RejectReason {
     ResourceBackoff,
     SessionSetup,
     Shutdown,
+    GlobalRate,
     Count
 };
 
@@ -68,6 +69,7 @@ public:
     void onConnected();                         //会话从非阻塞建连转入转发。
     void onClosed(SessionResult reason, bool connecting);
     void onRejected(RejectReason reason);       //记录每条拒绝连接的唯一原因。
+    bool rejectLimit(RejectReason reason, bool observeOnly);
     void onConnectFailure();                    //业务连接后端失败或超时。
     void onConnectRetry();
     void onConnectRetrySuccess();
@@ -90,6 +92,7 @@ private:
     std::atomic<std::uint64_t> active_;
     std::atomic<std::uint64_t> connecting_;
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(RejectReason::Count)> rejectedByReason_;
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(RejectReason::Count)> observedByReason_;
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(SessionResult::Count)> closedByReason_;
     std::atomic<std::uint64_t> connectFailures_;
     std::atomic<std::uint64_t> connectRetries_{0};

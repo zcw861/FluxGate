@@ -727,6 +727,33 @@ def test_listener_configuration(binary):
         assert startup.returncode != 0 and "management_port conflicts with the data listener" in startup.stdout
 
 
+def limit_count(admin, reason, observed=False):
+    status, _, body = management_get(admin, "/metrics")
+    assert status == 200
+    metric = "admission_observed" if observed else "connections_rejected"
+    key = f'fluxgate_{metric}_total{{reason="{reason}"}}'
+    return int(dict(line.rsplit(" ", 1) for line in body.splitlines() if not line.startswith("#"))[key])
+
+
+def test_global_rate(binary):
+    for observe in (0, 1):
+        admin = management_port()
+        with gateway(binary, admission_rate=1, admission_burst=1, admission_observe_only=observe,
+                     management_port=admin) as (_, backend, port, _):
+            with connection(backend, port) as (client, upstream):
+                with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as extra:
+                    if observe:
+                        with backend.accept()[0] as second:
+                            second.sendall(b"x")
+                            assert extra.recv(1) == b"x"
+                    else:
+                        assert extra.recv(1) == b""
+                upstream.sendall(b"s")
+                assert client.recv(1) == b"s"
+                assert limit_count(admin, "global_rate") == 1 - observe
+                assert limit_count(admin, "global_rate", True) == observe
+
+
 def test_latency_metrics(binary):
     admin = management_port()
     with gateway(binary, workers=2, management_port=admin, latency_sample_interval=1) as (_, backend, port, _):
@@ -1007,6 +1034,7 @@ if __name__ == "__main__":
                  test_idle_timeout, test_parallel_health_probe,
                  test_health_probe_budget_and_rotation, test_stop_with_pending_probe,
                  test_graceful_shutdown, test_shutdown_deadline, test_listener_configuration, test_management,
+                 test_global_rate,
                  test_latency_metrics,
                  test_management_backend_unavailable, test_management_waits_for_first_probe, test_backend_drain_reload):
         test(sys.argv[1])

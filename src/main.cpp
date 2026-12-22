@@ -31,6 +31,7 @@
 #include "fluxgate/ManagementServer.h"
 #include "fluxgate/Metrics.h"
 #include "fluxgate/Net.h"
+#include "fluxgate/TokenBucket.h"
 #include "fluxgate/UniqueFd.h"
 #include "fluxgate/Worker.h"
 
@@ -447,6 +448,7 @@ int main(int argc, char* argv[]) {
         constexpr std::size_t acceptedPerPoll = 64;
         ClientDispatcher dispatcher(workers, acceptedPerPoll);
         fluxgate::LatencySampler admissionSamples(config.latencySampleInterval);
+        fluxgate::TokenBucket globalRate(config.admissionRate, config.admissionBurst);
         BackendConfigReload reload(options.configPath, config, backendPool);
 
         for (;;) {
@@ -510,6 +512,11 @@ int main(int argc, char* argv[]) {
                 }
 
                 metrics.onAccepted();
+                //在分配额度和格式化地址前限制接入尝试。关闭时跳过读钟。
+                if (config.admissionRate && !globalRate.take(std::chrono::steady_clock::now()) &&
+                    metrics.rejectLimit(fluxgate::RejectReason::GlobalRate, config.admissionObserveOnly)) {
+                    continue;
+                }
                 auto permit = budget.tryAcquire();
                 if (!permit) {
                     metrics.onRejected(fluxgate::RejectReason::ConnectionBudget);

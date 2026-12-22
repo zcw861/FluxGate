@@ -106,6 +106,12 @@ void assignServerValue(AppConfig& config, const std::string& key, const std::str
         config.shutdownTimeoutMs = static_cast<int>(parseLong(value, key, 0, 60000));
     } else if (key == "stats_interval_seconds") {
         config.statsIntervalSeconds = static_cast<int>(parseLong(value, key, 0, 3600));
+    } else if (key == "admission_rate") {
+        config.admissionRate = static_cast<std::size_t>(parseLong(value, key, 0, 1000000));
+    } else if (key == "admission_burst") {
+        config.admissionBurst = static_cast<std::size_t>(parseLong(value, key, 0, 1000000));
+    } else if (key == "admission_observe_only") {
+        config.admissionObserveOnly = parseLong(value, key, 0, 1) == 1;
     } else if (key == "latency_sample_interval") {
         config.latencySampleInterval = static_cast<std::size_t>(parseLong(value, key, 0, 1000000));
     } else if (key == "log_level") {
@@ -153,6 +159,9 @@ AppConfig::AppConfig()
       idleTimeoutSeconds(60),
       shutdownTimeoutMs(5000),
       statsIntervalSeconds(10),
+      admissionRate(0),
+      admissionBurst(0),
+      admissionObserveOnly(false),
       latencySampleInterval(0),
       healthCheckIntervalMs(3000),
       healthCheckTimeoutMs(800),
@@ -270,6 +279,9 @@ AppConfig parseConfig(std::istream& input) {
     }
     finishBackend();
 
+    if (config.admissionRate == 0 && config.admissionBurst != 0) {
+        throw std::runtime_error("admission_burst requires admission_rate");
+    }
     if (config.backends.empty()) {
         throw std::runtime_error("at least one backend is required");
     }
@@ -293,6 +305,7 @@ bool sameStartupSettings(const AppConfig& first, const AppConfig& second) {
                     first.deferAcceptSeconds,
                     first.maxConnections, first.pendingPerWorker, first.maxEvents, first.bufferSize,
                     first.connectTimeoutMs, first.connectRetry, first.idleTimeoutSeconds, first.shutdownTimeoutMs,
+                    first.admissionRate, first.admissionBurst, first.admissionObserveOnly,
                     first.statsIntervalSeconds, first.latencySampleInterval,
                     first.healthCheckIntervalMs, first.healthCheckTimeoutMs,
                     first.healthCheckMaxInFlight, first.healthCheckFailureThreshold,
@@ -301,6 +314,7 @@ bool sameStartupSettings(const AppConfig& first, const AppConfig& second) {
                     second.deferAcceptSeconds,
                     second.maxConnections, second.pendingPerWorker, second.maxEvents, second.bufferSize,
                     second.connectTimeoutMs, second.connectRetry, second.idleTimeoutSeconds, second.shutdownTimeoutMs,
+                    second.admissionRate, second.admissionBurst, second.admissionObserveOnly,
                     second.statsIntervalSeconds, second.latencySampleInterval,
                     second.healthCheckIntervalMs, second.healthCheckTimeoutMs,
                     second.healthCheckMaxInFlight, second.healthCheckFailureThreshold,
