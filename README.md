@@ -63,6 +63,25 @@ curl -fsS http://127.0.0.1:9090/metrics | grep '^fluxgate_first_response_seconds
 - **停机排空**　收到 `SIGTERM` 或 `SIGINT` 后停止接入，默认最多等待 5 秒排空已有会话和已入队的连接。
 - **延迟观测**　`latency_sample_interval` 设为 `0` 关闭采样，`1` 全量采样，`64` 表示每 64 次随机抽取一次。调整采样间隔或管理端口后需重启。启用后可从 `/metrics` 查看派发等待、首次选路、上游建连、首次写回、各 Worker 的循环耗时和队列深度。[指标定义与 PromQL 示例](docs/性能优化详录.md#prometheus导出与读取)
 
+## 接入与过载保护
+
+[默认配置](config/fluxgate.conf)关闭新增限额，重复告警默认按 Worker 和故障类型汇总。以下参数均在 `[server]` 中设置，更改后需重启。
+
+| 参数 | 默认值 | 作用 |
+| --- | --- | --- |
+| `admission_rate`、`admission_burst` | 0、0 | 全局每秒新连接数与突发容量。速率为 0 时关闭，启用后突发量为 0 表示取每秒速率。 |
+| `source_rate`、`source_burst` | 0、0 | 每个直连 IP 的速率与突发容量，规则同全局。 |
+| `source_max_connections` | 0 | 每个直连 IP 在排队、建连和转发中的连接总数上限。 |
+| `source_table_capacity`、`source_idle_seconds` | 4096、60 | 来源表的条目数上限和空闲回收时间。启用来源限制后，表满时拒绝无法登记的新来源。 |
+| `max_connecting` | 0 | 所有 Worker 共享的上游在途建连上限。健康探测单独计数。 |
+| `queue_timeout_ms` | 0 | Worker 接管时检查排队时长，达到上限则在选路前关闭连接。 |
+| `admission_observe_only` | 0 | 设为 1 时仅记录新增策略的超限，原有全局连接额度、队列容量和资源退避仍生效。 |
+| `warning_interval_ms` | 1000 | 无可用后端和建连失败的重复告警汇总间隔，设为 0 逐条输出。 |
+
+**建议先观察再执行。** 先设定目标限额并打开 `admission_observe_only = 1`，开启本机管理端口后从 `/metrics` 查看 `fluxgate_admission_observed_total`。同一连接可以命中多项规则。确认共享出口的影响后，将观察开关改回 0 并重启。实际拒绝按原因计入 `fluxgate_connections_rejected_total`，每条连接只计一次。
+
+来源取 TCP 对端地址。NAT 或前置代理可能使多个用户共用一个额度。限额检查在 `accept4` 成功后执行，无法限制内核握手流量。[各项规则与回退步骤](docs/性能优化详录.md#接入与过载保护) · [过载恢复与开销实测](docs/性能优化详录.md#过载与恢复实测)
+
 ## 短连接性能
 
 启动时预扩容文件描述符表的收益集中在**冷启动突发接入**。下表对比 `0cd35db` 和 `471501a`。测试在 Ryzen 5 9600X、WSL 2、Ubuntu 24.04、GCC 13.3 Release 下进行，两个本机 NGINX 进程作为后端，各返回 39 字节正文。每轮 256 并发、12,000 次 HTTP 短连接请求，预热组先在同一进程完成等量请求。
