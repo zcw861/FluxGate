@@ -881,6 +881,38 @@ def test_warning_recovery(binary):
         assert "reason=no_healthy_backend state=stopped total=2 suppressed=1" in log.read_text(encoding="utf-8")
 
 
+def test_admission_settings(binary):
+    invalid = ("admission_rate=-1", "admission_burst=2", "admission_observe_only=2",
+               "source_burst=1", "source_rate=1\nsource_burst=3\nsource_idle_seconds=2",
+               "source_max_connections=1000001", "source_table_capacity=0", "source_idle_seconds=0",
+               "max_connecting=-1", "queue_timeout_ms=60001", "warning_interval_ms=-1")
+    with tempfile.TemporaryDirectory(prefix="fluxgate-limits-") as directory:
+        config = Path(directory, "gateway.conf")
+        for settings in invalid:
+            config.write_text(f"[server]\n{settings}\n[backend node]\nhost={ADDRESS}\nport=9001\n", encoding="utf-8")
+            check = subprocess.run([binary, "--check", "-c", str(config)], timeout=IO_TIMEOUT,
+                                   text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            assert check.returncode != 0 and settings.split("=")[0] in check.stdout, (settings, check.stdout)
+
+    admin = management_port()
+    with gateway(binary, source_max_connections=1, management_port=admin) as (process, backend, port, log):
+        with connection(backend, port) as (client, upstream):
+            # 同时变更启动参数和后端，不能部分应用，也不能清空已占用的来源额度。
+            config = log.with_name("gateway.conf")
+            updated = config.read_text(encoding="utf-8").replace("source_max_connections = 1",
+                                                                "source_max_connections = 2")
+            config.write_text(updated + "draining=true\n", encoding="utf-8")
+            process.send_signal(signal.SIGHUP)
+            wait_until(lambda: "reload cannot change server" in log.read_text(encoding="utf-8"),
+                       "admission settings changed on reload")
+            assert "fluxgate_routing_generation 1" in management_get(admin, "/metrics")[2]
+            with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as extra:
+                assert extra.recv(1) == b""
+            assert limit_count(admin, "source_limit") == 1
+            upstream.sendall(b"s")
+            assert client.recv(1) == b"s"
+
+
 def test_latency_metrics(binary):
     admin = management_port()
     with gateway(binary, workers=2, management_port=admin, latency_sample_interval=1) as (_, backend, port, _):
@@ -1167,6 +1199,7 @@ if __name__ == "__main__":
                  test_source_observation,
                  test_connecting_limit,
                  test_warning_recovery,
+                 test_admission_settings,
                  test_latency_metrics,
                  test_management_backend_unavailable, test_management_waits_for_first_probe, test_backend_drain_reload):
         test(sys.argv[1])
