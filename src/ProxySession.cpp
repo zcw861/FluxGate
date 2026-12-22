@@ -31,9 +31,11 @@ ProxySession::ProxySession(std::uint64_t id,
                            BackendLease backend,
                            std::size_t bufferSize,
                            std::chrono::steady_clock::time_point startedAt,
-                           bool retried)
+                           bool retried,
+                           ConnectionBudget::Permit connectingPermit)
     : id_(id),
       client_(std::move(client)),
+      connectingPermit_(std::move(connectingPermit)),
       upstreamFd_(std::move(upstreamFd)),
       upstreamConnecting_(upstreamConnecting),
       retried_(retried),
@@ -67,6 +69,7 @@ void ProxySession::replaceConnectingUpstream(UniqueFd fd, bool connecting, Backe
 
 //切换上游也沿用首个建连起点。只对最终成功计一次，复用更新空闲期限时读取的时间。
 void ProxySession::onConnected(LatencyHistogram& latency) {
+    connectingPermit_.reset();
     backend_->recordConnectSuccess();
     touch();
     if (client_.sampled()) {

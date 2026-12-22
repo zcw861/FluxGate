@@ -380,7 +380,8 @@ def test_connect_retry(binary):
         spare.settimeout(IO_TIMEOUT)
         admin = management_port()
         with gateway(binary, backend_listening=False, extra_backends=(("spare", spare.getsockname()[1]),),
-                     workers=1, management_port=admin, connect_retry=1, latency_sample_interval=1) as (_, primary, port, _):
+                     workers=1, management_port=admin, connect_retry=1, max_connecting=1,
+                     latency_sample_interval=1) as (_, primary, port, _):
             probe, _ = spare.accept()
             with probe:
                 probe.settimeout(IO_TIMEOUT)
@@ -798,6 +799,27 @@ def test_source_limit(binary):
                 assert client.recv(1) == b"r"
 
 
+def test_connecting_limit(binary):
+    for observe in (0, 1):
+        admin = management_port()
+        with gateway(binary, backend_backlog=0, connect_timeout_ms=400, max_connecting=1,
+                     admission_observe_only=observe, management_port=admin) as (_, backend, port, _):
+            with socket.create_connection(backend.getsockname(), timeout=IO_TIMEOUT):
+                with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as slow:
+                    wait_until(lambda: 'fluxgate_sessions{state="connecting"} 1' in management_get(admin, "/metrics")[2],
+                               "slow connect did not start")
+                    with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as extra:
+                        wait_until(lambda: limit_count(admin, "connecting_limit", observe) == 1,
+                                   "in-flight limit not counted")
+                        assert extra.recv(1) == b""
+                        assert slow.recv(1) == b""
+            backend.accept()[0].close()
+            with connection(backend, port) as (client, upstream):
+                upstream.sendall(b"r")
+                assert client.recv(1) == b"r"
+            assert limit_count(admin, "connecting_limit") == 1 - observe
+
+
 def test_latency_metrics(binary):
     admin = management_port()
     with gateway(binary, workers=2, management_port=admin, latency_sample_interval=1) as (_, backend, port, _):
@@ -1081,6 +1103,7 @@ if __name__ == "__main__":
                  test_global_rate,
                  test_source_rate,
                  test_source_limit,
+                 test_connecting_limit,
                  test_latency_metrics,
                  test_management_backend_unavailable, test_management_waits_for_first_probe, test_backend_drain_reload):
         test(sys.argv[1])

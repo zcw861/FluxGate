@@ -61,7 +61,8 @@ public:
                  BackendLease backend,
                  std::size_t bufferSize,
                  std::chrono::steady_clock::time_point startedAt = std::chrono::steady_clock::now(),
-                 bool retried = false);
+                 bool retried = false,
+                 ConnectionBudget::Permit connectingPermit = {});
     ~ProxySession();
 
     std::uint64_t id() const { return id_; }
@@ -112,6 +113,7 @@ private:
 
     std::uint64_t id_;                 //Worker 内唯一会话编号，用于日志和映射索引。
     ClientConnection client_;          //析构时在后端 fd 回收之后归还全局额度。
+    ConnectionBudget::Permit connectingPermit_; //异步成功即归还，失败时先关闭上游再归还。
     UniqueFd upstreamFd_;              //选中后端的连接，析构时自动关闭。
     bool upstreamConnecting_;          //后端 connect 是否仍处于 EINPROGRESS 阶段。
     bool retried_;                     //同一会话至多切换一次后端。

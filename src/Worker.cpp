@@ -26,13 +26,14 @@ std::runtime_error epollError(const std::string& action) {
 
 //每个Worker 创建独立epoll和eventfd，避免多个线程并发操作同一个事件循环。
 Worker::Worker(std::size_t index, const AppConfig& config, BackendPool& backendPool, Metrics& metrics,
-               AdmissionBackoff& backoff)
+               AdmissionBackoff& backoff, ConnectionBudget& connectingBudget)
     : index_(index),
       config_(config),
       backendPool_(backendPool),
       metrics_(metrics),
       forwardingCounters_(metrics.forwardingCounters(index)),
       backoff_(backoff),
+      connectingBudget_(connectingBudget),
       epollFd_(::epoll_create1(EPOLL_CLOEXEC)),
       wakeFd_(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)),
       running_(false),
@@ -265,6 +266,17 @@ void Worker::createSession(ClientConnection client) {
         return;
     }
 
+    //在创建上游Socket前占位，首次尝试和可能的切换共享这份额度。
+    ConnectionBudget::Permit connectingPermit;
+    if (config_.maxConnecting) {
+        bool exceeded = false;
+        connectingPermit = config_.admissionObserveOnly ? connectingBudget_.acquireObserved(exceeded)
+                                                       : connectingBudget_.tryAcquire();
+        if ((!connectingPermit || exceeded) &&
+            metrics_.rejectLimit(RejectReason::ConnectingLimit, config_.admissionObserveOnly)) {
+            return;
+        }
+    }
     const auto startedAt = Clock::now();
     auto attempt = openUpstream(*backend);
     bool retried = false;
@@ -284,8 +296,11 @@ void Worker::createSession(ClientConnection client) {
     }
 
     //同步建连成功不会收到建连完成事件，须在会话构造前单独记录。
-    if (!attempt.connecting && client.sampled()) {
-        forwardingCounters_.upstreamConnect.observe(Clock::now() - startedAt);
+    if (!attempt.connecting) {
+        connectingPermit.reset();
+        if (client.sampled()) {
+            forwardingCounters_.upstreamConnect.observe(Clock::now() - startedAt);
+        }
     }
 
     //将最低位留给端点标记，并保留零作为 eventfd 的事件键。
@@ -295,7 +310,7 @@ void Worker::createSession(ClientConnection client) {
     try {
         std::unique_ptr<ProxySession> session(new ProxySession(
             sessionId, std::move(client), std::move(attempt.fd), attempt.connecting,
-            std::move(backend), config_.bufferSize, startedAt, retried));
+            std::move(backend), config_.bufferSize, startedAt, retried, std::move(connectingPermit)));
         const auto inserted = sessions_.emplace(sessionId, RegisteredSession{std::move(session), 0, 0});
         if (!inserted.second) {
             throw std::runtime_error("session id still in use");

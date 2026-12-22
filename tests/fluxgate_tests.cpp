@@ -286,7 +286,9 @@ void testWorkerAdmissionOwnership() {
     fluxgate::AdmissionBackoff backoff;
     fluxgate::AppConfig config;
     config.latencySampleInterval = 1;
-    fluxgate::Worker worker(0, config, pool, metrics, backoff);
+    config.maxConnecting = 1;
+    fluxgate::ConnectionBudget dialing(1);
+    fluxgate::Worker worker(0, config, pool, metrics, backoff, dialing);
 
     int pair[2];
     require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) == 0,
@@ -326,6 +328,7 @@ void testWorkerAdmissionOwnership() {
     char request;
     require(::poll(&forwarded, 1, 3000) == 1 && ::recv(upstream.get(), &request, 1, MSG_DONTWAIT) == 1 &&
                 request == 'a', "sampled request not forwarded");
+    require(dialing.unused(), "connected session kept the dialing permit");
     worker.stop();
     worker.join();
     require(::fcntl(acceptedFd, F_GETFD) == -1 && errno == EBADF, "worker left the admitted socket open");

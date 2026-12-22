@@ -12,7 +12,8 @@ constexpr const char* rejectReasons[] = {
     "budget", "pending_queue", "socket_setup", "no_healthy_backend", "connect",
     "resource_exhaustion", "resource_backoff", "session_setup", "shutdown", "global_rate",
     "source_rate", "source_table",
-    "source_limit"
+    "source_limit",
+    "connecting_limit"
 };
 constexpr const char* closeReasons[] = {
     "end_of_stream", "io_error", "connect_error", "resource_exhaustion", "connect_timeout",

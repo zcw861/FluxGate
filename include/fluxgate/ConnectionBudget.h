@@ -22,6 +22,12 @@ public:
 
     explicit ConnectionBudget(std::size_t limit) noexcept : limit_(limit), inUse_(0) {}
 
+    //观察模式也跟踪超额占用。取旧值和加一必须是同一次操作，避免多个Worker同时低估。
+    Permit acquireObserved(bool& exceeded) noexcept {
+        exceeded = inUse_.fetch_add(1, std::memory_order_relaxed) >= limit_;
+        return Permit(this);
+    }
+
     Permit tryAcquire() noexcept {
         auto current = inUse();
         //计数只约束额度。连接所有权由队列的 release/acquire 发布。

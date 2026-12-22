@@ -421,6 +421,7 @@ int main(int argc, char* argv[]) {
                                                                true, config.deferAcceptSeconds));
         fluxgate::Metrics metrics(config.workers, config.latencySampleInterval);
         fluxgate::ConnectionBudget budget(config.maxConnections);
+        fluxgate::ConnectionBudget connectingBudget(config.maxConnecting);
         //表中预算被排队连接和会话引用，销毁顺序必须晚于所有Worker。
         const bool trackSources = config.sourceRate || config.sourceMaxConnections;
         fluxgate::SourceTable sources(config.sourceTableCapacity, std::chrono::seconds(config.sourceIdleSeconds),
@@ -432,7 +433,7 @@ int main(int argc, char* argv[]) {
         workers.reserve(config.workers);
         for (std::size_t i = 0; i < config.workers; ++i) {
             workers.push_back(std::unique_ptr<fluxgate::Worker>(
-                new fluxgate::Worker(i, config, backendPool, metrics, backoff)));
+                new fluxgate::Worker(i, config, backendPool, metrics, backoff, connectingBudget)));
             workers.back()->start();
         }
         healthChecker.start();
