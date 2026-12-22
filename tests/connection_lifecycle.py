@@ -799,11 +799,34 @@ def test_source_limit(binary):
                 assert client.recv(1) == b"r"
 
 
+def test_source_observation(binary):
+    admin = management_port()
+    with gateway(binary, source_max_connections=1, admission_observe_only=1,
+                 management_port=admin) as (_, backend, port, _):
+        with ExitStack() as held:
+            with connection(backend, port):
+                client, upstream = held.enter_context(connection(backend, port))
+                assert limit_count(admin, "source_limit", True) == 1
+            # 先关闭额度内的连接，超额但放行的连接仍应占用来源额度。
+            wait_until(lambda: "fluxgate_connections_in_use 1" in management_get(admin, "/metrics")[2],
+                       "first client was not released")
+            with connection(backend, port):
+                assert limit_count(admin, "source_limit", True) == 2
+                assert limit_count(admin, "source_limit") == 0
+            upstream.sendall(b"s")
+            assert client.recv(1) == b"s"
+
+
 def test_connecting_limit(binary):
     for observe in (0, 1):
         admin = management_port()
         with gateway(binary, backend_backlog=0, connect_timeout_ms=400, max_connecting=1,
                      admission_observe_only=observe, management_port=admin) as (_, backend, port, _):
+            # 双Worker每批16条。让慢建连和超额请求分属第16和第17条派发。
+            for _ in range(15):
+                with connection(backend, port) as (client, upstream):
+                    upstream.sendall(b"p")
+                    assert client.recv(1) == b"p"
             with socket.create_connection(backend.getsockname(), timeout=IO_TIMEOUT):
                 with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as slow:
                     wait_until(lambda: 'fluxgate_sessions{state="connecting"} 1' in management_get(admin, "/metrics")[2],
@@ -1141,6 +1164,7 @@ if __name__ == "__main__":
                  test_global_rate,
                  test_source_rate,
                  test_source_limit,
+                 test_source_observation,
                  test_connecting_limit,
                  test_warning_recovery,
                  test_latency_metrics,
