@@ -973,6 +973,28 @@ def test_tiered_buffer(binary):
         assert memory_metrics(admin)["fluxgate_buffer_allocations_total"] > 2
 
 
+def test_buffer_shrink(binary):
+    admin = management_port()
+    with gateway(binary, management_port=admin, buffer_initial_size=4096, buffer_size=65536) as (_, backend, port, _):
+        with connection(backend, port) as (client, upstream):
+            frame = bytes(range(256)) * 256
+            client.sendall(frame)
+            # 带超时的套接字可能只返回部分数据，按完整帧长度循环核对。
+            received = bytearray()
+            while len(received) < len(frame):
+                chunk = upstream.recv(len(frame) - len(received))
+                assert chunk, "early EOF before the large frame was complete"
+                received.extend(chunk)
+            assert received == frame
+            assert memory_metrics(admin)["fluxgate_buffer_bytes"] > 8192
+            for i in range(8):
+                client.sendall(bytes([i]))
+                assert upstream.recv(1) == bytes([i])
+            wait_until(lambda: memory_metrics(admin)["fluxgate_buffer_bytes"] == 8192, "large buffer retained")
+            transfer_and_half_close(client, upstream, b"tail")
+            transfer_and_half_close(upstream, client, b"reply")
+
+
 def test_latency_metrics(binary):
     admin = management_port()
     with gateway(binary, workers=2, management_port=admin, latency_sample_interval=1) as (_, backend, port, _):
@@ -1263,6 +1285,7 @@ if __name__ == "__main__":
                  test_memory_metrics,
                  test_session_pool,
                  test_tiered_buffer,
+                 test_buffer_shrink,
                  test_latency_metrics,
                  test_management_backend_unavailable, test_management_waits_for_first_probe, test_backend_drain_reload):
         test(sys.argv[1])

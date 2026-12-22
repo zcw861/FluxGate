@@ -20,7 +20,8 @@ namespace fluxgate {
 class ByteBuffer {
 public:
     explicit ByteBuffer(std::size_t limit, MemoryCounters* counters = nullptr, std::size_t initial = 0)
-        : limit_(limit), capacity_(initial ? std::min(initial, limit) : limit), storage_(new char[capacity_]),
+        : limit_(limit), initial_(initial ? std::min(initial, limit) : limit), capacity_(initial_),
+          storage_(new char[capacity_]),
           readIndex_(0), writeIndex_(0), counters_(counters) {
         if (counters_) {
             counters_->allocated(capacity_);
@@ -49,7 +50,12 @@ public:
     char* writeData() { return storage_.get() + writeIndex_; }
 
     /** @brief recv() 成功后推进写游标。调用者必须保证 bytes 不超过 writableBytes()。 */
-    void hasWritten(std::size_t bytes) { writeIndex_ += bytes; }
+    void hasWritten(std::size_t bytes) {
+        writeIndex_ += bytes;
+        if (writeIndex_ > initial_) {
+            smallDrains_ = 0;
+        }
+    }
 
     /**
      * @brief send() 成功后丢弃已经发送的数据。
@@ -58,8 +64,14 @@ public:
     void consume(std::size_t bytes) {
         readIndex_ += bytes;
         if (readIndex_ == writeIndex_) {
+            //持续大包之间的短暂停顿不降档。只有连续小批量排空才值得回收。
+            const bool shrink = capacity_ > initial_ && writeIndex_ <= initial_ && ++smallDrains_ == 8;
             readIndex_ = 0;
             writeIndex_ = 0;
+            if (shrink) {
+                smallDrains_ = 0;
+                resizeStorage(initial_);
+            }
         }
     }
 
@@ -79,30 +91,35 @@ public:
         } else if (capacity_ < limit_) {
             //只有两个游标分别位于头尾时才升档。非标准上限同样严格截断。
             const std::size_t next = capacity_ < 16384 ? 16384 : (capacity_ < 65536 ? 65536 : limit_);
-            grow(std::min(limit_, next));
+            resizeStorage(std::min(limit_, next));
         }
     }
 
 private:
-    void grow(std::size_t target) noexcept {
-        std::unique_ptr<char[]> expanded(new (std::nothrow) char[target]);
-        if (!expanded) {
+    //只在整块写满或已排空时调用，此时readIndex_为零。
+    void resizeStorage(std::size_t target) noexcept {
+        std::unique_ptr<char[]> replacement(new (std::nothrow) char[target]);
+        if (!replacement) {
             return;
         }
-        std::memcpy(expanded.get(), storage_.get(), writeIndex_);
-        storage_ = std::move(expanded);
+        if (writeIndex_) {
+            std::memcpy(replacement.get(), storage_.get(), writeIndex_);
+        }
+        storage_ = std::move(replacement);
         if (counters_) {
-            counters_->allocated(target - capacity_);
+            counters_->allocated(target, capacity_);
         }
         capacity_ = target;
     }
 
     const std::size_t limit_;
+    const std::size_t initial_;
     std::size_t capacity_;
     std::unique_ptr<char[]> storage_; //只读取recv已写入的有效区间。
     std::size_t readIndex_;     //第一个未发送字节的位置。
     std::size_t writeIndex_;    //下一个可写字节的位置。
     MemoryCounters* counters_;  //所属Worker的统计分片，寿命覆盖全部会话。
+    unsigned smallDrains_ = 0;
 };
 
 }

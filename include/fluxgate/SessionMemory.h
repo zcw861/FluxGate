@@ -20,9 +20,9 @@ struct MemoryCounters {
         value.store(value.load(std::memory_order_relaxed) + amount, std::memory_order_relaxed);
     }
 
-    void allocated(std::size_t capacity) noexcept {
+    void allocated(std::size_t capacity, std::size_t previous = 0) noexcept {
         add(bufferAllocations);
-        add(bufferBytes, capacity);
+        bufferBytes.store(bufferBytes.load(std::memory_order_relaxed) - previous + capacity, std::memory_order_relaxed);
     }
 
     void released(std::size_t capacity) noexcept {

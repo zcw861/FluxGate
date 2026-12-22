@@ -505,6 +505,29 @@ void testBufferTiers() {
     require(custom.writableBytes() == 4097, "non-standard limit exceeded");
 }
 
+void testBufferShrink() {
+    fluxgate::MemoryCounters counters;
+    fluxgate::ByteBuffer buffer(65536, &counters, 4096);
+    std::memset(buffer.writeData(), 'a', 4096);
+    buffer.hasWritten(4096);
+    buffer.makeWritable();
+    const auto drain = [&](std::size_t size) {
+        std::memset(buffer.writeData(), 'b', size);
+        buffer.hasWritten(size);
+        buffer.consume(buffer.readableBytes());
+    };
+    for (int round = 0; round < 2; ++round) {
+        drain(4097);
+        for (int i = 0; i < 7; ++i) {
+            drain(1);
+        }
+        require(buffer.writableBytes() == 16384, "premature shrink");
+    }
+    drain(1);
+    require(buffer.empty() && buffer.writableBytes() == 4096 && counters.bufferBytes == 4096 &&
+                counters.bufferAllocations == 3, "empty buffer did not shrink");
+}
+
 void testImmediateRelay() {
     int pair[2];
     constexpr int flags = SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC;
@@ -716,6 +739,7 @@ int main() {
         testTcpSocketFlags();
         testByteBufferCompaction();
         testBufferTiers();
+        testBufferShrink();
         testImmediateRelay();
         testWeightedLeastConnections();
         testUnhealthyBackendIsSkipped();
