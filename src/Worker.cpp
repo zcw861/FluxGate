@@ -247,8 +247,16 @@ std::size_t Worker::drainQueue(std::size_t limit) {
 
 //会话构造、索引和 epoll 注册使用同一条异常回收路径。
 void Worker::createSession(ClientConnection client) {
-    if (client.sampled()) {
-        forwardingCounters_.queueWait.observe(Clock::now() - client.dispatchedAt);
+    if (config_.queueTimeoutMs || client.sampled()) {
+        const auto waited = Clock::now() - client.dispatchedAt;
+        if (client.sampled()) {
+            forwardingCounters_.queueWait.observe(waited);
+        }
+        //迟到的连接不再占用后端租约、建连额度和双向缓冲区。
+        if (config_.queueTimeoutMs && waited >= std::chrono::milliseconds(config_.queueTimeoutMs) &&
+            metrics_.rejectLimit(RejectReason::QueueTimeout, config_.admissionObserveOnly)) {
+            return;
+        }
     }
     if (backoff_.active()) {
         metrics_.onRejected(RejectReason::ResourceBackoff);

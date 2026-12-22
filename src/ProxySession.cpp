@@ -252,7 +252,7 @@ bool ProxySession::writeFrom(int fd, ByteBuffer& buffer, ForwardingCounters& for
             //立即转发和EPOLLOUT续写共用此处。仅首次成功写回客户端时结束采样，EAGAIN保留起点。
             if (client_.sampled() && fd == clientFd()) {
                 forwarding.firstResponse.observe(lastActivity_ - client_.dispatchedAt);
-                client_.dispatchedAt = {};
+                client_.latencySampled = false;
             }
             continue;
         }

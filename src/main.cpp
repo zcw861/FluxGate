@@ -559,7 +559,8 @@ int main(int argc, char* argv[]) {
                 }
                 client.address = fluxgate::peerAddress(address);
                 //派发重试仍属于同一次接入，时间戳只在首次投递前获取。
-                if (admissionSamples.next()) {
+                client.latencySampled = admissionSamples.next();
+                if (config.queueTimeoutMs || client.sampled()) {
                     client.dispatchedAt = std::chrono::steady_clock::now();
                 }
                 if (!dispatcher.dispatch(client)) {

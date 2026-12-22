@@ -225,6 +225,7 @@ void testLatencySampling() {
             fluxgate::ClientConnection client;
             const bool selected = sparse.next();
             require(selected == replay.next(), "seeded sampling sequence changed on replay");
+            client.latencySampled = selected;
             if (selected) {
                 client.dispatchedAt = std::chrono::steady_clock::now();
                 ++samples;
@@ -274,6 +275,46 @@ void testLatencyHistogram() {
     require(single.snapshot().sumNs == 2e19, "worker duration wrapped");
 }
 
+void testQueueTimeout() {
+    for (const bool observe : {false, true}) {
+        for (const bool sample : {false, true}) {
+            fluxgate::BackendPool pool({{"test", "127.0.0.1", 9001, 1U}});
+            pool.routing()->backends[0].backend->setHealthy(false);
+            fluxgate::Metrics metrics;
+            fluxgate::ConnectionBudget budget(1), sources(1), dialing(1);
+            fluxgate::AdmissionBackoff backoff;
+            fluxgate::AppConfig config;
+            config.queueTimeoutMs = 10;
+            config.admissionObserveOnly = observe;
+            fluxgate::Worker worker(0, config, pool, metrics, backoff, dialing);
+            int pair[2];
+            require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0, "socketpair failed");
+            fluxgate::ClientConnection client{budget.tryAcquire(), fluxgate::UniqueFd(pair[0]), "expired"};
+            fluxgate::UniqueFd peer(pair[1]);
+            client.sourcePermit = sources.tryAcquire();
+            client.latencySampled = sample;
+            client.dispatchedAt = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+            worker.start();
+            require(worker.tryEnqueue(client), "expired connection did not enter queue");
+            worker.wake();
+            pollfd ready{peer.get(), POLLIN, 0};
+            require(::poll(&ready, 1, 3000) > 0, "queued connection not released");
+            worker.stop();
+            worker.join();
+            const auto snapshot = metrics.snapshot();
+            require(snapshot.find(observe ? "observed_queue_timeout=1" : "rejected_queue_timeout=1")
+                    != std::string::npos, "wrong admission decision");
+            require(snapshot.find(observe ? "rejected_no_healthy_backend=1" : "rejected_no_healthy_backend=0")
+                    != std::string::npos, "unexpected backend lookup");
+            require(budget.unused() && sources.unused() && dialing.unused(), "expired permit leaked");
+            const auto& counters = metrics.forwardingCounters(0);
+            require(counters.queueWait.snapshot().cumulative.back() == (sample ? 1U : 0U) &&
+                    counters.backendSelect.snapshot().cumulative.back() == (sample && observe ? 1U : 0U),
+                    "queue timing contaminated latency samples");
+        }
+    }
+}
+
 void testWorkerAdmissionOwnership() {
     fluxgate::UniqueFd listener(fluxgate::createListenSocket("127.0.0.1", 0, 16));
     sockaddr_in address{};
@@ -296,6 +337,7 @@ void testWorkerAdmissionOwnership() {
     fluxgate::ClientConnection accepted{budget.tryAcquire(), fluxgate::UniqueFd(pair[0]), "test"};
     fluxgate::UniqueFd peer(pair[1]);
     const int acceptedFd = accepted.fd.get();
+    accepted.latencySampled = true;
     accepted.dispatchedAt = std::chrono::steady_clock::now();
     require(!worker.tryEnqueue(accepted), "stopped worker accepted a connection");
     require(accepted.permit && accepted.fd.get() == acceptedFd && ::fcntl(acceptedFd, F_GETFD) >= 0,
@@ -434,6 +476,7 @@ void testImmediateRelay() {
     fluxgate::Metrics metrics(2);
     fluxgate::ConnectionBudget budget(1);
     fluxgate::ClientConnection client{budget.tryAcquire(), std::move(clientFd), "test"};
+    client.latencySampled = true;
     client.dispatchedAt = std::chrono::steady_clock::now();
     fluxgate::ProxySession session(1, std::move(client), std::move(backendFd), false, pool.acquire(), 4096);
     const char payload[] = "immediate relay";
@@ -624,6 +667,7 @@ int main() {
         testSourceTable();
         testTokenBucket();
         testLatencySampling();
+        testQueueTimeout();
         testWorkerAdmissionOwnership();
         testTcpSocketFlags();
         testByteBufferCompaction();

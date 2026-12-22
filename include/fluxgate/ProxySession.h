@@ -22,10 +22,11 @@ struct ClientConnection {
     ConnectionBudget::Permit sourcePermit; //来源表持有预算，令牌与连接一起跨线程移动。
     UniqueFd fd;
     std::string address;
-    //空时间点表示未采样。与fd一起由SPSC队列发布，无需额外原子标志。
+    //排队超时与采样共用起点。只有抽中的连接写直方图，两个字段由SPSC一起发布。
     std::chrono::steady_clock::time_point dispatchedAt{};
+    bool latencySampled = false;
 
-    bool sampled() const noexcept { return dispatchedAt != std::chrono::steady_clock::time_point{}; }
+    bool sampled() const noexcept { return latencySampled; }
 
     ClientConnection() = default;
     ClientConnection(ConnectionBudget::Permit reservation, UniqueFd socket, std::string peer) noexcept
@@ -38,6 +39,7 @@ struct ClientConnection {
         permit = std::move(other.permit);
         address = std::move(other.address);
         dispatchedAt = other.dispatchedAt; //复用槽位时未采样连接也必须覆盖旧时间戳。
+        latencySampled = other.latencySampled;
         return *this;
     }
 };

@@ -27,6 +27,7 @@ enum class RejectReason {
     SourceTable,
     SourceLimit,
     ConnectingLimit,
+    QueueTimeout,
     Count
 };
 
