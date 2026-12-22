@@ -42,6 +42,7 @@ Worker::Worker(std::size_t index, const AppConfig& config, BackendPool& backendP
       draining_(false),
       drainDeadline_(Clock::time_point::max()),
       queue_(std::min(config.pendingPerWorker, config.maxConnections)),
+      sessionPool_(std::min(config.sessionCachePerWorker, config.maxConnections), forwardingCounters_.memory),
       nextSessionId_(1),
       nextSessionDeadline_(Clock::time_point::max()) {
     if (!epollFd_.valid()) {
@@ -335,11 +336,10 @@ void Worker::createSession(ClientConnection client) {
     nextSessionId_ = sessionId == (std::numeric_limits<std::uint64_t>::max() >> 1U) ? 1U : sessionId + 1;
     auto created = sessions_.end();
     try {
-        std::unique_ptr<ProxySession> session(new ProxySession(
+        auto session = sessionPool_.create(
             sessionId, std::move(client), std::move(attempt.fd), attempt.connecting,
             std::move(backend), config_.bufferSize, startedAt, retried, std::move(connectingPermit),
-            &forwardingCounters_.memory));
-        MemoryCounters::add(forwardingCounters_.memory.sessionAllocations);
+            &forwardingCounters_.memory);
         const auto inserted = sessions_.emplace(sessionId, RegisteredSession{std::move(session), 0, 0});
         if (!inserted.second) {
             throw std::runtime_error("session id still in use");

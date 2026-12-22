@@ -178,6 +178,10 @@ void Metrics::writePrometheus(std::ostream& stream) const {
            << '\n'
            << "# TYPE fluxgate_session_allocations_total counter\n"
            << "fluxgate_session_allocations_total " << memoryTotal(&MemoryCounters::sessionAllocations) << '\n'
+           << "# TYPE fluxgate_session_reuses_total counter\n"
+           << "fluxgate_session_reuses_total " << memoryTotal(&MemoryCounters::sessionReuses) << '\n'
+           << "# TYPE fluxgate_session_cached gauge\n"
+           << "fluxgate_session_cached " << memoryTotal(&MemoryCounters::cachedSessions) << '\n'
            << "# TYPE fluxgate_buffer_allocations_total counter\n"
            << "fluxgate_buffer_allocations_total " << memoryTotal(&MemoryCounters::bufferAllocations) << '\n'
            << "# TYPE fluxgate_buffer_bytes gauge\n"

@@ -16,6 +16,7 @@
 #include "fluxgate/Metrics.h"
 #include "fluxgate/NonCopyable.h"
 #include "fluxgate/ProxySession.h"
+#include "fluxgate/SessionPool.h"
 #include "fluxgate/SpscQueue.h"
 #include "fluxgate/UniqueFd.h"
 #include "fluxgate/WarningBatch.h"
@@ -50,7 +51,7 @@ public:
 
 private:
     struct RegisteredSession {
-        std::unique_ptr<ProxySession> session;
+        SessionPool::Handle session;
         //缓存内核中已注册的事件掩码，状态不变时无需再次调用 epoll_ctl。
         std::uint32_t clientInterest;
         std::uint32_t upstreamInterest;
@@ -97,6 +98,7 @@ private:
     Clock::time_point drainDeadline_;   //仅由主线程写一次，随后发布 draining_。
     std::thread thread_;
     SpscQueue<ClientConnection> queue_;
+    SessionPool sessionPool_; //必须先构造，保证sessions_中的删除器始终能归还存储。
     Sessions sessions_; //以会话编号索引，事件不依赖可能复用的 fd 数字。
     std::uint64_t nextSessionId_;        //仅由 Worker 线程访问，无需原子变量。
     Clock::time_point nextSessionDeadline_;

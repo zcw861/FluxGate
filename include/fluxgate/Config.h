@@ -38,6 +38,7 @@ struct AppConfig {
     std::size_t pendingPerWorker;            //单个 Worker 的待接入队列容量。
     std::size_t maxEvents;                   //每个Worker单次epoll_wait最大事件数。
     std::size_t bufferSize;                  //每个转发方向的固定缓冲区容量。
+    std::size_t sessionCachePerWorker;       //每个Worker最多保留的空闲会话存储块数。
     int connectTimeoutMs;                    //业务连接后端的超时时间。
     bool connectRetry;                       //建连失败时是否允许切换到另一个已确认健康的节点。
     int idleTimeoutSeconds;                  //会话无读写活动后的清理时间。

@@ -882,7 +882,7 @@ def test_warning_recovery(binary):
 
 
 def test_admission_settings(binary):
-    invalid = ("admission_rate=-1", "admission_burst=2", "admission_observe_only=2",
+    invalid = ("session_cache_per_worker=4097", "admission_rate=-1", "admission_burst=2", "admission_observe_only=2",
                "source_burst=1", "source_rate=1\nsource_burst=3\nsource_idle_seconds=2",
                "source_max_connections=1000001", "source_table_capacity=0", "source_idle_seconds=0",
                "max_connecting=-1", "queue_timeout_ms=60001", "warning_interval_ms=-1")
@@ -934,6 +934,29 @@ def test_memory_metrics(binary):
             assert snapshot["fluxgate_buffer_bytes"] == 34 * 4096
         wait_until(lambda: memory_metrics(admin)["fluxgate_buffer_bytes"] == 0, "buffer capacity leaked")
         assert memory_metrics(admin)["fluxgate_buffer_allocations_total"] == 34
+
+
+def test_session_pool(binary):
+    admin = management_port()
+    with gateway(binary, workers=1, management_port=admin, session_cache_per_worker=1,
+                 source_max_connections=2, max_connections=2) as (_, backend, port, _):
+        for cycle in range(8):
+            with ExitStack() as stack:
+                peers = [stack.enter_context(connection(backend, port)) for _ in range(2)]
+                for index, (client, upstream) in enumerate(peers):
+                    frame = bytes([cycle, index])
+                    client.sendall(frame)
+                    client.shutdown(socket.SHUT_WR)
+                    assert upstream.recv(2, socket.MSG_WAITALL) == frame and upstream.recv(1) == b""
+                    upstream.sendall(frame[::-1])
+                    upstream.shutdown(socket.SHUT_WR)
+                    assert client.recv(2, socket.MSG_WAITALL) == frame[::-1] and client.recv(1) == b""
+            wait_until(lambda: "fluxgate_connections_in_use 0\n" in management_get(admin, "/metrics")[2],
+                       "session permits not released")
+            counters = memory_metrics(admin)
+            assert counters["fluxgate_session_cached"] == 1 and counters["fluxgate_buffer_bytes"] == 0
+            assert counters["fluxgate_session_reuses_total"] == cycle
+            assert counters["fluxgate_session_allocations_total"] == cycle + 2
 
 
 def test_latency_metrics(binary):
@@ -1224,6 +1247,7 @@ if __name__ == "__main__":
                  test_warning_recovery,
                  test_admission_settings,
                  test_memory_metrics,
+                 test_session_pool,
                  test_latency_metrics,
                  test_management_backend_unavailable, test_management_waits_for_first_probe, test_backend_drain_reload):
         test(sys.argv[1])

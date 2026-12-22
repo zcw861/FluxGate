@@ -11,6 +11,8 @@ namespace fluxgate {
 struct MemoryCounters {
     using Counter = std::atomic<std::uint64_t>;
     Counter sessionAllocations{0};
+    Counter sessionReuses{0};
+    Counter cachedSessions{0};
     Counter bufferAllocations{0};
     Counter bufferBytes{0};
 

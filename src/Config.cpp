@@ -96,6 +96,8 @@ void assignServerValue(AppConfig& config, const std::string& key, const std::str
         config.maxEvents = static_cast<std::size_t>(parseLong(value, key, 16, 65536));
     } else if (key == "buffer_size") {
         config.bufferSize = static_cast<std::size_t>(parseLong(value, key, 4096, 16 * 1024 * 1024));
+    } else if (key == "session_cache_per_worker") {
+        config.sessionCachePerWorker = static_cast<std::size_t>(parseLong(value, key, 0, 4096));
     } else if (key == "connect_timeout_ms") {
         config.connectTimeoutMs = static_cast<int>(parseLong(value, key, 50, 60000));
     } else if (key == "connect_retry") {
@@ -170,6 +172,7 @@ AppConfig::AppConfig()
       pendingPerWorker(1024),
       maxEvents(2048),
       bufferSize(64 * 1024),
+      sessionCachePerWorker(0),
       connectTimeoutMs(3000),
       connectRetry(false),
       idleTimeoutSeconds(60),
@@ -332,6 +335,7 @@ bool sameStartupSettings(const AppConfig& first, const AppConfig& second) {
     return std::tie(first.listenHost, first.listenPort, first.managementPort, first.workers, first.backlog,
                     first.deferAcceptSeconds,
                     first.maxConnections, first.pendingPerWorker, first.maxEvents, first.bufferSize,
+                    first.sessionCachePerWorker,
                     first.connectTimeoutMs, first.connectRetry, first.idleTimeoutSeconds, first.shutdownTimeoutMs,
                     first.admissionRate, first.admissionBurst, first.admissionObserveOnly,
                     first.sourceRate, first.sourceBurst, first.sourceTableCapacity, first.sourceIdleSeconds,
@@ -346,6 +350,7 @@ bool sameStartupSettings(const AppConfig& first, const AppConfig& second) {
         == std::tie(second.listenHost, second.listenPort, second.managementPort, second.workers, second.backlog,
                     second.deferAcceptSeconds,
                     second.maxConnections, second.pendingPerWorker, second.maxEvents, second.bufferSize,
+                    second.sessionCachePerWorker,
                     second.connectTimeoutMs, second.connectRetry, second.idleTimeoutSeconds, second.shutdownTimeoutMs,
                     second.admissionRate, second.admissionBurst, second.admissionObserveOnly,
                     second.sourceRate, second.sourceBurst, second.sourceTableCapacity, second.sourceIdleSeconds,
