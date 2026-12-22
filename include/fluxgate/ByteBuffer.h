@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include "fluxgate/SessionMemory.h"
 
 namespace fluxgate {
 
@@ -16,8 +17,18 @@ namespace fluxgate {
  */
 class ByteBuffer {
 public:
-    explicit ByteBuffer(std::size_t capacity)
-        : storage_(new char[capacity]), capacity_(capacity), readIndex_(0), writeIndex_(0) {}
+    explicit ByteBuffer(std::size_t capacity, MemoryCounters* counters = nullptr)
+        : storage_(new char[capacity]), capacity_(capacity), readIndex_(0), writeIndex_(0), counters_(counters) {
+        if (counters_) {
+            counters_->allocated(capacity_);
+        }
+    }
+
+    ~ByteBuffer() {
+        if (counters_) {
+            counters_->released(capacity_);
+        }
+    }
 
     /** @brief 当前等待发送的字节数。 */
     std::size_t readableBytes() const { return writeIndex_ - readIndex_; }
@@ -67,6 +78,7 @@ private:
     std::size_t capacity_;
     std::size_t readIndex_;     //第一个未发送字节的位置。
     std::size_t writeIndex_;    //下一个可写字节的位置。
+    MemoryCounters* counters_;  //所属Worker的统计分片，寿命覆盖全部会话。
 };
 
 }

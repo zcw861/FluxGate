@@ -337,7 +337,9 @@ void Worker::createSession(ClientConnection client) {
     try {
         std::unique_ptr<ProxySession> session(new ProxySession(
             sessionId, std::move(client), std::move(attempt.fd), attempt.connecting,
-            std::move(backend), config_.bufferSize, startedAt, retried, std::move(connectingPermit)));
+            std::move(backend), config_.bufferSize, startedAt, retried, std::move(connectingPermit),
+            &forwardingCounters_.memory));
+        MemoryCounters::add(forwardingCounters_.memory.sessionAllocations);
         const auto inserted = sessions_.emplace(sessionId, RegisteredSession{std::move(session), 0, 0});
         if (!inserted.second) {
             throw std::runtime_error("session id still in use");

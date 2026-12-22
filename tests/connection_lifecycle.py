@@ -913,6 +913,29 @@ def test_admission_settings(binary):
             assert client.recv(1) == b"s"
 
 
+def memory_metrics(admin):
+    status, _, data = management_get(admin, "/metrics")
+    assert status == 200
+    return {k: int(v) for k, v in (line.rsplit(" ", 1) for line in data.splitlines()
+                                   if line.startswith(("fluxgate_session_", "fluxgate_buffer_")))}
+
+
+def test_memory_metrics(binary):
+    admin = management_port()
+    with gateway(binary, workers=2, management_port=admin) as (_, backend, port, _):
+        with ExitStack() as stack:
+            for _ in range(17):
+                client, upstream = stack.enter_context(connection(backend, port))
+                upstream.sendall(b"x")
+                assert client.recv(1) == b"x"
+            snapshot = memory_metrics(admin)
+            assert snapshot["fluxgate_session_allocations_total"] == 17
+            assert snapshot["fluxgate_buffer_allocations_total"] == 34
+            assert snapshot["fluxgate_buffer_bytes"] == 34 * 4096
+        wait_until(lambda: memory_metrics(admin)["fluxgate_buffer_bytes"] == 0, "buffer capacity leaked")
+        assert memory_metrics(admin)["fluxgate_buffer_allocations_total"] == 34
+
+
 def test_latency_metrics(binary):
     admin = management_port()
     with gateway(binary, workers=2, management_port=admin, latency_sample_interval=1) as (_, backend, port, _):
@@ -1200,6 +1223,7 @@ if __name__ == "__main__":
                  test_connecting_limit,
                  test_warning_recovery,
                  test_admission_settings,
+                 test_memory_metrics,
                  test_latency_metrics,
                  test_management_backend_unavailable, test_management_waits_for_first_probe, test_backend_drain_reload):
         test(sys.argv[1])

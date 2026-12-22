@@ -151,6 +151,14 @@ std::string Metrics::snapshot() const {
     return stream.str();
 }
 
+std::uint64_t Metrics::memoryTotal(MemoryCounters::Counter MemoryCounters::*field) const noexcept {
+    std::uint64_t total = 0;
+    for (std::size_t i = 0; i < workerCount_; ++i) {
+        total += (forwardingCounters_[i].memory.*field).load(std::memory_order_relaxed);
+    }
+    return total;
+}
+
 void Metrics::writePrometheus(std::ostream& stream) const {
     const auto forwarded = forwardedBytes();
     const auto connecting = connecting_.load(std::memory_order_relaxed);
@@ -168,6 +176,12 @@ void Metrics::writePrometheus(std::ostream& stream) const {
            << "# TYPE fluxgate_accept_resource_exhaustion_total counter\n"
            << "fluxgate_accept_resource_exhaustion_total " << acceptResourceExhaustion_.load(std::memory_order_relaxed)
            << '\n'
+           << "# TYPE fluxgate_session_allocations_total counter\n"
+           << "fluxgate_session_allocations_total " << memoryTotal(&MemoryCounters::sessionAllocations) << '\n'
+           << "# TYPE fluxgate_buffer_allocations_total counter\n"
+           << "fluxgate_buffer_allocations_total " << memoryTotal(&MemoryCounters::bufferAllocations) << '\n'
+           << "# TYPE fluxgate_buffer_bytes gauge\n"
+           << "fluxgate_buffer_bytes " << memoryTotal(&MemoryCounters::bufferBytes) << '\n'
            << "# TYPE fluxgate_sessions gauge\n"
            << "fluxgate_sessions{state=\"connecting\"} " << connecting << '\n'
            << "fluxgate_sessions{state=\"forwarding\"} " << forwarding << '\n'

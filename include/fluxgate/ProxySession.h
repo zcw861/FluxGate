@@ -64,7 +64,8 @@ public:
                  std::size_t bufferSize,
                  std::chrono::steady_clock::time_point startedAt = std::chrono::steady_clock::now(),
                  bool retried = false,
-                 ConnectionBudget::Permit connectingPermit = {});
+                 ConnectionBudget::Permit connectingPermit = {},
+                 MemoryCounters* memory = nullptr);
     ~ProxySession();
 
     std::uint64_t id() const { return id_; }

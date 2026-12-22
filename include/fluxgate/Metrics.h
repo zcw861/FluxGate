@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include "fluxgate/Latency.h"
+#include "fluxgate/SessionMemory.h"
 
 namespace fluxgate {
 
@@ -56,6 +57,7 @@ struct ForwardingCounters {
     LatencyHistogram upstreamConnect;
     LatencyHistogram firstResponse;
     LatencyHistogram loopWork;
+    MemoryCounters memory;
     std::array<char, 64> padding{};
 };
 
@@ -92,6 +94,7 @@ private:
     };
 
     ForwardedBytes forwardedBytes() const noexcept;
+    std::uint64_t memoryTotal(MemoryCounters::Counter MemoryCounters::*field) const noexcept;
 
     std::atomic<std::uint64_t> accepted_;
     std::atomic<std::uint64_t> active_;
