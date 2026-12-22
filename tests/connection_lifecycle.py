@@ -885,7 +885,8 @@ def test_admission_settings(binary):
     invalid = ("session_cache_per_worker=4097", "admission_rate=-1", "admission_burst=2", "admission_observe_only=2",
                "source_burst=1", "source_rate=1\nsource_burst=3\nsource_idle_seconds=2",
                "source_max_connections=1000001", "source_table_capacity=0", "source_idle_seconds=0",
-               "max_connecting=-1", "queue_timeout_ms=60001", "warning_interval_ms=-1")
+               "max_connecting=-1", "queue_timeout_ms=60001", "warning_interval_ms=-1",
+               "buffer_initial_size=1", "buffer_initial_size=8192\nbuffer_size=4096")
     with tempfile.TemporaryDirectory(prefix="fluxgate-limits-") as directory:
         config = Path(directory, "gateway.conf")
         for settings in invalid:
@@ -957,6 +958,19 @@ def test_session_pool(binary):
             assert counters["fluxgate_session_cached"] == 1 and counters["fluxgate_buffer_bytes"] == 0
             assert counters["fluxgate_session_reuses_total"] == cycle
             assert counters["fluxgate_session_allocations_total"] == cycle + 2
+
+
+def test_tiered_buffer(binary):
+    admin = management_port()
+    with gateway(binary, management_port=admin, buffer_initial_size=4096, buffer_size=65536) as (_, backend, port, _):
+        with connection(backend, port) as (client, upstream):
+            upstream.sendall(b"t")
+            assert client.recv(1) == b"t"
+            assert memory_metrics(admin)["fluxgate_buffer_bytes"] == 8192
+            transfer_and_half_close(client, upstream, REQUEST)
+            transfer_and_half_close(upstream, client, RESPONSE)
+        wait_until(lambda: memory_metrics(admin)["fluxgate_buffer_bytes"] == 0, "tiered buffers retained")
+        assert memory_metrics(admin)["fluxgate_buffer_allocations_total"] > 2
 
 
 def test_latency_metrics(binary):
@@ -1248,6 +1262,7 @@ if __name__ == "__main__":
                  test_admission_settings,
                  test_memory_metrics,
                  test_session_pool,
+                 test_tiered_buffer,
                  test_latency_metrics,
                  test_management_backend_unavailable, test_management_waits_for_first_probe, test_backend_drain_reload):
         test(sys.argv[1])

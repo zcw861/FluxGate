@@ -1,24 +1,27 @@
 #ifndef FLUXGATE_BYTEBUFFER_H
 #define FLUXGATE_BYTEBUFFER_H
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <new>
+#include <utility>
 #include "fluxgate/SessionMemory.h"
 
 namespace fluxgate {
 
 /**
- * @brief 用于非阻塞 Socket 转发的固定容量字节缓冲区。
+ * @brief 用于非阻塞Socket转发的有界字节缓冲区。
  *
  * 缓冲区通过 readIndex_ 和 writeIndex_ 区分“待发送数据”和“剩余可写空间”。
- * 不在数据热路径中扩容，可限制单会话内存；当尾部空间不足而头部已经释放时，makeWritable()
- * 会把未发送数据原地移动到起始位置，从而继续复用已有存储。
+ * 默认固定容量。分级模式先复用已释放的头部空间，确实写满时才尝试扩大。
  */
 class ByteBuffer {
 public:
-    explicit ByteBuffer(std::size_t capacity, MemoryCounters* counters = nullptr)
-        : storage_(new char[capacity]), capacity_(capacity), readIndex_(0), writeIndex_(0), counters_(counters) {
+    explicit ByteBuffer(std::size_t limit, MemoryCounters* counters = nullptr, std::size_t initial = 0)
+        : limit_(limit), capacity_(initial ? std::min(initial, limit) : limit), storage_(new char[capacity_]),
+          readIndex_(0), writeIndex_(0), counters_(counters) {
         if (counters_) {
             counters_->allocated(capacity_);
         }
@@ -62,20 +65,41 @@ public:
 
     /**
      * @brief 在尾部没有空间时压缩缓冲区。
-     * 只移动尚未发送的数据，不改变其顺序；固定容量设计用于实现背压而不是无限扩容。
+     * 只移动尚未发送的数据。无法扩容时保持满状态，交由现有EPOLLOUT路径排空。
      */
     void makeWritable() {
-        if (writableBytes() == 0 && readIndex_ > 0) {
+        if (writableBytes() != 0) {
+            return;
+        }
+        if (readIndex_ > 0) {
             const std::size_t length = readableBytes();
             std::memmove(storage_.get(), readData(), length);
             readIndex_ = 0;
             writeIndex_ = length;
+        } else if (capacity_ < limit_) {
+            //只有两个游标分别位于头尾时才升档。非标准上限同样严格截断。
+            const std::size_t next = capacity_ < 16384 ? 16384 : (capacity_ < 65536 ? 65536 : limit_);
+            grow(std::min(limit_, next));
         }
     }
 
 private:
-    std::unique_ptr<char[]> storage_; //保留固定容量，只读取 recv 已写入的有效区间。
+    void grow(std::size_t target) noexcept {
+        std::unique_ptr<char[]> expanded(new (std::nothrow) char[target]);
+        if (!expanded) {
+            return;
+        }
+        std::memcpy(expanded.get(), storage_.get(), writeIndex_);
+        storage_ = std::move(expanded);
+        if (counters_) {
+            counters_->allocated(target - capacity_);
+        }
+        capacity_ = target;
+    }
+
+    const std::size_t limit_;
     std::size_t capacity_;
+    std::unique_ptr<char[]> storage_; //只读取recv已写入的有效区间。
     std::size_t readIndex_;     //第一个未发送字节的位置。
     std::size_t writeIndex_;    //下一个可写字节的位置。
     MemoryCounters* counters_;  //所属Worker的统计分片，寿命覆盖全部会话。

@@ -65,7 +65,8 @@ public:
                  std::chrono::steady_clock::time_point startedAt = std::chrono::steady_clock::now(),
                  bool retried = false,
                  ConnectionBudget::Permit connectingPermit = {},
-                 MemoryCounters* memory = nullptr);
+                 MemoryCounters* memory = nullptr,
+                 std::size_t initialSize = 0);
     ~ProxySession();
 
     std::uint64_t id() const { return id_; }

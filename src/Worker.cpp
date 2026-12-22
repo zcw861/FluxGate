@@ -339,7 +339,7 @@ void Worker::createSession(ClientConnection client) {
         auto session = sessionPool_.create(
             sessionId, std::move(client), std::move(attempt.fd), attempt.connecting,
             std::move(backend), config_.bufferSize, startedAt, retried, std::move(connectingPermit),
-            &forwardingCounters_.memory);
+            &forwardingCounters_.memory, config_.bufferInitialSize);
         const auto inserted = sessions_.emplace(sessionId, RegisteredSession{std::move(session), 0, 0});
         if (!inserted.second) {
             throw std::runtime_error("session id still in use");

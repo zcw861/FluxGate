@@ -476,6 +476,35 @@ void testByteBufferCompaction() {
     require(buffer.full() && std::memcmp(buffer.readData(), "cdef", 4) == 0, "compaction changed buffer order");
 }
 
+void testBufferTiers() {
+    fluxgate::MemoryCounters counters;
+    {
+        fluxgate::ByteBuffer buffer(65536, &counters, 4096);
+        require(buffer.writableBytes() == 4096, "initial tier");
+        std::memset(buffer.writeData(), 'a', 4096);
+        buffer.hasWritten(4096);
+        buffer.consume(1);
+        buffer.makeWritable();
+        require(buffer.writableBytes() == 1 && counters.bufferAllocations == 1, "compact before growing");
+        *buffer.writeData() = 'b';
+        buffer.hasWritten(1);
+        buffer.makeWritable();
+        require(buffer.writableBytes() == 12288 && buffer.readData()[4095] == 'b', "first growth");
+        std::memset(buffer.writeData(), 'c', 12288);
+        buffer.hasWritten(12288);
+        buffer.makeWritable();
+        require(buffer.writableBytes() == 49152 && buffer.readData()[0] == 'a' &&
+                    buffer.readData()[4095] == 'b' && buffer.readData()[16383] == 'c', "second growth");
+        require(counters.bufferBytes == 65536 && counters.bufferAllocations == 3, "growth accounting");
+    }
+    require(counters.bufferBytes == 0, "expanded buffer not released");
+    fluxgate::ByteBuffer custom(8193, nullptr, 4096);
+    std::memset(custom.writeData(), 0, 4096);
+    custom.hasWritten(4096);
+    custom.makeWritable();
+    require(custom.writableBytes() == 4097, "non-standard limit exceeded");
+}
+
 void testImmediateRelay() {
     int pair[2];
     constexpr int flags = SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC;
@@ -686,6 +715,7 @@ int main() {
         testWorkerAdmissionOwnership();
         testTcpSocketFlags();
         testByteBufferCompaction();
+        testBufferTiers();
         testImmediateRelay();
         testWeightedLeastConnections();
         testUnhealthyBackendIsSkipped();
