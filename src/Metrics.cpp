@@ -10,7 +10,7 @@ namespace {
 
 constexpr const char* rejectReasons[] = {
     "budget", "pending_queue", "socket_setup", "no_healthy_backend", "connect",
-    "resource_exhaustion", "resource_backoff", "session_setup", "shutdown", "global_rate",
+    "resource_exhaustion", "resource_backoff", "session_setup", "shutdown", "buffer_budget", "global_rate",
     "source_rate", "source_table",
     "source_limit",
     "connecting_limit",
@@ -184,6 +184,8 @@ void Metrics::writePrometheus(std::ostream& stream) const {
            << "fluxgate_session_cached " << memoryTotal(&MemoryCounters::cachedSessions) << '\n'
            << "# TYPE fluxgate_buffer_allocations_total counter\n"
            << "fluxgate_buffer_allocations_total " << memoryTotal(&MemoryCounters::bufferAllocations) << '\n'
+           << "# TYPE fluxgate_buffer_resize_denied_total counter\n"
+           << "fluxgate_buffer_resize_denied_total " << memoryTotal(&MemoryCounters::resizeDenied) << '\n'
            << "# TYPE fluxgate_buffer_bytes gauge\n"
            << "fluxgate_buffer_bytes " << memoryTotal(&MemoryCounters::bufferBytes) << '\n'
            << "# TYPE fluxgate_sessions gauge\n"

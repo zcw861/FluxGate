@@ -300,7 +300,8 @@ void testQueueTimeout() {
             fluxgate::AppConfig config;
             config.queueTimeoutMs = 10;
             config.admissionObserveOnly = observe;
-            fluxgate::Worker worker(0, config, pool, metrics, backoff, dialing);
+            fluxgate::BufferBudget buffers(0);
+            fluxgate::Worker worker(0, config, pool, metrics, backoff, dialing, buffers);
             int pair[2];
             require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0, "socketpair failed");
             fluxgate::ClientConnection client{budget.tryAcquire(), fluxgate::UniqueFd(pair[0]), "expired"};
@@ -343,7 +344,8 @@ void testWorkerAdmissionOwnership() {
     config.latencySampleInterval = 1;
     config.maxConnecting = 1;
     fluxgate::ConnectionBudget dialing(1);
-    fluxgate::Worker worker(0, config, pool, metrics, backoff, dialing);
+    fluxgate::BufferBudget buffers(0);
+    fluxgate::Worker worker(0, config, pool, metrics, backoff, dialing, buffers);
 
     int pair[2];
     require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) == 0,
@@ -474,6 +476,30 @@ void testByteBufferCompaction() {
     std::memcpy(buffer.writeData(), "ef", 2);
     buffer.hasWritten(2);
     require(buffer.full() && std::memcmp(buffer.readData(), "cdef", 4) == 0, "compaction changed buffer order");
+}
+
+void testBufferBudget() {
+    for (std::size_t limit : {24575U, 24576U}) {
+        fluxgate::BufferBudget budget(limit);
+        fluxgate::MemoryCounters memory;
+        {
+            fluxgate::BufferBudget::Reservation initial(budget);
+            require(initial.acquire(8192), "pair reservation failed");
+            fluxgate::BufferBudget::Reservation owned(std::move(initial));
+            fluxgate::ByteBuffer buffer(65536, &memory, 4096, &owned);
+            fluxgate::ByteBuffer reverse(65536, &memory, 4096, &owned);
+            std::memset(buffer.writeData(), 'x', 4096);
+            buffer.hasWritten(4096);
+            buffer.makeWritable();
+            const bool allowed = limit == 24576;
+            require(budget.inUse() == (allowed ? 20480U : 8192U) && budget.inUse() == memory.bufferBytes,
+                    "old and new blocks must fit at the same time");
+            require(buffer.full() != allowed && buffer.readData()[4095] == 'x', "budget changed stream");
+            require(memory.resizeDenied == (allowed ? 0U : 1U), "resize rejection miscounted");
+            require(!owned.acquire(static_cast<std::size_t>(-1)), "budget wrapped");
+        }
+        require(budget.inUse() == 0 && memory.bufferBytes == 0, "budget not returned");
+    }
 }
 
 void testBufferTiers() {
@@ -739,6 +765,7 @@ int main() {
         testTcpSocketFlags();
         testByteBufferCompaction();
         testBufferTiers();
+        testBufferBudget();
         testBufferShrink();
         testImmediateRelay();
         testWeightedLeastConnections();

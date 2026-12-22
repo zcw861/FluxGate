@@ -14,6 +14,7 @@ struct MemoryCounters {
     Counter sessionReuses{0};
     Counter cachedSessions{0};
     Counter bufferAllocations{0};
+    Counter resizeDenied{0};
     Counter bufferBytes{0};
 
     static void add(Counter& value, std::uint64_t amount = 1) noexcept {

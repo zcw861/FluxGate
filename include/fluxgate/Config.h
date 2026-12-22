@@ -39,6 +39,8 @@ struct AppConfig {
     std::size_t maxEvents;                   //每个Worker单次epoll_wait最大事件数。
     std::size_t bufferSize;                  //每个转发方向的缓冲区容量上限。
     std::size_t bufferInitialSize;           //分级缓冲初始大小，0保留固定容量。
+    std::size_t bufferBudgetBytes;           //进程双向缓冲区总额度，0不限制。
+    std::size_t initialBufferBytes() const { return bufferInitialSize ? bufferInitialSize : bufferSize; }
     std::size_t sessionCachePerWorker;       //每个Worker最多保留的空闲会话存储块数。
     int connectTimeoutMs;                    //业务连接后端的超时时间。
     bool connectRetry;                       //建连失败时是否允许切换到另一个已确认健康的节点。

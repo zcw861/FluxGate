@@ -66,7 +66,8 @@ public:
                  bool retried = false,
                  ConnectionBudget::Permit connectingPermit = {},
                  MemoryCounters* memory = nullptr,
-                 std::size_t initialSize = 0);
+                 std::size_t initialSize = 0,
+                 BufferBudget::Reservation buffers = {});
     ~ProxySession();
 
     std::uint64_t id() const { return id_; }
@@ -122,6 +123,7 @@ private:
     bool upstreamConnecting_;          //后端 connect 是否仍处于 EINPROGRESS 阶段。
     bool retried_;                     //同一会话至多切换一次后端。
     BackendLease backend_;             //被选中节点的 RAII 活动连接计数令牌。
+    BufferBudget::Reservation buffers_; //在两个ByteBuffer之后析构，覆盖所有构造失败路径。
     ByteBuffer clientToUpstream_;      //客户端已读、尚未写入后端的数据。
     ByteBuffer upstreamToClient_;      //后端已读、尚未写回客户端的数据。
     bool clientReadClosed_;            //客户端是否已发送 FIN/EOF。

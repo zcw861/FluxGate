@@ -26,7 +26,7 @@ std::runtime_error epollError(const std::string& action) {
 
 //每个Worker 创建独立epoll和eventfd，避免多个线程并发操作同一个事件循环。
 Worker::Worker(std::size_t index, const AppConfig& config, BackendPool& backendPool, Metrics& metrics,
-               AdmissionBackoff& backoff, ConnectionBudget& connectingBudget)
+               AdmissionBackoff& backoff, ConnectionBudget& connectingBudget, BufferBudget& bufferBudget)
     : index_(index),
       config_(config),
       backendPool_(backendPool),
@@ -34,6 +34,7 @@ Worker::Worker(std::size_t index, const AppConfig& config, BackendPool& backendP
       forwardingCounters_(metrics.forwardingCounters(index)),
       backoff_(backoff),
       connectingBudget_(connectingBudget),
+      bufferBudget_(bufferBudget),
       unavailableWarnings_(config.warningIntervalMs),
       connectWarnings_(config.warningIntervalMs),
       epollFd_(::epoll_create1(EPOLL_CLOEXEC)),
@@ -302,6 +303,12 @@ void Worker::createSession(ClientConnection client) {
             return;
         }
     }
+    //硬额度不能被观察模式放宽。取不到双向初始额度时，不向后端发起连接。
+    BufferBudget::Reservation buffers(bufferBudget_);
+    if (!buffers.acquire(2 * config_.initialBufferBytes())) {
+        metrics_.onRejected(RejectReason::BufferBudget);
+        return;
+    }
     const auto startedAt = Clock::now();
     auto attempt = openUpstream(*backend);
     bool retried = false;
@@ -339,7 +346,7 @@ void Worker::createSession(ClientConnection client) {
         auto session = sessionPool_.create(
             sessionId, std::move(client), std::move(attempt.fd), attempt.connecting,
             std::move(backend), config_.bufferSize, startedAt, retried, std::move(connectingPermit),
-            &forwardingCounters_.memory, config_.bufferInitialSize);
+            &forwardingCounters_.memory, config_.bufferInitialSize, std::move(buffers));
         const auto inserted = sessions_.emplace(sessionId, RegisteredSession{std::move(session), 0, 0});
         if (!inserted.second) {
             throw std::runtime_error("session id still in use");

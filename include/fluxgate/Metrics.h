@@ -23,6 +23,7 @@ enum class RejectReason {
     ResourceBackoff,
     SessionSetup,
     Shutdown,
+    BufferBudget,
     GlobalRate,
     SourceRate,
     SourceTable,

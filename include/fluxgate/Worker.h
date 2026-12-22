@@ -32,7 +32,7 @@ namespace fluxgate {
 class Worker : private NonCopyable {
 public:
     Worker(std::size_t index, const AppConfig& config, BackendPool& backendPool, Metrics& metrics,
-           AdmissionBackoff& backoff, ConnectionBudget& connectingBudget);
+           AdmissionBackoff& backoff, ConnectionBudget& connectingBudget, BufferBudget& bufferBudget);
     ~Worker();
 
     void start(); //启动事件循环线程。
@@ -89,6 +89,7 @@ private:
     ForwardingCounters& forwardingCounters_; //本 Worker 独占写入的字节统计。
     AdmissionBackoff& backoff_;          //本地资源耗尽时暂停接入。
     ConnectionBudget& connectingBudget_; //业务建连额度由所有Worker共享，独立于健康检查。
+    BufferBudget& bufferBudget_;
     WarningBatch unavailableWarnings_;
     WarningBatch connectWarnings_;
     UniqueFd epollFd_;                   //本 Worker 独占的 epoll 实例。

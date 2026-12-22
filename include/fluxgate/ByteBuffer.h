@@ -7,6 +7,7 @@
 #include <memory>
 #include <new>
 #include <utility>
+#include "fluxgate/BufferBudget.h"
 #include "fluxgate/SessionMemory.h"
 
 namespace fluxgate {
@@ -19,10 +20,12 @@ namespace fluxgate {
  */
 class ByteBuffer {
 public:
-    explicit ByteBuffer(std::size_t limit, MemoryCounters* counters = nullptr, std::size_t initial = 0)
+    //初始容量由Worker在建连前统一预留。reservation覆盖两个方向的整个生命周期。
+    explicit ByteBuffer(std::size_t limit, MemoryCounters* counters = nullptr, std::size_t initial = 0,
+                        BufferBudget::Reservation* reservation = nullptr)
         : limit_(limit), initial_(initial ? std::min(initial, limit) : limit), capacity_(initial_),
           storage_(new char[capacity_]),
-          readIndex_(0), writeIndex_(0), counters_(counters) {
+          readIndex_(0), writeIndex_(0), counters_(counters), reservation_(reservation) {
         if (counters_) {
             counters_->allocated(capacity_);
         }
@@ -98,14 +101,27 @@ public:
 private:
     //只在整块写满或已排空时调用，此时readIndex_为零。
     void resizeStorage(std::size_t target) noexcept {
+        //替换时新旧块短暂共存，必须预占新块全额，预算不足只阻止换档。
+        if (reservation_ && !reservation_->acquire(target)) {
+            if (counters_) {
+                MemoryCounters::add(counters_->resizeDenied);
+            }
+            return;
+        }
         std::unique_ptr<char[]> replacement(new (std::nothrow) char[target]);
         if (!replacement) {
+            if (reservation_) {
+                reservation_->release(target);
+            }
             return;
         }
         if (writeIndex_) {
             std::memcpy(replacement.get(), storage_.get(), writeIndex_);
         }
         storage_ = std::move(replacement);
+        if (reservation_) {
+            reservation_->release(capacity_); //原数组已释放，才允许其他Worker使用这份额度。
+        }
         if (counters_) {
             counters_->allocated(target, capacity_);
         }
@@ -119,6 +135,7 @@ private:
     std::size_t readIndex_;     //第一个未发送字节的位置。
     std::size_t writeIndex_;    //下一个可写字节的位置。
     MemoryCounters* counters_;  //所属Worker的统计分片，寿命覆盖全部会话。
+    BufferBudget::Reservation* reservation_;
     unsigned smallDrains_ = 0;
 };
 

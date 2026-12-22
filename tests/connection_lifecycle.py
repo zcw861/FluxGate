@@ -886,7 +886,8 @@ def test_admission_settings(binary):
                "source_burst=1", "source_rate=1\nsource_burst=3\nsource_idle_seconds=2",
                "source_max_connections=1000001", "source_table_capacity=0", "source_idle_seconds=0",
                "max_connecting=-1", "queue_timeout_ms=60001", "warning_interval_ms=-1",
-               "buffer_initial_size=1", "buffer_initial_size=8192\nbuffer_size=4096")
+               "buffer_initial_size=1", "buffer_initial_size=8192\nbuffer_size=4096",
+               "buffer_budget_bytes=-1", "buffer_budget_bytes=8191\nbuffer_initial_size=4096")
     with tempfile.TemporaryDirectory(prefix="fluxgate-limits-") as directory:
         config = Path(directory, "gateway.conf")
         for settings in invalid:
@@ -993,6 +994,34 @@ def test_buffer_shrink(binary):
             wait_until(lambda: memory_metrics(admin)["fluxgate_buffer_bytes"] == 8192, "large buffer retained")
             transfer_and_half_close(client, upstream, b"tail")
             transfer_and_half_close(upstream, client, b"reply")
+
+
+def test_buffer_budget(binary):
+    admin = management_port()
+    with gateway(binary, workers=2, management_port=admin, buffer_initial_size=4096, buffer_size=65536,
+                 admission_observe_only=1, buffer_budget_bytes=8192) as (_, backend, port, _):
+        # 第16条与第17条落到不同Worker，观察模式下也必须共用硬额度。
+        for _ in range(15):
+            with connection(backend, port) as (client, upstream):
+                upstream.sendall(b"q")
+                assert client.recv(1) == b"q"
+            wait_until(lambda: memory_metrics(admin)["fluxgate_buffer_bytes"] == 0, "old buffer not released")
+        with connection(backend, port) as (client, upstream):
+            upstream.sendall(b"r")
+            assert client.recv(1) == b"r"
+            with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as extra:
+                assert extra.recv(1) == b""
+            assert limit_count(admin, "buffer_budget") == 1
+            transfer_and_half_close(client, upstream, REQUEST)
+            transfer_and_half_close(upstream, client, RESPONSE)
+        wait_until(lambda: "fluxgate_connections_in_use 0\n" in management_get(admin, "/metrics")[2],
+                   "buffer budget held after disconnect")
+        counters = memory_metrics(admin)
+        assert counters["fluxgate_buffer_resize_denied_total"] > 0
+        assert counters["fluxgate_buffer_allocations_total"] == 32
+        with connection(backend, port) as (client, upstream):
+            upstream.sendall(b"s")
+            assert client.recv(1) == b"s"
 
 
 def test_latency_metrics(binary):
@@ -1286,6 +1315,7 @@ if __name__ == "__main__":
                  test_session_pool,
                  test_tiered_buffer,
                  test_buffer_shrink,
+                 test_buffer_budget,
                  test_latency_metrics,
                  test_management_backend_unavailable, test_management_waits_for_first_probe, test_backend_drain_reload):
         test(sys.argv[1])

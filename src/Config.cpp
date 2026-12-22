@@ -98,6 +98,8 @@ void assignServerValue(AppConfig& config, const std::string& key, const std::str
         config.bufferSize = static_cast<std::size_t>(parseLong(value, key, 4096, 16 * 1024 * 1024));
     } else if (key == "buffer_initial_size") {
         config.bufferInitialSize = static_cast<std::size_t>(parseLong(value, key, 0, 16 * 1024 * 1024));
+    } else if (key == "buffer_budget_bytes") {
+        config.bufferBudgetBytes = static_cast<std::size_t>(parseLong(value, key, 0, std::numeric_limits<long>::max()));
     } else if (key == "session_cache_per_worker") {
         config.sessionCachePerWorker = static_cast<std::size_t>(parseLong(value, key, 0, 4096));
     } else if (key == "connect_timeout_ms") {
@@ -175,6 +177,7 @@ AppConfig::AppConfig()
       maxEvents(2048),
       bufferSize(64 * 1024),
       bufferInitialSize(0),
+      bufferBudgetBytes(0),
       sessionCachePerWorker(0),
       connectTimeoutMs(3000),
       connectRetry(false),
@@ -312,6 +315,9 @@ AppConfig parseConfig(std::istream& input) {
     if (config.bufferInitialSize && (config.bufferInitialSize < 4096 || config.bufferInitialSize > config.bufferSize)) {
         throw std::runtime_error("buffer_initial_size must be 0 or between 4096 and buffer_size");
     }
+    if (config.bufferBudgetBytes && config.bufferBudgetBytes < 2 * config.initialBufferBytes()) {
+        throw std::runtime_error("buffer_budget_bytes must cover both initial buffers");
+    }
     if (config.admissionRate == 0 && config.admissionBurst != 0) {
         throw std::runtime_error("admission_burst requires admission_rate");
     }
@@ -343,6 +349,7 @@ bool sameStartupSettings(const AppConfig& first, const AppConfig& second) {
                     first.maxConnections, first.pendingPerWorker, first.maxEvents, first.bufferSize,
                     first.sessionCachePerWorker,
                     first.bufferInitialSize,
+                    first.bufferBudgetBytes,
                     first.connectTimeoutMs, first.connectRetry, first.idleTimeoutSeconds, first.shutdownTimeoutMs,
                     first.admissionRate, first.admissionBurst, first.admissionObserveOnly,
                     first.sourceRate, first.sourceBurst, first.sourceTableCapacity, first.sourceIdleSeconds,
@@ -359,6 +366,7 @@ bool sameStartupSettings(const AppConfig& first, const AppConfig& second) {
                     second.maxConnections, second.pendingPerWorker, second.maxEvents, second.bufferSize,
                     second.sessionCachePerWorker,
                     second.bufferInitialSize,
+                    second.bufferBudgetBytes,
                     second.connectTimeoutMs, second.connectRetry, second.idleTimeoutSeconds, second.shutdownTimeoutMs,
                     second.admissionRate, second.admissionBurst, second.admissionObserveOnly,
                     second.sourceRate, second.sourceBurst, second.sourceTableCapacity, second.sourceIdleSeconds,
