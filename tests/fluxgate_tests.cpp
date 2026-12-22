@@ -195,6 +195,11 @@ void testSourceTable() {
     require(table.lookup(address, start + seconds(4)) == first, "existing source displaced");
     require(table.lookup(other, start + seconds(5)) != nullptr, "expired source not reclaimed");
     require(table.lookup(address, start + seconds(5)) == first, "recently used source dropped");
+    auto permit = first->clients.tryAcquire();
+    require(table.lookup(address, start + seconds(11)) == first && first->clients.inUse() == 1,
+            "source expired with an active client");
+    permit.reset();
+    require(first->clients.unused(), "source slot not released");
 }
 
 void testTokenBucket() {

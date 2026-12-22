@@ -5,11 +5,13 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <list>
 #include <map>
 #include <netinet/in.h>
 #include <tuple>
 #include <utility>
+#include "fluxgate/ConnectionBudget.h"
 #include "fluxgate/NonCopyable.h"
 #include "fluxgate/TokenBucket.h"
 
@@ -24,6 +26,8 @@ class SourceTable : private NonCopyable {
 public:
     struct Entry {
         TokenBucket rate;
+        //观察模式也要跟踪超限连接。策略上限由唯一增加额度的Acceptor判断。
+        ConnectionBudget clients{std::numeric_limits<std::size_t>::max()};
         Clock::time_point seen;
         Order::iterator position;
 
@@ -83,6 +87,12 @@ private:
             const auto oldest = entries_.find(order_.front());
             if (now - oldest->second.seen < idle_) {
                 break;
+            }
+            //Worker只负责释放，仍有连接的条目不可销毁，移到队尾避免挡住其他过期来源。
+            if (!oldest->second.clients.unused()) {
+                oldest->second.seen = now;
+                order_.splice(order_.end(), order_, order_.begin());
+                continue;
             }
             entries_.erase(oldest);
             order_.pop_front();

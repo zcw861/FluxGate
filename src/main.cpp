@@ -421,6 +421,8 @@ int main(int argc, char* argv[]) {
                                                                true, config.deferAcceptSeconds));
         fluxgate::Metrics metrics(config.workers, config.latencySampleInterval);
         fluxgate::ConnectionBudget budget(config.maxConnections);
+        //表中预算被排队连接和会话引用，销毁顺序必须晚于所有Worker。
+        const bool trackSources = config.sourceRate || config.sourceMaxConnections;
         fluxgate::SourceTable sources(config.sourceTableCapacity, std::chrono::seconds(config.sourceIdleSeconds),
                                        config.sourceRate, config.sourceBurst);
         fluxgate::AdmissionBackoff backoff;
@@ -517,7 +519,7 @@ int main(int argc, char* argv[]) {
                 metrics.onAccepted();
                 //在分配额度和格式化地址前限制接入尝试。关闭时跳过读钟。
                 using Clock = std::chrono::steady_clock;
-                const auto now = config.admissionRate || config.sourceRate ? Clock::now() : Clock::time_point{};
+                const auto now = config.admissionRate || trackSources ? Clock::now() : Clock::time_point{};
                 if (config.admissionRate && !globalRate.take(now) &&
                     metrics.rejectLimit(fluxgate::RejectReason::GlobalRate, config.admissionObserveOnly)) {
                     continue;
@@ -528,7 +530,7 @@ int main(int argc, char* argv[]) {
                     continue;
                 }
                 fluxgate::ClientConnection client(std::move(permit), std::move(clientFd), {});
-                if (config.sourceRate) {
+                if (trackSources) {
                     fluxgate::SourceTable::Entry* source = nullptr;
                     try {
                         source = sources.lookup(address, now);
@@ -539,9 +541,19 @@ int main(int argc, char* argv[]) {
                         if (metrics.rejectLimit(fluxgate::RejectReason::SourceTable, config.admissionObserveOnly)) {
                             continue;
                         }
-                    } else if (!source->rate.take(now) &&
-                               metrics.rejectLimit(fluxgate::RejectReason::SourceRate, config.admissionObserveOnly)) {
-                        continue;
+                    } else {
+                        if (!source->rate.take(now) &&
+                            metrics.rejectLimit(fluxgate::RejectReason::SourceRate, config.admissionObserveOnly)) {
+                            continue;
+                        }
+                        if (config.sourceMaxConnections) {
+                            //只有本线程能增加来源占用。Worker并发归还只会减少占用。
+                            if (source->clients.inUse() >= config.sourceMaxConnections &&
+                                metrics.rejectLimit(fluxgate::RejectReason::SourceLimit, config.admissionObserveOnly)) {
+                                continue;
+                            }
+                            client.sourcePermit = source->clients.tryAcquire();
+                        }
                     }
                 }
                 client.address = fluxgate::peerAddress(address);

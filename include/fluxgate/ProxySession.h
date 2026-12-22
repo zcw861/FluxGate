@@ -19,6 +19,7 @@ namespace fluxgate {
 //从 Acceptor 到 ProxySession 始终由同一个对象持有客户端 fd 和预算令牌。
 struct ClientConnection {
     ConnectionBudget::Permit permit; //声明在 fd 之前，确保析构时先关 fd。
+    ConnectionBudget::Permit sourcePermit; //来源表持有预算，令牌与连接一起跨线程移动。
     UniqueFd fd;
     std::string address;
     //空时间点表示未采样。与fd一起由SPSC队列发布，无需额外原子标志。
@@ -33,6 +34,7 @@ struct ClientConnection {
     ClientConnection(ClientConnection&&) noexcept = default;
     ClientConnection& operator=(ClientConnection&& other) noexcept {
         fd = std::move(other.fd);
+        sourcePermit = std::move(other.sourcePermit);
         permit = std::move(other.permit);
         address = std::move(other.address);
         dispatchedAt = other.dispatchedAt; //复用槽位时未采样连接也必须覆盖旧时间戳。

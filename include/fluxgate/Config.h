@@ -50,6 +50,7 @@ struct AppConfig {
     std::size_t sourceBurst;             //单来源突发容量。
     std::size_t sourceTableCapacity;     //来源表条目上限。
     std::size_t sourceIdleSeconds;       //来源条目空闲回收时间。
+    std::size_t sourceMaxConnections;    //同一来源的在用连接上限，0关闭。
     std::size_t latencySampleInterval;        //每组采样一次，0关闭，1全量。
     int healthCheckIntervalMs;               //主动探测周期。
     int healthCheckTimeoutMs;                //单次TCP探测超时。

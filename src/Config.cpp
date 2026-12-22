@@ -120,6 +120,8 @@ void assignServerValue(AppConfig& config, const std::string& key, const std::str
         config.sourceTableCapacity = static_cast<std::size_t>(parseLong(value, key, 1, 262144));
     } else if (key == "source_idle_seconds") {
         config.sourceIdleSeconds = static_cast<std::size_t>(parseLong(value, key, 1, 86400));
+    } else if (key == "source_max_connections") {
+        config.sourceMaxConnections = static_cast<std::size_t>(parseLong(value, key, 0, 1000000));
     } else if (key == "latency_sample_interval") {
         config.latencySampleInterval = static_cast<std::size_t>(parseLong(value, key, 0, 1000000));
     } else if (key == "log_level") {
@@ -174,6 +176,7 @@ AppConfig::AppConfig()
       sourceBurst(0),
       sourceTableCapacity(4096),
       sourceIdleSeconds(60),
+      sourceMaxConnections(0),
       latencySampleInterval(0),
       healthCheckIntervalMs(3000),
       healthCheckTimeoutMs(800),
@@ -323,6 +326,7 @@ bool sameStartupSettings(const AppConfig& first, const AppConfig& second) {
                     first.connectTimeoutMs, first.connectRetry, first.idleTimeoutSeconds, first.shutdownTimeoutMs,
                     first.admissionRate, first.admissionBurst, first.admissionObserveOnly,
                     first.sourceRate, first.sourceBurst, first.sourceTableCapacity, first.sourceIdleSeconds,
+                    first.sourceMaxConnections,
                     first.statsIntervalSeconds, first.latencySampleInterval,
                     first.healthCheckIntervalMs, first.healthCheckTimeoutMs,
                     first.healthCheckMaxInFlight, first.healthCheckFailureThreshold,
@@ -333,6 +337,7 @@ bool sameStartupSettings(const AppConfig& first, const AppConfig& second) {
                     second.connectTimeoutMs, second.connectRetry, second.idleTimeoutSeconds, second.shutdownTimeoutMs,
                     second.admissionRate, second.admissionBurst, second.admissionObserveOnly,
                     second.sourceRate, second.sourceBurst, second.sourceTableCapacity, second.sourceIdleSeconds,
+                    second.sourceMaxConnections,
                     second.statsIntervalSeconds, second.latencySampleInterval,
                     second.healthCheckIntervalMs, second.healthCheckTimeoutMs,
                     second.healthCheckMaxInFlight, second.healthCheckFailureThreshold,

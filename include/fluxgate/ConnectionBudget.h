@@ -12,7 +12,8 @@ namespace fluxgate {
 class ConnectionBudget : private NonCopyable {
     struct ReleasePermit {
         void operator()(ConnectionBudget* budget) const noexcept {
-            budget->inUse_.fetch_sub(1, std::memory_order_relaxed);
+            //来源表可能在最后一份令牌归还后销毁该预算。
+            budget->inUse_.fetch_sub(1, std::memory_order_release);
         }
     };
 
@@ -33,6 +34,7 @@ public:
     }
 
     std::size_t inUse() const noexcept { return inUse_.load(std::memory_order_relaxed); }
+    bool unused() const noexcept { return inUse_.load(std::memory_order_acquire) == 0; }
     std::size_t limit() const noexcept { return limit_; }
 
 private:

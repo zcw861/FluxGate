@@ -772,6 +772,32 @@ def test_source_rate(binary):
             assert client.recv(1) == b"s"
 
 
+def test_source_limit(binary):
+    for observe in (0, 1):
+        admin = management_port()
+        with gateway(binary, source_max_connections=1, source_table_capacity=1, source_idle_seconds=1,
+                     management_port=admin, admission_observe_only=observe) as (_, backend, port, _):
+            with connection(backend, port) as (client, upstream):
+                if not observe:
+                    time.sleep(1.05)  # 即使超过空闲期限，仍在转发的来源也不能被清除。
+                with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as extra:
+                    if observe:
+                        with backend.accept()[0] as peer:
+                            peer.sendall(b"e")
+                            assert extra.recv(1) == b"e"
+                    else:
+                        assert extra.recv(1) == b""
+                assert limit_count(admin, "source_limit") == 1 - observe
+                assert limit_count(admin, "source_limit", True) == observe
+                upstream.sendall(b"s")
+                assert client.recv(1) == b"s"
+            wait_until(lambda: "fluxgate_connections_in_use 0" in management_get(admin, "/metrics")[2],
+                       "source client was not released")
+            with connection(backend, port) as (client, upstream):
+                upstream.sendall(b"r")
+                assert client.recv(1) == b"r"
+
+
 def test_latency_metrics(binary):
     admin = management_port()
     with gateway(binary, workers=2, management_port=admin, latency_sample_interval=1) as (_, backend, port, _):
@@ -1054,6 +1080,7 @@ if __name__ == "__main__":
                  test_graceful_shutdown, test_shutdown_deadline, test_listener_configuration, test_management,
                  test_global_rate,
                  test_source_rate,
+                 test_source_limit,
                  test_latency_metrics,
                  test_management_backend_unavailable, test_management_waits_for_first_probe, test_backend_drain_reload):
         test(sys.argv[1])
