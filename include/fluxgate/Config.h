@@ -46,6 +46,10 @@ struct AppConfig {
     std::size_t admissionRate;           //全局每秒新接入数，0关闭。
     std::size_t admissionBurst;          //突发容量，0使用每秒速率。
     bool admissionObserveOnly;           //仅统计可选接入限制，不放宽硬资源上限。
+    std::size_t sourceRate;              //每个直连来源的每秒接入数。
+    std::size_t sourceBurst;             //单来源突发容量。
+    std::size_t sourceTableCapacity;     //来源表条目上限。
+    std::size_t sourceIdleSeconds;       //来源条目空闲回收时间。
     std::size_t latencySampleInterval;        //每组采样一次，0关闭，1全量。
     int healthCheckIntervalMs;               //主动探测周期。
     int healthCheckTimeoutMs;                //单次TCP探测超时。

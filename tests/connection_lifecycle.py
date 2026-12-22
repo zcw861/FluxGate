@@ -754,6 +754,24 @@ def test_global_rate(binary):
                 assert limit_count(admin, "global_rate", True) == observe
 
 
+def test_source_rate(binary):
+    admin = management_port()
+    with gateway(binary, source_rate=1, source_table_capacity=2, management_port=admin) as (_, backend, port, _):
+        with connection(backend, port) as (client, upstream):
+            with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as extra:
+                assert extra.recv(1) == b""
+            assert limit_count(admin, "source_rate") == 1
+            with socket.create_connection((ADDRESS, port), IO_TIMEOUT, ("127.0.0.2", 0)) as second:
+                with backend.accept()[0] as peer:
+                    peer.sendall(b"x")
+                    assert second.recv(1) == b"x"
+            with socket.create_connection((ADDRESS, port), IO_TIMEOUT, ("127.0.0.3", 0)) as third:
+                assert third.recv(1) == b""
+            assert limit_count(admin, "source_table") == 1
+            upstream.sendall(b"s")
+            assert client.recv(1) == b"s"
+
+
 def test_latency_metrics(binary):
     admin = management_port()
     with gateway(binary, workers=2, management_port=admin, latency_sample_interval=1) as (_, backend, port, _):
@@ -1035,6 +1053,7 @@ if __name__ == "__main__":
                  test_health_probe_budget_and_rotation, test_stop_with_pending_probe,
                  test_graceful_shutdown, test_shutdown_deadline, test_listener_configuration, test_management,
                  test_global_rate,
+                 test_source_rate,
                  test_latency_metrics,
                  test_management_backend_unavailable, test_management_waits_for_first_probe, test_backend_drain_reload):
         test(sys.argv[1])

@@ -23,6 +23,8 @@ enum class RejectReason {
     SessionSetup,
     Shutdown,
     GlobalRate,
+    SourceRate,
+    SourceTable,
     Count
 };
 

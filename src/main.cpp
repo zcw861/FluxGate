@@ -31,6 +31,7 @@
 #include "fluxgate/ManagementServer.h"
 #include "fluxgate/Metrics.h"
 #include "fluxgate/Net.h"
+#include "fluxgate/SourceTable.h"
 #include "fluxgate/TokenBucket.h"
 #include "fluxgate/UniqueFd.h"
 #include "fluxgate/Worker.h"
@@ -420,6 +421,8 @@ int main(int argc, char* argv[]) {
                                                                true, config.deferAcceptSeconds));
         fluxgate::Metrics metrics(config.workers, config.latencySampleInterval);
         fluxgate::ConnectionBudget budget(config.maxConnections);
+        fluxgate::SourceTable sources(config.sourceTableCapacity, std::chrono::seconds(config.sourceIdleSeconds),
+                                       config.sourceRate, config.sourceBurst);
         fluxgate::AdmissionBackoff backoff;
         fluxgate::HealthChecker healthChecker(backendPool, config);
 
@@ -513,7 +516,9 @@ int main(int argc, char* argv[]) {
 
                 metrics.onAccepted();
                 //在分配额度和格式化地址前限制接入尝试。关闭时跳过读钟。
-                if (config.admissionRate && !globalRate.take(std::chrono::steady_clock::now()) &&
+                using Clock = std::chrono::steady_clock;
+                const auto now = config.admissionRate || config.sourceRate ? Clock::now() : Clock::time_point{};
+                if (config.admissionRate && !globalRate.take(now) &&
                     metrics.rejectLimit(fluxgate::RejectReason::GlobalRate, config.admissionObserveOnly)) {
                     continue;
                 }
@@ -523,6 +528,22 @@ int main(int argc, char* argv[]) {
                     continue;
                 }
                 fluxgate::ClientConnection client(std::move(permit), std::move(clientFd), {});
+                if (config.sourceRate) {
+                    fluxgate::SourceTable::Entry* source = nullptr;
+                    try {
+                        source = sources.lookup(address, now);
+                    } catch (const std::bad_alloc&) {
+                        //新增条目无法分配时与容量耗尽使用同一策略，已有来源仍可转发。
+                    }
+                    if (!source) {
+                        if (metrics.rejectLimit(fluxgate::RejectReason::SourceTable, config.admissionObserveOnly)) {
+                            continue;
+                        }
+                    } else if (!source->rate.take(now) &&
+                               metrics.rejectLimit(fluxgate::RejectReason::SourceRate, config.admissionObserveOnly)) {
+                        continue;
+                    }
+                }
                 client.address = fluxgate::peerAddress(address);
                 //派发重试仍属于同一次接入，时间戳只在首次投递前获取。
                 if (admissionSamples.next()) {

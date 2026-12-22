@@ -112,6 +112,14 @@ void assignServerValue(AppConfig& config, const std::string& key, const std::str
         config.admissionBurst = static_cast<std::size_t>(parseLong(value, key, 0, 1000000));
     } else if (key == "admission_observe_only") {
         config.admissionObserveOnly = parseLong(value, key, 0, 1) == 1;
+    } else if (key == "source_rate") {
+        config.sourceRate = static_cast<std::size_t>(parseLong(value, key, 0, 1000000));
+    } else if (key == "source_burst") {
+        config.sourceBurst = static_cast<std::size_t>(parseLong(value, key, 0, 1000000));
+    } else if (key == "source_table_capacity") {
+        config.sourceTableCapacity = static_cast<std::size_t>(parseLong(value, key, 1, 262144));
+    } else if (key == "source_idle_seconds") {
+        config.sourceIdleSeconds = static_cast<std::size_t>(parseLong(value, key, 1, 86400));
     } else if (key == "latency_sample_interval") {
         config.latencySampleInterval = static_cast<std::size_t>(parseLong(value, key, 0, 1000000));
     } else if (key == "log_level") {
@@ -162,6 +170,10 @@ AppConfig::AppConfig()
       admissionRate(0),
       admissionBurst(0),
       admissionObserveOnly(false),
+      sourceRate(0),
+      sourceBurst(0),
+      sourceTableCapacity(4096),
+      sourceIdleSeconds(60),
       latencySampleInterval(0),
       healthCheckIntervalMs(3000),
       healthCheckTimeoutMs(800),
@@ -282,6 +294,10 @@ AppConfig parseConfig(std::istream& input) {
     if (config.admissionRate == 0 && config.admissionBurst != 0) {
         throw std::runtime_error("admission_burst requires admission_rate");
     }
+    //回收前至少能补满一桶，避免过短的空闲期重置突发额度。
+    if (config.sourceBurst > static_cast<std::uint64_t>(config.sourceRate) * config.sourceIdleSeconds) {
+        throw std::runtime_error("source_burst exceeds source_rate * source_idle_seconds");
+    }
     if (config.backends.empty()) {
         throw std::runtime_error("at least one backend is required");
     }
@@ -306,6 +322,7 @@ bool sameStartupSettings(const AppConfig& first, const AppConfig& second) {
                     first.maxConnections, first.pendingPerWorker, first.maxEvents, first.bufferSize,
                     first.connectTimeoutMs, first.connectRetry, first.idleTimeoutSeconds, first.shutdownTimeoutMs,
                     first.admissionRate, first.admissionBurst, first.admissionObserveOnly,
+                    first.sourceRate, first.sourceBurst, first.sourceTableCapacity, first.sourceIdleSeconds,
                     first.statsIntervalSeconds, first.latencySampleInterval,
                     first.healthCheckIntervalMs, first.healthCheckTimeoutMs,
                     first.healthCheckMaxInFlight, first.healthCheckFailureThreshold,
@@ -315,6 +332,7 @@ bool sameStartupSettings(const AppConfig& first, const AppConfig& second) {
                     second.maxConnections, second.pendingPerWorker, second.maxEvents, second.bufferSize,
                     second.connectTimeoutMs, second.connectRetry, second.idleTimeoutSeconds, second.shutdownTimeoutMs,
                     second.admissionRate, second.admissionBurst, second.admissionObserveOnly,
+                    second.sourceRate, second.sourceBurst, second.sourceTableCapacity, second.sourceIdleSeconds,
                     second.statsIntervalSeconds, second.latencySampleInterval,
                     second.healthCheckIntervalMs, second.healthCheckTimeoutMs,
                     second.healthCheckMaxInFlight, second.healthCheckFailureThreshold,
