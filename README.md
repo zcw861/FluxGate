@@ -82,6 +82,18 @@ curl -fsS http://127.0.0.1:9090/metrics | grep '^fluxgate_first_response_seconds
 
 来源取 TCP 对端地址。NAT 或前置代理可能使多个用户共用一个额度。限额检查在 `accept4` 成功后执行，无法限制内核握手流量。[各项规则与回退步骤](docs/性能优化详录.md#接入与过载保护) · [过载恢复与开销实测](docs/性能优化详录.md#过载与恢复实测)
 
+## 会话复用与缓冲内存
+
+以下三项都在 `[server]` 中设置，默认值均为 0，更改后重启生效。可以逐项启用，通过本机 `/metrics` 观察效果。
+
+| 参数 | 启用后的行为 | 主要指标 |
+| --- | --- | --- |
+| `session_cache_per_worker` | 每个 Worker 最多保留指定数量的空闲会话存储。回收前先释放连接、后端租约和缓冲区。 | `fluxgate_session_allocations_total`、`fluxgate_session_reuses_total` |
+| `buffer_initial_size` | 每方向从指定字节数开始，按需增长到 `buffer_size`。例如设为 4096，单条会话的双向初始容量为 8 KiB。设为 0 时维持固定容量。 | `fluxgate_buffer_bytes`、`fluxgate_buffer_allocations_total` |
+| `buffer_budget_bytes` | 所有 Worker 共用的转发缓冲字节上限。换档时新旧块都计入预算，观察模式下也执行。 | `fluxgate_buffer_resize_denied_total`、`fluxgate_connections_rejected_total{reason="buffer_budget"}` |
+
+预算不足时，新连接在发起上游建连前关闭，已有会话保留当前缓冲区继续转发。计算容量时，除双向初始缓冲外还需为大响应换档预留空间。进程 RSS 还受实际触及的内存页、分配器和其他对象影响。[设计与测试](docs/性能优化详录.md#会话与缓冲区管理) · [分组性能对照](docs/性能优化详录.md#会话与缓冲性能对照)
+
 ## 短连接性能
 
 启动时预扩容文件描述符表的收益集中在**冷启动突发接入**。下表对比 `0cd35db` 和 `471501a`。测试在 Ryzen 5 9600X、WSL 2、Ubuntu 24.04、GCC 13.3 Release 下进行，两个本机 NGINX 进程作为后端，各返回 39 字节正文。每轮 256 并发、12,000 次 HTTP 短连接请求，预热组先在同一进程完成等量请求。
