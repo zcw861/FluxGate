@@ -53,12 +53,7 @@ public:
     char* writeData() { return storage_.get() + writeIndex_; }
 
     /** @brief recv() 成功后推进写游标。调用者必须保证 bytes 不超过 writableBytes()。 */
-    void hasWritten(std::size_t bytes) {
-        writeIndex_ += bytes;
-        if (writeIndex_ > initial_) {
-            smallDrains_ = 0;
-        }
-    }
+    void hasWritten(std::size_t bytes) { writeIndex_ += bytes; }
 
     /**
      * @brief send() 成功后丢弃已经发送的数据。
@@ -67,11 +62,14 @@ public:
     void consume(std::size_t bytes) {
         readIndex_ += bytes;
         if (readIndex_ == writeIndex_) {
-            //持续大包之间的短暂停顿不降档。只有连续小批量排空才值得回收。
-            const bool shrink = capacity_ > initial_ && writeIndex_ <= initial_ && ++smallDrains_ == 8;
+            //恰好填满初始档的下一批还会触发扩容，不能把它算作小批。
+            if (capacity_ > initial_) {
+                smallDrains_ = !compacted_ && writeIndex_ < initial_ ? smallDrains_ + 1 : 0;
+            }
+            compacted_ = false;
             readIndex_ = 0;
             writeIndex_ = 0;
-            if (shrink) {
+            if (smallDrains_ == 8) {
                 smallDrains_ = 0;
                 resizeStorage(initial_);
             }
@@ -89,6 +87,7 @@ public:
         if (readIndex_ > 0) {
             const std::size_t length = readableBytes();
             std::memmove(storage_.get(), readData(), length);
+            compacted_ = true; //这批数据曾填满存储，不能只看压缩后的尾部。
             readIndex_ = 0;
             writeIndex_ = length;
         } else if (capacity_ < limit_) {
@@ -137,6 +136,7 @@ private:
     MemoryCounters* counters_;  //所属Worker的统计分片，寿命覆盖全部会话。
     BufferBudget::Reservation* reservation_;
     unsigned smallDrains_ = 0;
+    bool compacted_ = false;
 };
 
 }

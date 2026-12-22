@@ -542,6 +542,11 @@ void testBufferShrink() {
         buffer.hasWritten(size);
         buffer.consume(buffer.readableBytes());
     };
+    for (int i = 0; i < 16; ++i) {
+        drain(4096);
+        require(buffer.writableBytes() == 16384 && counters.bufferAllocations == 2,
+                "exact-size stream repeatedly switched tiers");
+    }
     for (int round = 0; round < 2; ++round) {
         drain(4097);
         for (int i = 0; i < 7; ++i) {
@@ -552,6 +557,38 @@ void testBufferShrink() {
     drain(1);
     require(buffer.empty() && buffer.writableBytes() == 4096 && counters.bufferBytes == 4096 &&
                 counters.bufferAllocations == 3, "empty buffer did not shrink");
+}
+
+void testShrinkAfterBudgetRecovery() {
+    fluxgate::MemoryCounters memory;
+    fluxgate::BufferBudget budget(28672);
+    {
+        fluxgate::BufferBudget::Reservation owner(budget);
+        require(owner.acquire(8192), "initial reservation");
+        fluxgate::ByteBuffer active(65536, &memory, 4096, &owner);
+        fluxgate::ByteBuffer reverse(65536, &memory, 4096, &owner);
+        std::memset(active.writeData(), 'x', 4096);
+        active.hasWritten(4096);
+        active.makeWritable();
+        active.consume(4096);
+        const auto smallTransfers = [&]() {
+            for (int i = 0; i < 8; ++i) {
+                *active.writeData() = 's';
+                active.hasWritten(1);
+                active.consume(1);
+            }
+        };
+        {
+            fluxgate::BufferBudget::Reservation second(budget);
+            require(second.acquire(8192), "second reservation");
+            smallTransfers();
+            require(budget.inUse() == 28672 && memory.resizeDenied == 1 &&
+                    active.writableBytes() == 16384, "shrink exceeded the budget");
+        }
+        smallTransfers();
+        require(active.writableBytes() == 4096 && budget.inUse() == 8192, "shrink retry failed");
+    }
+    require(budget.inUse() == 0 && memory.bufferBytes == 0, "shrink retained capacity");
 }
 
 void testImmediateRelay() {
@@ -767,6 +804,7 @@ int main() {
         testBufferTiers();
         testBufferBudget();
         testBufferShrink();
+        testShrinkAfterBudgetRecovery();
         testImmediateRelay();
         testWeightedLeastConnections();
         testUnhealthyBackendIsSkipped();
