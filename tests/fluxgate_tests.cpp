@@ -66,6 +66,9 @@ void testConfigParser() {
     require(config.maxConnections == 4096U && config.pendingPerWorker == 1024U,
             "existing configurations did not get admission defaults");
     require(config.bufferSize == 8192U, "buffer size was not parsed");
+    require(config.bufferInitialSize == 0 && config.initialBufferBytes() == config.bufferSize &&
+                config.bufferBudgetBytes == 0 && config.sessionCachePerWorker == 0,
+            "existing configurations must retain fixed buffers and disabled caching");
     require(config.shutdownTimeoutMs == 5000, "missing shutdown timeout did not use the default");
     require(config.healthCheckFailureThreshold == 3U, "health failure threshold was not parsed");
     require(config.healthCheckSuccessThreshold == 2U, "health success threshold was not parsed");

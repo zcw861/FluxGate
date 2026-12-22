@@ -1024,6 +1024,32 @@ def test_buffer_budget(binary):
             assert client.recv(1) == b"s"
 
 
+def test_memory_reload(binary):
+    admin = management_port()
+    with gateway(binary, management_port=admin, buffer_size=65536, buffer_initial_size=4096,
+                 session_cache_per_worker=1, buffer_budget_bytes=131072) as (process, backend, port, log):
+        config = log.with_name("gateway.conf")
+        original = config.read_text(encoding="utf-8")
+        changes = (("session_cache_per_worker", 1, 2), ("buffer_initial_size", 4096, 16384),
+                   ("buffer_budget_bytes", 131072, 262144))
+        with connection(backend, port) as (client, upstream):
+            for count, (name, old, new) in enumerate(changes, 1):
+                updated = original.replace(f"{name} = {old}", f"{name} = {new}")
+                assert updated != original
+                config.write_text(updated + "draining=true\n", encoding="utf-8")
+                process.send_signal(signal.SIGHUP)
+                wait_until(lambda: log.read_text(encoding="utf-8").count("reload cannot change server") == count,
+                           f"{name} unexpectedly reloaded")
+                assert "fluxgate_routing_generation 1\n" in management_get(admin, "/metrics")[2]
+                upstream.sendall(bytes([count]))
+                assert client.recv(1) == bytes([count])
+                with connection(backend, port) as (other, target):
+                    other.sendall(b"x")
+                    assert target.recv(1) == b"x"
+                    assert memory_metrics(admin)["fluxgate_buffer_bytes"] == 16384
+                wait_until(lambda: memory_metrics(admin)["fluxgate_buffer_bytes"] == 8192, "buffer not released")
+
+
 def test_latency_metrics(binary):
     admin = management_port()
     with gateway(binary, workers=2, management_port=admin, latency_sample_interval=1) as (_, backend, port, _):
@@ -1316,6 +1342,7 @@ if __name__ == "__main__":
                  test_tiered_buffer,
                  test_buffer_shrink,
                  test_buffer_budget,
+                 test_memory_reload,
                  test_latency_metrics,
                  test_management_backend_unavailable, test_management_waits_for_first_probe, test_backend_drain_reload):
         test(sys.argv[1])
