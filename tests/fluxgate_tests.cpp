@@ -375,6 +375,14 @@ void testDispatchHistory() {
     require(!current.preferNext(16, other, 1, now, microseconds(10)), "both queues already delayed");
     require(!current.preferNext(1, other, 1, now, microseconds(1)), "equal depth changed rotation");
     require(current.preferNext(1, other, 0, now, microseconds(1)), "stale history on an empty queue");
+    //候选队头已等待较久，后64条却刚刚入队，不能把可见下界当成实际队头等待时间。
+    fluxgate::DispatchHistory neighbor;
+    neighbor.record(start);
+    for (int i = 0; i < 64; ++i) {
+        neighbor.record(now - microseconds(1));
+    }
+    require(!current.preferNext(80, neighbor, 65, now, microseconds(50)), "unseen old head ignored");
+    require(current.preferNext(80, neighbor, 64, now, microseconds(50)), "visible fresh head ignored");
 }
 
 void testQueueTimeout() {

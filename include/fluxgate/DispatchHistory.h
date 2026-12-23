@@ -29,7 +29,9 @@ public:
 
     bool preferNext(std::size_t depth, const DispatchHistory& other, std::size_t otherDepth,
                     Clock::time_point now, Clock::duration threshold) const noexcept {
-        return otherDepth < depth && wait(depth, now) >= threshold && other.wait(otherDepth, now) < threshold;
+        //下界足以确认原队列已超阈，但不能证明候选队列未超阈。候选队头必须仍在窗口内。
+        return otherDepth < depth && otherDepth <= other.times_.size() &&
+               wait(depth, now) >= threshold && other.wait(otherDepth, now) < threshold;
     }
 
 private:
