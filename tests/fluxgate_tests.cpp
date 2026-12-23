@@ -21,6 +21,7 @@
 #include "fluxgate/BackendPool.h"
 #include "fluxgate/ByteBuffer.h"
 #include "fluxgate/Config.h"
+#include "fluxgate/DispatchHistory.h"
 #include "fluxgate/Net.h"
 #include "fluxgate/ProxySession.h"
 #include "fluxgate/SourceTable.h"
@@ -290,6 +291,25 @@ void testWarningBatch() {
     require(!batch.active() && batch.record(start) && batch.total() == 1, "warning episode not reset");
     fluxgate::WarningBatch verbose(0);
     require(verbose.record(start) && verbose.record(start), "per-event logging disabled");
+}
+
+void testDispatchHistory() {
+    using namespace std::chrono;
+    fluxgate::DispatchHistory current, other;
+    const auto start = steady_clock::now();
+    for (int i = 0; i < 100; ++i) {
+        current.record(start + microseconds(i));
+    }
+    const auto now = start + microseconds(100);
+    require(current.wait(0, now) == microseconds(0) && current.wait(1, now) == microseconds(1) &&
+                current.wait(64, now) == microseconds(64) && current.wait(80, now) == microseconds(64),
+            "dispatch window lost FIFO ordering on wrap");
+    other.record(now - microseconds(10));
+    require(current.preferNext(16, other, 1, now, microseconds(16)), "missed threshold boundary");
+    require(!current.preferNext(16, other, 1, now, microseconds(17)), "diverted a fresh batch");
+    require(!current.preferNext(16, other, 1, now, microseconds(10)), "both queues already delayed");
+    require(!current.preferNext(1, other, 1, now, microseconds(1)), "equal depth changed rotation");
+    require(current.preferNext(1, other, 0, now, microseconds(1)), "stale history on an empty queue");
 }
 
 void testQueueTimeout() {
@@ -801,6 +821,7 @@ int main() {
         testLatencySampling();
         testWarningBatch();
         testQueueTimeout();
+        testDispatchHistory();
         testWorkerAdmissionOwnership();
         testTcpSocketFlags();
         testByteBufferCompaction();

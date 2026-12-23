@@ -886,6 +886,7 @@ def test_admission_settings(binary):
                "source_burst=1", "source_rate=1\nsource_burst=3\nsource_idle_seconds=2",
                "source_max_connections=1000001", "source_table_capacity=0", "source_idle_seconds=0",
                "max_connecting=-1", "queue_timeout_ms=60001", "warning_interval_ms=-1",
+               "dispatch_wait_us=-1", "dispatch_wait_us=60000001",
                "buffer_initial_size=1", "buffer_initial_size=8192\nbuffer_size=4096",
                "buffer_budget_bytes=-1", "buffer_budget_bytes=8191\nbuffer_initial_size=4096")
     with tempfile.TemporaryDirectory(prefix="fluxgate-limits-") as directory:
@@ -1068,6 +1069,20 @@ def test_memory_reload(binary):
                     assert target.recv(1) == b"x"
                     assert memory_metrics(admin)["fluxgate_buffer_bytes"] == 16384
                 wait_until(lambda: memory_metrics(admin)["fluxgate_buffer_bytes"] == 8192, "buffer not released")
+
+
+def test_dispatch_wait(binary):
+    admin = management_port()
+    with gateway(binary, workers=2, dispatch_wait_us=1, pending_per_worker=4,
+                 management_port=admin) as (_, backend, port, _):
+        # 连续跨过时间窗口与多个队列回绕，启用调度计时不应打开延迟直方图。
+        for i in range(160):
+            with connection(backend, port) as (client, upstream):
+                upstream.sendall(bytes([i]))
+                assert client.recv(1) == bytes([i])
+        wait_until(lambda: "fluxgate_connections_in_use 0\n" in management_get(admin, "/metrics")[2],
+                   "dispatch retained connection permits")
+        assert "fluxgate_queue_wait_seconds" not in management_get(admin, "/metrics")[2]
 
 
 def test_latency_metrics(binary):
@@ -1370,6 +1385,7 @@ if __name__ == "__main__":
                  test_buffer_budget,
                  test_memory_reload,
                  test_latency_metrics,
+                 test_dispatch_wait,
                  test_management_backend_unavailable, test_management_waits_for_first_probe, test_backend_drain_reload):
         test(sys.argv[1])
         print(f"{test.__name__} passed", flush=True)
