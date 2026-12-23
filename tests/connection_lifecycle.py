@@ -1048,11 +1048,13 @@ def test_buffer_budget(binary):
 def test_memory_reload(binary):
     admin = management_port()
     with gateway(binary, management_port=admin, buffer_size=65536, buffer_initial_size=4096,
-                 session_cache_per_worker=1, buffer_budget_bytes=131072) as (process, backend, port, log):
+                 session_cache_per_worker=1, buffer_budget_bytes=131072, dispatch_wait_us=500,
+                 adaptive_batch=1) as (process, backend, port, log):
         config = log.with_name("gateway.conf")
         original = config.read_text(encoding="utf-8")
         changes = (("session_cache_per_worker", 1, 2), ("buffer_initial_size", 4096, 16384),
-                   ("buffer_budget_bytes", 131072, 262144))
+                   ("buffer_budget_bytes", 131072, 262144), ("dispatch_wait_us", 500, 0),
+                   ("adaptive_batch", 1, 0))
         with connection(backend, port) as (client, upstream):
             for count, (name, old, new) in enumerate(changes, 1):
                 updated = original.replace(f"{name} = {old}", f"{name} = {new}")
@@ -1069,6 +1071,38 @@ def test_memory_reload(binary):
                     assert target.recv(1) == b"x"
                     assert memory_metrics(admin)["fluxgate_buffer_bytes"] == 16384
                 wait_until(lambda: memory_metrics(admin)["fluxgate_buffer_bytes"] == 8192, "buffer not released")
+
+
+def test_scheduling_drain(binary):
+    admin = management_port()
+    with gateway(binary, workers=2, max_events=16, dispatch_wait_us=100, adaptive_batch=1,
+                 management_port=admin, latency_sample_interval=1, buffer_initial_size=4096,
+                 buffer_size=65536, buffer_budget_bytes=128 * 8192, session_cache_per_worker=16,
+                 backlog=256, shutdown_timeout_ms=4000, log_level="info") as (process, backend, port, log):
+        with ExitStack() as stack:
+            clients = []
+            for i in range(128):
+                client = stack.enter_context(socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT))
+                client.sendall(bytes([i]))
+                client.shutdown(socket.SHUT_WR)
+                clients.append(client)
+            # 先让所有连接完成接入，后端在网关启动排空之后再应答。
+            wait_until(lambda: "fluxgate_connections_accepted_total 128\n" in management_get(admin, "/metrics")[2],
+                       "acceptor did not publish the burst")
+            process.terminate()
+            wait_until(lambda: "shutdown requested" in log.read_text(), "missing drain start")
+            for _ in clients:
+                with backend.accept()[0] as target:
+                    target.settimeout(IO_TIMEOUT)
+                    frame = target.recv(1)
+                    assert frame and target.recv(1) == b""
+                    target.sendall(frame)
+            for i, client in enumerate(clients):
+                assert client.recv(1) == bytes([i]) and client.recv(1) == b""
+            assert process.wait(timeout=IO_TIMEOUT) == 0
+        output = log.read_text()
+        assert "drain deadline reached" not in output
+        assert "final metrics accepted=128 active=0 rejected=0" in output and "connections_in_use=0 " in output
 
 
 def test_adaptive_batch(binary):
@@ -1414,6 +1448,7 @@ if __name__ == "__main__":
                  test_latency_metrics,
                  test_dispatch_wait,
                  test_adaptive_batch,
+                 test_scheduling_drain,
                  test_management_backend_unavailable, test_management_waits_for_first_probe, test_backend_drain_reload):
         test(sys.argv[1])
         print(f"{test.__name__} passed", flush=True)

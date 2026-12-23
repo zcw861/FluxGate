@@ -69,6 +69,7 @@ void testConfigParser() {
     require(config.maxConnections == 4096U && config.pendingPerWorker == 1024U,
             "existing configurations did not get admission defaults");
     require(config.bufferSize == 8192U, "buffer size was not parsed");
+    require(config.dispatchWaitUs == 0 && !config.adaptiveBatch, "legacy scheduling defaults changed");
     require(config.bufferInitialSize == 0 && config.initialBufferBytes() == config.bufferSize &&
                 config.bufferBudgetBytes == 0 && config.sessionCachePerWorker == 0,
             "existing configurations must retain fixed buffers and disabled caching");
@@ -417,7 +418,7 @@ void testQueueTimeout() {
     }
 }
 
-void testWorkerAdmissionOwnership() {
+void testWorkerAdmissionOwnership(bool adaptive) {
     fluxgate::UniqueFd listener(fluxgate::createListenSocket("127.0.0.1", 0, 16));
     sockaddr_in address{};
     socklen_t length = sizeof(address);
@@ -430,6 +431,7 @@ void testWorkerAdmissionOwnership() {
     fluxgate::AppConfig config;
     config.latencySampleInterval = 1;
     config.maxConnecting = 1;
+    config.adaptiveBatch = adaptive;
     fluxgate::ConnectionBudget dialing(1);
     fluxgate::BufferBudget buffers(0);
     fluxgate::Worker worker(0, config, pool, metrics, backoff, dialing, buffers);
@@ -888,7 +890,8 @@ int main() {
         testDispatchHistory();
         testAdmissionBatch();
         testDispatchNotifications();
-        testWorkerAdmissionOwnership();
+        testWorkerAdmissionOwnership(false);
+        testWorkerAdmissionOwnership(true);
         testTcpSocketFlags();
         testByteBufferCompaction();
         testBufferTiers();

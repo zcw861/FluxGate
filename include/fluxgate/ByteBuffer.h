@@ -63,7 +63,7 @@ public:
     void consume(std::size_t bytes) {
         readIndex_ += bytes;
         if (readIndex_ == writeIndex_) {
-            //恰好填满初始档的下一批还会触发扩容，不能把它算作小批。
+            //整档流量附近保留当前容量，避免轻微波动导致反复换档。
             if (capacity_ > initial_) {
                 smallDrains_ = !compacted_ && writeIndex_ < initial_ ? smallDrains_ + 1 : 0;
             }
