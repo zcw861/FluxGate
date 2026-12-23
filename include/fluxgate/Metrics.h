@@ -58,6 +58,11 @@ struct ForwardingCounters {
     LatencyHistogram upstreamConnect;
     LatencyHistogram firstResponse;
     LatencyHistogram loopWork;
+    //与循环采样共用开关，开启后按整批计数，不按采样间隔缩放。
+    std::atomic<std::uint64_t> admitted{0};
+    std::atomic<std::uint64_t> batchYields{0};
+    std::atomic<std::uint64_t> wakeups{0};
+    std::atomic<std::uint64_t> wakeSignals{0};
     MemoryCounters memory;
     std::array<char, 64> padding{};
 };

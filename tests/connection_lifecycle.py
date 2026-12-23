@@ -1102,6 +1102,10 @@ def test_latency_metrics(binary):
         for i in range(2):
             label = f'{{worker="{i}"}}'
             assert data["fluxgate_worker_pending_connections" + label] == "0"
+            assert int(data["fluxgate_worker_admitted_total" + label]) == (16, 2)[i]
+            assert 0 < int(data["fluxgate_worker_wakeups_total" + label]) <= int(
+                data["fluxgate_worker_wake_signals_total" + label])
+            assert data["fluxgate_worker_batch_yields_total" + label] == "0"
             assert int(data["fluxgate_worker_loop_seconds_count" + label]) > 0
 
 
@@ -1135,6 +1139,7 @@ def test_management(binary):
             status, content_type, metrics = management_get(admin_port, "/metrics")
             assert status == 200 and "version=0.0.4" in content_type
             assert "fluxgate_queue_wait_seconds" not in metrics, "sampling should be opt-in"
+            assert "fluxgate_worker_admitted_total" not in metrics, "scheduling counters require observation"
             for sample in (
                 "fluxgate_connection_limit 1",
                 "fluxgate_connections_in_use 1",

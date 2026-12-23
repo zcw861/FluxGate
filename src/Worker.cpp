@@ -175,7 +175,18 @@ void Worker::run() {
             const std::uint64_t key = event.data.u64;
             if (key == 0) {
                 std::uint64_t value = 0;
-                while (::read(wakeFd_.get(), &value, sizeof(value)) < 0 && errno == EINTR) {}
+                ssize_t result;
+                do {
+                    result = ::read(wakeFd_.get(), &value, sizeof(value));
+                } while (result < 0 && errno == EINTR);
+                if (metrics_.latencyEnabled() && result == static_cast<ssize_t>(sizeof(value))) {
+                    //一次读取可能合并多个生产者通知。计数只由本Worker发布。
+                    auto& counters = forwardingCounters_;
+                    counters.wakeups.store(counters.wakeups.load(std::memory_order_relaxed) + 1,
+                                           std::memory_order_relaxed);
+                    counters.wakeSignals.store(counters.wakeSignals.load(std::memory_order_relaxed) + value,
+                                               std::memory_order_relaxed);
+                }
                 continue;
             }
 
@@ -225,6 +236,15 @@ void Worker::run() {
 
         const auto admitted = drainQueue(admissionLimit);
         moreAdmissions = admitted == admissionLimit;
+        if (metrics_.latencyEnabled() && admitted) {
+            auto& counters = forwardingCounters_;
+            counters.admitted.store(counters.admitted.load(std::memory_order_relaxed) + admitted,
+                                    std::memory_order_relaxed);
+            if (moreAdmissions && !queue_.empty()) {
+                counters.batchYields.store(counters.batchYields.load(std::memory_order_relaxed) + 1,
+                                           std::memory_order_relaxed);
+            }
+        }
         //上一批用满只决定是否立即轮询。按本轮实际接管数统计，覆盖通知失败后超时接管的情况。
         if ((count > 0 || admitted > 0 || deadlineDue) && loopSamples.next()) {
             forwardingCounters_.loopWork.observe(Clock::now() - now);

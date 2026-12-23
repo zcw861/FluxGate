@@ -215,6 +215,18 @@ void Metrics::writePrometheus(std::ostream& stream) const {
         return;
     }
 
+    const auto workerCounter = [&](const char* name, std::atomic<std::uint64_t> ForwardingCounters::*member) {
+        stream << "# TYPE " << name << " counter\n";
+        for (std::size_t i = 0; i < workerCount_; ++i) {
+            stream << name << "{worker=\"" << i << "\"} "
+                   << (forwardingCounters_[i].*member).load(std::memory_order_relaxed) << '\n';
+        }
+    };
+    workerCounter("fluxgate_worker_admitted_total", &ForwardingCounters::admitted);
+    workerCounter("fluxgate_worker_batch_yields_total", &ForwardingCounters::batchYields);
+    workerCounter("fluxgate_worker_wakeups_total", &ForwardingCounters::wakeups);
+    workerCounter("fluxgate_worker_wake_signals_total", &ForwardingCounters::wakeSignals);
+
     //连接阶段按进程合并，避免为每个后端或来源地址生成时间序列。
     const auto precision = stream.precision();
     stream << std::setprecision(15)
