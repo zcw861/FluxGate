@@ -67,22 +67,23 @@ void ProxySession::replaceConnectingUpstream(UniqueFd fd, bool connecting, Backe
     upstreamConnecting_ = connecting;
     retried_ = true;
     if (!connecting) {
-        onConnected(latency);
+        onConnected(latency, std::chrono::steady_clock::now());
     }
 }
 
 //切换上游也沿用首个建连起点。只对最终成功计一次，复用更新空闲期限时读取的时间。
-void ProxySession::onConnected(LatencyHistogram& latency) {
+void ProxySession::onConnected(LatencyHistogram& latency, std::chrono::steady_clock::time_point now) {
     connectingPermit_.reset();
     backend_->recordConnectSuccess();
-    touch();
+    lastActivity_ = now;
     if (client_.sampled()) {
         latency.observe(lastActivity_ - createdAt_);
     }
 }
 
 //统一处理两个端点的事件，由持有会话所有权的 Worker 回收完成或出错的连接。
-SessionResult ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& metrics, ForwardingCounters& forwarding) {
+SessionResult ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& metrics, ForwardingCounters& forwarding,
+                                       std::chrono::milliseconds connectTimeout) {
     const bool clientSide = fd == clientFd();
     if (!clientSide && fd != upstreamFd_.get()) {
         return SessionResult::IoError;
@@ -93,7 +94,7 @@ SessionResult ProxySession::handleEvent(int fd, std::uint32_t events, Metrics& m
         if ((events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) == 0U) {
             return SessionResult::Open;
         }
-        const auto result = finishUpstreamConnect(metrics, forwarding.upstreamConnect);
+        const auto result = finishUpstreamConnect(metrics, forwarding.upstreamConnect, connectTimeout);
         if (result != SessionResult::Open) {
             return result;
         }
@@ -187,7 +188,8 @@ bool ProxySession::connectTimedOut(std::chrono::milliseconds timeout, std::chron
     return upstreamConnecting_ && now >= createdAt_ + timeout;
 }
 
-SessionResult ProxySession::finishUpstreamConnect(Metrics& metrics, LatencyHistogram& latency) {
+SessionResult ProxySession::finishUpstreamConnect(Metrics& metrics, LatencyHistogram& latency,
+                                                 std::chrono::milliseconds connectTimeout) {
     int error = 0;
     socklen_t length = sizeof(error);
     if (::getsockopt(upstreamFd_.get(), SOL_SOCKET, SO_ERROR, &error, &length) < 0) {
@@ -205,12 +207,17 @@ SessionResult ProxySession::finishUpstreamConnect(Metrics& metrics, LatencyHisto
         return SessionResult::ConnectError;
     }
 
+    //批首的时间可能已经过期。确认成功和转发缓存前复核首次起点，超时交给Worker统一回收。
+    const auto now = std::chrono::steady_clock::now();
+    if (connectTimedOut(connectTimeout, now)) {
+        return SessionResult::ConnectTimeout;
+    }
     upstreamConnecting_ = false;
     metrics.onConnected();
     if (retried_) {
         metrics.onConnectRetrySuccess();
     }
-    onConnected(latency);
+    onConnected(latency, now);
     FG_LOG_DEBUG("session=%llu connected backend=%s",
                  static_cast<unsigned long long>(id_), backend_->name().c_str());
     return SessionResult::Open;

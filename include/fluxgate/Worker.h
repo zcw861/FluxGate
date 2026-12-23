@@ -70,7 +70,7 @@ private:
     bool drainExpired() const;
     std::size_t drainQueue(std::size_t limit); //返回本轮实际接管数，用满限额时立即处理下一轮。
     void createSession(ClientConnection client); //选择后端、发起连接并注册两个Socket。
-    UpstreamAttempt openUpstream(Backend& backend);
+    UpstreamAttempt openUpstream(Backend& backend, Clock::time_point deadline);
     void finishWarnings(WarningBatch& batch, const char* reason, const char* state);
     void recordBackendFailure(Backend& backend, int error);
     BackendLease retryBackend(const Backend& failed, Clock::time_point deadline);

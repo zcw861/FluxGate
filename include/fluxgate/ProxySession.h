@@ -87,9 +87,11 @@ public:
      * @param events epoll 返回的事件位集合。
      * @param metrics 用于记录上游建连结果。
      * @param forwarding 所属 Worker 独占写入的双向字节计数。
+     * @param connectTimeout 首次建连和备用节点共用的总时限。
      * @return Open 表示继续转发，其他返回值说明回收原因。
      */
-    SessionResult handleEvent(int fd, std::uint32_t events, Metrics& metrics, ForwardingCounters& forwarding);
+    SessionResult handleEvent(int fd, std::uint32_t events, Metrics& metrics, ForwardingCounters& forwarding,
+                              std::chrono::milliseconds connectTimeout);
 
     /** @brief 根据缓冲区和半关闭状态计算客户端 Socket 当前应关注的 epoll 事件。 */
     std::uint32_t clientEvents() const;
@@ -108,8 +110,9 @@ private:
         Error
     };
 
-    SessionResult finishUpstreamConnect(Metrics& metrics, LatencyHistogram& latency);
-    void onConnected(LatencyHistogram& latency);
+    SessionResult finishUpstreamConnect(Metrics& metrics, LatencyHistogram& latency,
+                                        std::chrono::milliseconds connectTimeout);
+    void onConnected(LatencyHistogram& latency, std::chrono::steady_clock::time_point now);
     ReadResult readInto(int fd, ByteBuffer& buffer);
     bool writeFrom(int fd, ByteBuffer& buffer, ForwardingCounters& forwarding);
     bool updateHalfClose(); //在一侧读 EOF 且缓存排空后，关闭另一侧写方向。

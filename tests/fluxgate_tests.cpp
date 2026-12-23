@@ -688,6 +688,45 @@ void testShrinkAfterBudgetRecovery() {
     require(budget.inUse() == 0 && memory.bufferBytes == 0, "shrink retained capacity");
 }
 
+//主动回拨首次建连起点，模拟同一批次中较晚才处理的可写事件，无需依赖内核重传时序。
+void testLateConnect(bool retry) {
+    using namespace fluxgate;
+    int pair[2];
+    constexpr int flags = SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC;
+    require(::socketpair(AF_UNIX, flags, 0, pair) == 0, "late connect client socketpair failed");
+    UniqueFd clientFd(pair[0]), clientPeer(pair[1]);
+    require(::socketpair(AF_UNIX, flags, 0, pair) == 0, "late connect backend socketpair failed");
+    UniqueFd first(pair[0]), peer(pair[1]);
+    BackendPool pool({{"first", "127.0.0.1", 19001, 1U}, {"next", "127.0.0.1", 19002, 1U}});
+    const auto view = pool.routing();
+    view->backends[1].backend->setHealthy(true);
+    Metrics metrics(1);
+    auto& counters = metrics.forwardingCounters(0);
+    ConnectionBudget budget(1);
+    ClientConnection client{budget.tryAcquire(), std::move(clientFd), "timeout"};
+    client.latencySampled = true;
+    const auto start = std::chrono::steady_clock::now() - std::chrono::seconds(2);
+    ProxySession session(1, std::move(client), std::move(first), true, pool.acquire(), 4096, start);
+    metrics.onOpened(true);
+    const std::chrono::milliseconds timeout(100);
+    require(::send(clientPeer.get(), "x", 1, 0) == 1 &&
+                session.handleEvent(session.clientFd(), EPOLLIN, metrics, counters, timeout) == SessionResult::Open,
+            "unable to buffer client request");
+    if (retry) {
+        require(::socketpair(AF_UNIX, flags, 0, pair) == 0, "late retry socketpair failed");
+        peer.reset(pair[1]);
+        session.replaceConnectingUpstream(UniqueFd(pair[0]), true, pool.acquire(&session.backend()),
+                                           counters.upstreamConnect);
+    }
+    const auto result = session.handleEvent(session.upstreamFd(), EPOLLOUT, metrics, counters, timeout);
+    require(result == SessionResult::ConnectTimeout && session.connecting(), "late connect accepted");
+    require(session.backend().totalConnections() == 0 && counters.upstreamConnect.snapshot().cumulative.back() == 0,
+            "late connect was counted as success");
+    char data;
+    require(::recv(peer.get(), &data, 1, 0) < 0 && errno == EAGAIN, "request forwarded after connect timeout");
+    metrics.onClosed(result, session.connecting());
+}
+
 void testImmediateRelay() {
     int pair[2];
     constexpr int flags = SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC;
@@ -710,8 +749,8 @@ void testImmediateRelay() {
         char received[sizeof(payload)];
         require(::send(sender, payload, sizeof(payload), 0) == static_cast<ssize_t>(sizeof(payload)),
                 "could not send proxy input");
-        require(session.handleEvent(source, EPOLLIN, metrics, metrics.forwardingCounters(0)) ==
-                    fluxgate::SessionResult::Open,
+        require(session.handleEvent(source, EPOLLIN, metrics, metrics.forwardingCounters(0),
+                                    std::chrono::seconds(3)) == fluxgate::SessionResult::Open,
                 "proxy closed while receiving data");
         require(::recv(receiver, received, sizeof(received), 0) == static_cast<ssize_t>(sizeof(received)) &&
                     std::memcmp(payload, received, sizeof(payload)) == 0,
@@ -979,6 +1018,8 @@ int main() {
         testBufferBudget();
         testBufferShrink();
         testShrinkAfterBudgetRecovery();
+        testLateConnect(false);
+        testLateConnect(true);
         testImmediateRelay();
         testBackendSelectionReference(false);
         testBackendSelectionReference(true);

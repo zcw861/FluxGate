@@ -208,9 +208,13 @@ void Worker::run() {
             }
             const int fd = upstream ? session.upstreamFd() : session.clientFd();
             const bool wasConnecting = session.connecting();
-            auto result = session.handleEvent(fd, event.events, metrics_, forwardingCounters_);
+            auto result = session.handleEvent(fd, event.events, metrics_, forwardingCounters_,
+                                              std::chrono::milliseconds(config_.connectTimeoutMs));
             if (result != SessionResult::Open) {
-                if (result == SessionResult::ConnectError) {
+                if (result == SessionResult::ConnectTimeout) {
+                    recordBackendFailure(session.backend(), ETIMEDOUT);
+                    metrics_.onConnectFailure();
+                } else if (result == SessionResult::ConnectError) {
                     recordBackendFailure(session.backend(), session.connectError());
                     if (!session.retried()) {
                         result = retryUpstream(entry);
@@ -337,15 +341,16 @@ void Worker::createSession(ClientConnection client) {
         return;
     }
     const auto startedAt = Clock::now();
-    auto attempt = openUpstream(*backend);
+    const auto deadline = startedAt + std::chrono::milliseconds(config_.connectTimeoutMs);
+    auto attempt = openUpstream(*backend, deadline);
     bool retried = false;
     if (attempt.result == SessionResult::ConnectError) {
-        auto alternate = retryBackend(*backend, startedAt + std::chrono::milliseconds(config_.connectTimeoutMs));
+        auto alternate = retryBackend(*backend, deadline);
         if (alternate.valid()) {
             metrics_.onConnectRetry();
             retried = true;
             backend = std::move(alternate);
-            attempt = openUpstream(*backend);
+            attempt = openUpstream(*backend, deadline);
         }
     }
     if (attempt.result != SessionResult::Open) {
@@ -402,10 +407,17 @@ void Worker::createSession(ClientConnection client) {
                  session.backend().name().c_str(), session.backend().endpoint().text.c_str());
 }
 
-Worker::UpstreamAttempt Worker::openUpstream(Backend& backend) {
+Worker::UpstreamAttempt Worker::openUpstream(Backend& backend, Clock::time_point deadline) {
     try {
         const auto result = connectNonBlocking(backend.endpoint());
-        return {UniqueFd(result.fd), result.connecting, SessionResult::Open};
+        UniqueFd fd(result.fd);
+        //同步成功没有后续EPOLLOUT可供核对，首次和切换都在此处守住同一个截止时间。
+        if (!result.connecting && Clock::now() >= deadline) {
+            recordBackendFailure(backend, ETIMEDOUT);
+            metrics_.onConnectFailure();
+            return {UniqueFd(), false, SessionResult::ConnectTimeout};
+        }
+        return {std::move(fd), result.connecting, SessionResult::Open};
     } catch (const std::exception& error) {
         metrics_.onConnectFailure();
         const auto* systemError = dynamic_cast<const std::system_error*>(&error);
@@ -472,12 +484,13 @@ BackendLease Worker::retryBackend(const Backend& failed, Clock::time_point deadl
 
 SessionResult Worker::retryUpstream(RegisteredSession& entry) {
     auto& session = *entry.session;
-    auto backend = retryBackend(session.backend(), sessionDeadline(session));
+    const auto deadline = sessionDeadline(session);
+    auto backend = retryBackend(session.backend(), deadline);
     if (!backend.valid()) {
         return SessionResult::ConnectError;
     }
     metrics_.onConnectRetry();
-    auto attempt = openUpstream(*backend);
+    auto attempt = openUpstream(*backend, deadline);
     if (attempt.result != SessionResult::Open) {
         return attempt.result;
     }
