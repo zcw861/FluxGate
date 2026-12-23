@@ -219,6 +219,20 @@ SessionResult ProxySession::finishUpstreamConnect(Metrics& metrics, LatencyHisto
 //循环recv直到内核无更多数据、缓冲区满、EOF或错误，适配epoll水平触发模式。
 ProxySession::ReadResult ProxySession::readInto(int fd, ByteBuffer& buffer) {
     for (;;) {
+        //恰好填满时可能没有后续数据。确认下一个字节已到达再升档，避免挤占新会话额度。
+        if (buffer.canGrow() && buffer.full()) {
+            char next;
+            const auto pending = ::recv(fd, &next, 1, MSG_PEEK | MSG_DONTWAIT);
+            if (pending == 0) {
+                return ReadResult::Eof;
+            }
+            if (pending < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return errno == EAGAIN || errno == EWOULDBLOCK ? ReadResult::Open : ReadResult::Error;
+            }
+        }
         buffer.makeWritable();
         if (buffer.writableBytes() == 0U) {
             return ReadResult::Open;

@@ -961,6 +961,26 @@ def test_session_pool(binary):
             assert counters["fluxgate_session_allocations_total"] == cycle + 2
 
 
+def test_exact_buffer_fill(binary):
+    admin = management_port()
+    with gateway(binary, workers=1, management_port=admin, buffer_initial_size=4096,
+                 buffer_size=65536, buffer_budget_bytes=24576) as (_, backend, port, _):
+        with connection(backend, port) as (client, upstream):
+            frame = bytes(range(256)) * 16
+            client.sendall(frame)
+            with upstream.makefile("rb") as stream:
+                assert stream.read(len(frame)) == frame
+            snapshot = memory_metrics(admin)
+            assert snapshot["fluxgate_buffer_bytes"] == 8192
+            assert snapshot["fluxgate_buffer_allocations_total"] == 2
+            with connection(backend, port) as (other, target):
+                target.sendall(b"x")
+                assert other.recv(1) == b"x"
+                assert limit_count(admin, "buffer_budget") == 0
+            transfer_and_half_close(upstream, client, frame)
+            transfer_and_half_close(client, upstream, frame)
+
+
 def test_tiered_buffer(binary):
     admin = management_port()
     with gateway(binary, management_port=admin, buffer_initial_size=4096, buffer_size=65536) as (_, backend, port, _):
@@ -1340,6 +1360,7 @@ if __name__ == "__main__":
                  test_memory_metrics,
                  test_session_pool,
                  test_tiered_buffer,
+                 test_exact_buffer_fill,
                  test_buffer_shrink,
                  test_buffer_budget,
                  test_memory_reload,

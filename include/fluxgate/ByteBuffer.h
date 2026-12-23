@@ -45,6 +45,7 @@ public:
 
     bool empty() const { return readableBytes() == 0; }
     bool full() const { return readableBytes() == capacity_; }
+    bool canGrow() const noexcept { return capacity_ < limit_; }
 
     /** @brief 返回待发送数据起始地址，供 send() 使用。 */
     const char* readData() const { return storage_.get() + readIndex_; }
