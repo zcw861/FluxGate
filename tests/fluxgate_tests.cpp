@@ -733,6 +733,79 @@ void testImmediateRelay() {
     require(response.snapshot().cumulative.back() == 1, "response was counted twice");
 }
 
+//用独立的全量扫描对照大池选路。权重1到4都整除12，可将分数精确换算为整数。
+void testBackendSelectionReference(bool drain) {
+    const std::size_t count = 256;
+    std::vector<fluxgate::BackendConfig> configs;
+    std::vector<std::size_t> order;
+    for (std::size_t i = 0; i < count; ++i) {
+        configs.emplace_back("node" + std::to_string(i), "127.0.0.1", static_cast<std::uint16_t>(19000 + i),
+                             1 + i % 4, drain && i % 11 == 0);
+        if (!configs.back().draining) {
+            order.push_back(i);
+        }
+    }
+    fluxgate::BackendPool pool(configs);
+    const auto routing = pool.routing();
+    const auto& routes = routing->backends;
+    //节点2保留首探前状态，普通选路允许使用，故障切换必须跳过。
+    for (std::size_t i = 0; i < count; ++i) {
+        if (i != 2) {
+            routes[i].backend->setHealthy(i % 13 != 0);
+        }
+    }
+
+    std::vector<fluxgate::BackendLease> leases;
+    std::vector<std::size_t> active(count), owners;
+    for (std::size_t turn = 0; turn < 1024; ++turn) {
+        if (turn == 512) {
+            //两个线程各归还四分之一的租约。等归还完成再对照，结果与线程调度无关。
+            const auto release = [&](std::size_t first) {
+                for (std::size_t i = first; i < leases.size(); i += 4) {
+                    leases[i].reset();
+                }
+            };
+            std::thread worker(release, 0U);
+            release(1);
+            worker.join();
+            for (std::size_t i = 0; i < owners.size(); ++i) {
+                if (i % 4 < 2) {
+                    --active[owners[i]];
+                }
+            }
+            for (std::size_t i = 0; i < count; ++i) {
+                require(routes[i].backend->activeConnections() == active[i], "concurrent lease release changed counts");
+            }
+        }
+
+        const bool retry = turn % 4 == 0;
+        const auto excluded = retry ? order[turn % order.size()] : count;
+        std::size_t expected = count;
+        std::size_t best = 0;
+        for (std::size_t offset = 0; offset < order.size(); ++offset) {
+            const auto i = order[(turn + offset) % order.size()];
+            if (i == excluded || i % 13 == 0 || (retry && i == 2)) {
+                continue;
+            }
+            const auto score = active[i] * 12 / configs[i].weight;
+            if (expected == count || score < best) {
+                expected = i;
+                best = score;
+            }
+        }
+        auto lease = pool.acquire(retry ? routes[excluded].backend.get() : nullptr);
+        require(expected < count && lease.valid() && &*lease == routes[expected].backend.get(),
+                "weighted selection disagreed with reference at turn " + std::to_string(turn));
+        ++active[expected];
+        owners.push_back(expected);
+        leases.push_back(std::move(lease));
+    }
+    leases.clear();
+    for (const auto& route : routes) {
+        require(route.backend->activeConnections() == 0, "large pool leaked a lease");
+    }
+}
+
 //权重 1:2 的两个空闲节点获得 6 个租约后，期望分配为 2:4。
 void testWeightedLeastConnections() {
     std::vector<fluxgate::BackendConfig> configs;
@@ -907,6 +980,8 @@ int main() {
         testBufferShrink();
         testShrinkAfterBudgetRecovery();
         testImmediateRelay();
+        testBackendSelectionReference(false);
+        testBackendSelectionReference(true);
         testWeightedLeastConnections();
         testUnhealthyBackendIsSkipped();
         testBackendSelectionWrapsPastExcludedNode();

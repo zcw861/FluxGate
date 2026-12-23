@@ -12,6 +12,53 @@
 namespace fluxgate {
 namespace {
 
+//调用方持有选路锁。两个区间共享最优节点，遇到零连接就停止整个扫描。
+const BackendRoute* selectLargePool(const BackendRouting& routing, const Backend* excluded, std::size_t position) {
+    const auto& candidates = routing.candidates;
+    const auto count = candidates.size();
+    const BackendRoute* selected = nullptr;
+    //无排空节点时，候选下标就是路由下标。按轮转起点分两段，内层无需逐个判断回绕。
+    const bool dense = count == routing.backends.size();
+    std::size_t selectedUpper = 0;
+    const auto scan = [&](std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i) {
+            const auto& candidate = routing.backends[dense ? i : candidates[i]];
+            if (candidate.backend.get() == excluded ||
+                !(excluded ? candidate.backend->healthy() : candidate.backend->routable())) {
+                continue;
+            }
+
+            const auto active = candidate.backend->activeConnections();
+            if (selected) {
+                //新增租约由选路锁串行化，归还可并发发生。因此上次读数是上界。
+                //按active/weight交叉相乘。连上界都无法严格胜出时，保留先遇到的节点。
+                const auto score = active * selected->weight;
+                if (score >= selectedUpper * candidate.weight) {
+                    continue;
+                }
+                selectedUpper = selected->backend->activeConnections();
+                if (selectedUpper == 0) {
+                    return true;
+                }
+                if (score >= selectedUpper * candidate.weight) {
+                    continue;
+                }
+            }
+            selected = &candidate;
+            selectedUpper = active;
+            if (active == 0) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (!scan(position, count)) {
+        scan(0, position);
+    }
+
+    return selected;
+}
+
 bool isNumericAddress(const std::string& host) {
     in_addr ipv4;
     in6_addr ipv6;
@@ -172,6 +219,12 @@ BackendLease BackendPool::acquire(const Backend* excluded) {
         return BackendLease(nullptr);
     }
     std::size_t position = tieBreaker_++ % count;
+    //小池沿用紧凑的轮转循环。只有大池能稳定摊薄分段扫描和上界判断的开销。
+    constexpr std::size_t largePool = 192;
+    if (count >= largePool) {
+        selected = selectLargePool(*routing_, excluded, position);
+        return selected ? BackendLease(selected->backend) : BackendLease(nullptr);
+    }
 
     for (std::size_t remaining = count; remaining > 0; --remaining) {
         const auto& candidate = routing_->backends[candidates[position]];
