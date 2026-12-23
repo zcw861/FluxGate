@@ -71,6 +71,8 @@ if(FLUXGATE_BUILD_TESTS)
 
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME fluxgate_capacity_timing
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/capacity_timing.py")
         add_test(NAME fluxgate_lifecycle
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/connection_lifecycle.py"
                     "$<TARGET_FILE:fluxgate>")

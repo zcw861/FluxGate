@@ -33,7 +33,26 @@ MIB = 1024 ** 2
 
 
 class ClockAdjustment(Exception):
-    """The wall clock changed during a run that uses ApacheBench timestamps."""
+    """ApacheBench wall-clock measurements cannot be used for this attempt."""
+
+    def __init__(self, shift_ms, reason=None):
+        super().__init__(shift_ms)
+        self.reason = reason
+
+
+def read_ab_latencies(path, elapsed_seconds, clock_shift_ms):
+    # 测量期间时钟可能先跳变再回拨，首尾偏差很小也会产生不可能的单请求耗时。
+    # 按各发压进程自己的测试区间检查，给TSV整数毫秒舍入留1ms。异常时整轮重跑。
+    if not math.isfinite(elapsed_seconds) or elapsed_seconds <= 0:
+        raise ClockAdjustment(clock_shift_ms, f"{path.name} invalid duration {elapsed_seconds}s")
+    limit_ms = elapsed_seconds * 1000 + 1
+    with path.open(encoding="utf-8") as points:
+        for row in csv.DictReader(points, delimiter="\t"):
+            value = float(row["ttime"])
+            if not 0 <= value <= limit_ms:
+                raise ClockAdjustment(clock_shift_ms,
+                                      f"{path.name} ttime={value}ms outside {elapsed_seconds}s run")
+            yield value
 
 
 def nginx_config(path, contents, *, workers=1, module=None):
@@ -143,14 +162,14 @@ def ab_profile(out, ports, profile, concurrency, load_cpus):
     ends = []
     for i, expected in enumerate(counts):
         raw = (out / f"ab-{i}.log").read_text(encoding="utf-8")
-        ends.append(launched[i] + result_value(raw, "Time taken for tests:", float))
+        elapsed = result_value(raw, "Time taken for tests:", float)
+        ends.append(launched[i] + elapsed)
         completed = result_value(raw, "Complete requests:", int)
         failed = result_value(raw, "Failed requests:", int)
         non_2xx = result_value(raw, "Non-2xx responses:", int, optional=True)
         attempts += expected
         failures += min(expected, expected - completed + failed + non_2xx)
-        with (out / f"latency-{i}.tsv").open(encoding="utf-8") as points:
-            latencies.extend(float(row["ttime"]) for row in csv.DictReader(points, delimiter="\t"))
+        latencies.extend(read_ab_latencies(out / f"latency-{i}.tsv", elapsed, clock_shift_ms))
     # Use ApacheBench's load interval and launch skew, excluding exit polling and TSV writes.
     return attempts, failures, latencies, max(ends) - launched[0], clock_shift_ms
 
@@ -299,8 +318,12 @@ def clock_checked_case(args, profile, concurrency, variant, out, body_root, inva
             return run_case(args, profile, concurrency, variant, attempt_dir, body_root)
         except ClockAdjustment as error:
             shift, = error.args
-            invalid.write(json.dumps({"directory": attempt_dir.name, "clock_shift_ms": shift}) + "\n")
-            print(f"{attempt_dir.name}: repeating after wall clock shift of {shift:.1f}ms", flush=True)
+            record = {"directory": attempt_dir.name, "clock_shift_ms": shift}
+            if error.reason:
+                record["reason"] = error.reason
+            invalid.write(json.dumps(record) + "\n")
+            reason = error.reason or f"wall clock shift of {shift:.1f}ms"
+            print(f"{attempt_dir.name}: invalid timing ({reason})", flush=True)
     raise RuntimeError(f"wall time changed in three consecutive attempts for {out.name}")
 
 
