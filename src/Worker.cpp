@@ -495,14 +495,14 @@ SessionResult Worker::retryUpstream(RegisteredSession& entry) {
         return attempt.result;
     }
     //失败事件已经取走，关闭旧 fd 会自动注销它的 epoll 兴趣。
-    session.replaceConnectingUpstream(std::move(attempt.fd), attempt.connecting, std::move(backend),
-                                      forwardingCounters_.upstreamConnect);
+    const auto result = session.replaceConnectingUpstream(std::move(attempt.fd), attempt.connecting,
+                                                          std::move(backend), forwardingCounters_.upstreamConnect);
     entry.upstreamInterest = 0;
     if (!attempt.connecting) {
         metrics_.onConnected();
         metrics_.onConnectRetrySuccess();
     }
-    return SessionResult::Open;
+    return result;
 }
 
 void Worker::updateInterests(RegisteredSession& entry) {

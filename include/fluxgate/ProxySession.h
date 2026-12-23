@@ -79,7 +79,8 @@ public:
     bool connecting() const { return upstreamConnecting_; }
     bool retried() const { return retried_; }
     int connectError() const { return connectError_; }
-    void replaceConnectingUpstream(UniqueFd fd, bool connecting, BackendLease backend, LatencyHistogram& latency);
+    SessionResult replaceConnectingUpstream(UniqueFd fd, bool connecting, BackendLease backend,
+                                            LatencyHistogram& latency);
 
     /**
      * @brief 处理某个 Socket 的一组 epoll 事件。

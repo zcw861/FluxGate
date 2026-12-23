@@ -727,6 +727,42 @@ void testLateConnect(bool retry) {
     metrics.onClosed(result, session.connecting());
 }
 
+//首个连接还在等待时，客户端发送FIN。备用连接同步完成后不能等客户端再次产生事件。
+void testRetryHalfClose(bool buffered) {
+    using namespace fluxgate;
+    int pair[2];
+    constexpr int flags = SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC;
+    require(::socketpair(AF_UNIX, flags, 0, pair) == 0, "retry client socketpair failed");
+    UniqueFd clientFd(pair[0]), clientPeer(pair[1]);
+    require(::socketpair(AF_UNIX, flags, 0, pair) == 0, "retry first backend socketpair failed");
+    UniqueFd first(pair[0]), firstPeer(pair[1]);
+    BackendPool pool({{"first", "127.0.0.1", 19001, 1U}, {"next", "127.0.0.1", 19002, 1U}});
+    pool.routing()->backends[1].backend->setHealthy(true);
+    ConnectionBudget budget(1);
+    ClientConnection client{budget.tryAcquire(), std::move(clientFd), "fin"};
+    ProxySession session(1, std::move(client), std::move(first), true, pool.acquire(), 4096);
+    Metrics metrics(1);
+    auto& counters = metrics.forwardingCounters(0);
+    if (buffered) {
+        require(::send(clientPeer.get(), "a", 1, 0) == 1, "client send failed");
+    }
+    require(::shutdown(clientPeer.get(), SHUT_WR) == 0, "client shutdown failed");
+    require(session.handleEvent(session.clientFd(), EPOLLIN | EPOLLRDHUP, metrics, counters,
+                                std::chrono::seconds(3)) == SessionResult::Open, "client FIN failed");
+    require(::socketpair(AF_UNIX, flags, 0, pair) == 0, "retry alternate socketpair failed");
+    UniqueFd peer(pair[1]);
+    require(session.replaceConnectingUpstream(UniqueFd(pair[0]), false, pool.acquire(&session.backend()),
+                                               counters.upstreamConnect) == SessionResult::Open,
+            "synchronous retry failed");
+    char data;
+    if (buffered) {
+        require(session.handleEvent(session.upstreamFd(), EPOLLOUT, metrics, counters,
+                                    std::chrono::seconds(3)) == SessionResult::Open, "buffered retry failed");
+        require(::recv(peer.get(), &data, 1, 0) == 1 && data == 'a', "FIN overtook buffered data");
+    }
+    require(::recv(peer.get(), &data, 1, 0) == 0, "missing FIN after synchronous retry");
+}
+
 void testImmediateRelay() {
     int pair[2];
     constexpr int flags = SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC;
@@ -1020,6 +1056,8 @@ int main() {
         testShrinkAfterBudgetRecovery();
         testLateConnect(false);
         testLateConnect(true);
+        testRetryHalfClose(false);
+        testRetryHalfClose(true);
         testImmediateRelay();
         testBackendSelectionReference(false);
         testBackendSelectionReference(true);

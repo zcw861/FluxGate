@@ -60,15 +60,20 @@ ProxySession::ProxySession(std::uint64_t id,
 ProxySession::~ProxySession() {}
 
 //建连失败后保留客户端及其缓冲，只置换尚未承载应用数据的上游。
-void ProxySession::replaceConnectingUpstream(UniqueFd fd, bool connecting, BackendLease backend,
-                                             LatencyHistogram& latency) {
+SessionResult ProxySession::replaceConnectingUpstream(UniqueFd fd, bool connecting, BackendLease backend,
+                                                      LatencyHistogram& latency) {
     upstreamFd_ = std::move(fd);
     backend_ = std::move(backend);
     upstreamConnecting_ = connecting;
     retried_ = true;
     if (!connecting) {
         onConnected(latency, std::chrono::steady_clock::now());
+        //同步切换没有后续建连事件。客户端可能已发FIN，缓存为空时立刻通知备用节点。
+        if (!updateHalfClose()) {
+            return SessionResult::IoError;
+        }
     }
+    return SessionResult::Open;
 }
 
 //切换上游也沿用首个建连起点。只对最终成功计一次，复用更新空闲期限时读取的时间。
