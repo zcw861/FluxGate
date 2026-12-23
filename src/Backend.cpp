@@ -53,10 +53,10 @@ void Backend::recordConnectFailure() {
     failedConnections_.fetch_add(1);
 }
 
-bool Backend::notePassiveFailure(std::size_t threshold, std::chrono::milliseconds window) {
-    //与主动探测串行提交健康状态，并通过代次使摘除前的在途探测失效。
+bool Backend::notePassiveFailure(std::uint64_t generation, std::size_t threshold, std::chrono::milliseconds window) {
+    //与主动探测串行提交。旧连接迟到的失败仍计入总数，但不能污染恢复后的新窗口。
     const std::lock_guard<std::mutex> lock(healthMutex_);
-    if (probeState_.load() == ProbeState::Unhealthy) {
+    if (generation != probeGeneration_.load() || probeState_.load() == ProbeState::Unhealthy) {
         return false;
     }
     const auto now = std::chrono::steady_clock::now();

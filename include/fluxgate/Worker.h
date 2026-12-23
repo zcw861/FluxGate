@@ -55,6 +55,7 @@ private:
         //缓存内核中已注册的事件掩码，状态不变时无需再次调用 epoll_ctl。
         std::uint32_t clientInterest;
         std::uint32_t upstreamInterest;
+        std::uint64_t healthGeneration; //本次上游尝试所属的健康代次，切换后跟随新节点。
     };
 
     using Sessions = std::unordered_map<std::uint64_t, RegisteredSession>;
@@ -63,6 +64,7 @@ private:
         UniqueFd fd;
         bool connecting;
         SessionResult result;
+        std::uint64_t healthGeneration;
     };
 
     void run(); //epoll事件循环和退出清理流程。
@@ -72,7 +74,7 @@ private:
     void createSession(ClientConnection client); //选择后端、发起连接并注册两个Socket。
     UpstreamAttempt openUpstream(Backend& backend, Clock::time_point deadline);
     void finishWarnings(WarningBatch& batch, const char* reason, const char* state);
-    void recordBackendFailure(Backend& backend, int error);
+    void recordBackendFailure(Backend& backend, int error, std::uint64_t generation);
     BackendLease retryBackend(const Backend& failed, Clock::time_point deadline);
     SessionResult retryUpstream(RegisteredSession& entry);
     void updateInterests(RegisteredSession& entry); //根据会话状态修改 epoll 注册。

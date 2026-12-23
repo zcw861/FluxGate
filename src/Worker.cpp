@@ -212,10 +212,10 @@ void Worker::run() {
                                               std::chrono::milliseconds(config_.connectTimeoutMs));
             if (result != SessionResult::Open) {
                 if (result == SessionResult::ConnectTimeout) {
-                    recordBackendFailure(session.backend(), ETIMEDOUT);
+                    recordBackendFailure(session.backend(), ETIMEDOUT, entry.healthGeneration);
                     metrics_.onConnectFailure();
                 } else if (result == SessionResult::ConnectError) {
-                    recordBackendFailure(session.backend(), session.connectError());
+                    recordBackendFailure(session.backend(), session.connectError(), entry.healthGeneration);
                     if (!session.retried()) {
                         result = retryUpstream(entry);
                     }
@@ -379,7 +379,8 @@ void Worker::createSession(ClientConnection client) {
             sessionId, std::move(client), std::move(attempt.fd), attempt.connecting,
             std::move(backend), config_.bufferSize, startedAt, retried, std::move(connectingPermit),
             &forwardingCounters_.memory, config_.bufferInitialSize, std::move(buffers));
-        const auto inserted = sessions_.emplace(sessionId, RegisteredSession{std::move(session), 0, 0});
+        const auto inserted = sessions_.emplace(sessionId, RegisteredSession{std::move(session), 0, 0,
+                                                                            attempt.healthGeneration});
         if (!inserted.second) {
             throw std::runtime_error("session id still in use");
         }
@@ -408,16 +409,18 @@ void Worker::createSession(ClientConnection client) {
 }
 
 Worker::UpstreamAttempt Worker::openUpstream(Backend& backend, Clock::time_point deadline) {
+    //在选路锁外按需读取，未启用被动摘除时无需访问健康代次。
+    const auto generation = config_.passiveFailureThreshold ? backend.healthGeneration() : 0;
     try {
         const auto result = connectNonBlocking(backend.endpoint());
         UniqueFd fd(result.fd);
         //同步成功没有后续EPOLLOUT可供核对，首次和切换都在此处守住同一个截止时间。
         if (!result.connecting && Clock::now() >= deadline) {
-            recordBackendFailure(backend, ETIMEDOUT);
+            recordBackendFailure(backend, ETIMEDOUT, generation);
             metrics_.onConnectFailure();
-            return {UniqueFd(), false, SessionResult::ConnectTimeout};
+            return {UniqueFd(), false, SessionResult::ConnectTimeout, generation};
         }
-        return {std::move(fd), result.connecting, SessionResult::Open};
+        return {std::move(fd), result.connecting, SessionResult::Open, generation};
     } catch (const std::exception& error) {
         metrics_.onConnectFailure();
         const auto* systemError = dynamic_cast<const std::system_error*>(&error);
@@ -425,10 +428,10 @@ Worker::UpstreamAttempt Worker::openUpstream(Backend& backend, Clock::time_point
             if (backoff_.pause()) {
                 FG_LOG_WARN("worker=%zu upstream resource exhaustion: %s", index_, error.what());
             }
-            return {UniqueFd(), false, SessionResult::ResourceExhaustion};
+            return {UniqueFd(), false, SessionResult::ResourceExhaustion, generation};
         }
-        recordBackendFailure(backend, systemError ? systemError->code().value() : 0);
-        return {UniqueFd(), false, SessionResult::ConnectError};
+        recordBackendFailure(backend, systemError ? systemError->code().value() : 0, generation);
+        return {UniqueFd(), false, SessionResult::ConnectError, generation};
     }
 }
 
@@ -441,7 +444,7 @@ void Worker::finishWarnings(WarningBatch& batch, const char* reason, const char*
     }
 }
 
-void Worker::recordBackendFailure(Backend& backend, int error) {
+void Worker::recordBackendFailure(Backend& backend, int error, std::uint64_t generation) {
     backend.recordConnectFailure();
     //同步失败、异步失败和超时统一汇总。计数与被动摘除仍逐次处理。
     if (connectWarnings_.record(Clock::now())) {
@@ -460,7 +463,8 @@ void Worker::recordBackendFailure(Backend& backend, int error) {
         case ETIMEDOUT:
         case EHOSTUNREACH:
         case ENETUNREACH:
-            if (backend.notePassiveFailure(threshold, std::chrono::milliseconds(config_.healthCheckIntervalMs))) {
+            if (backend.notePassiveFailure(generation, threshold,
+                                           std::chrono::milliseconds(config_.healthCheckIntervalMs))) {
                 FG_LOG_WARN("backend %s (%s) passively ejected after upstream connect failures",
                             backend.name().c_str(), backend.endpoint().text.c_str());
             }
@@ -498,6 +502,7 @@ SessionResult Worker::retryUpstream(RegisteredSession& entry) {
     const auto result = session.replaceConnectingUpstream(std::move(attempt.fd), attempt.connecting,
                                                           std::move(backend), forwardingCounters_.upstreamConnect);
     entry.upstreamInterest = 0;
+    entry.healthGeneration = attempt.healthGeneration;
     if (!attempt.connecting) {
         metrics_.onConnected();
         metrics_.onConnectRetrySuccess();
@@ -540,7 +545,7 @@ void Worker::expireSessions(Clock::time_point now) {
             continue;
         }
         if (session.connectTimedOut(std::chrono::milliseconds(config_.connectTimeoutMs), now)) {
-            recordBackendFailure(session.backend(), ETIMEDOUT);
+            recordBackendFailure(session.backend(), ETIMEDOUT, entry->second.healthGeneration);
             metrics_.onConnectFailure();
             closeSession(entry, SessionResult::ConnectTimeout);
         } else {

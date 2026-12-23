@@ -286,13 +286,15 @@ void HealthChecker::applyProbe(Backend& backend, std::uint64_t generation, int c
     if (current == previous) {
         return;
     }
-    backend.probeState_.store(current);
     const bool healthy = current == State::Healthy;
     const auto consecutive = healthy ? backend.consecutiveProbeSuccesses_ : backend.consecutiveProbeFailures_;
     if (healthy && previous == State::Unhealthy) {
+        //先切换代次再开放选路，主动和被动摘除前发起的建连都不能跨恢复累计失败。
+        backend.probeGeneration_.fetch_add(1);
         backend.passiveFailures_ = 0;
         backend.passiveWindowEnd_ = {};
     }
+    backend.probeState_.store(current);
     lock.unlock();
     if (previous != State::AwaitingFirstProbe || !healthy) {
         FG_LOG_WARN("backend %s (%s) changed state to %s after %zu consecutive %s probe(s)",

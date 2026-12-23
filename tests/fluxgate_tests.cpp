@@ -24,6 +24,7 @@
 #include "fluxgate/ClientDispatcher.h"
 #include "fluxgate/Config.h"
 #include "fluxgate/DispatchHistory.h"
+#include "fluxgate/HealthChecker.h"
 #include "fluxgate/Net.h"
 #include "fluxgate/ProxySession.h"
 #include "fluxgate/SourceTable.h"
@@ -763,6 +764,41 @@ void testRetryHalfClose(bool buffered) {
     require(::recv(peer.get(), &data, 1, 0) == 0, "missing FIN after synchronous retry");
 }
 
+void testStalePassiveFailure() {
+    fluxgate::UniqueFd listener(fluxgate::createListenSocket("127.0.0.1", 0, 16));
+    sockaddr_in address{};
+    socklen_t length = sizeof(address);
+    require(::getsockname(listener.get(), reinterpret_cast<sockaddr*>(&address), &length) == 0,
+            "cannot inspect passive recovery listener");
+    fluxgate::BackendPool pool({{"test", "127.0.0.1", ntohs(address.sin_port), 1U}});
+    auto& backend = *pool.routing()->backends.front().backend;
+    const auto window = std::chrono::seconds(30);
+    const auto old = backend.healthGeneration();
+    require(backend.notePassiveFailure(old, 1, window), "first passive ejection failed");
+    const auto ejected = backend.healthGeneration();
+
+    //用一次真实TCP探测走恢复流程，同时验证新代次和被动失败窗口一起切换。
+    fluxgate::AppConfig config;
+    config.healthCheckSuccessThreshold = 1;
+    config.healthCheckIntervalMs = 200;
+    config.healthCheckTimeoutMs = 100;
+    fluxgate::HealthChecker checker(pool, config);
+    checker.start();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!backend.healthy() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    checker.stop();
+    checker.join();
+    const auto current = backend.healthGeneration();
+    require(backend.healthy() && ejected != old && current != ejected, "probe did not start new window");
+    //新窗口已累计一次失败。旧代次迟到的超时既不能触发摘除，也不能清掉有效计数。
+    require(!backend.notePassiveFailure(current, 2, window), "premature second ejection");
+    require(!backend.notePassiveFailure(old, 2, window) && backend.healthy(), "stale failure ejected backend");
+    require(backend.notePassiveFailure(current, 2, window) && backend.passiveEjections() == 2,
+            "stale failure reset current window");
+}
+
 void testImmediateRelay() {
     int pair[2];
     constexpr int flags = SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC;
@@ -1058,6 +1094,7 @@ int main() {
         testLateConnect(true);
         testRetryHalfClose(false);
         testRetryHalfClose(true);
+        testStalePassiveFailure();
         testImmediateRelay();
         testBackendSelectionReference(false);
         testBackendSelectionReference(true);

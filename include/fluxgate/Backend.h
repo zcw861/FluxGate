@@ -54,7 +54,8 @@ public:
     /** @brief 记录一次成功或失败的业务连接建立。 */
     void recordConnectSuccess();
     void recordConnectFailure();
-    bool notePassiveFailure(std::size_t threshold, std::chrono::milliseconds window);
+    std::uint64_t healthGeneration() const { return probeGeneration_.load(); }
+    bool notePassiveFailure(std::uint64_t generation, std::size_t threshold, std::chrono::milliseconds window);
 
     std::uint64_t totalConnections() const { return totalConnections_.load(); }
     std::uint64_t failedConnections() const { return failedConnections_.load(); }
