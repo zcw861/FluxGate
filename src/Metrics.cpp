@@ -74,6 +74,11 @@ void Metrics::onOpened(bool connecting) {
         connecting_.fetch_add(1, std::memory_order_relaxed);
     }
 }
+void Metrics::onDispatchShift() {
+    //唯一Acceptor写入，管理线程读取。
+    dispatchShifts_.store(dispatchShifts_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
+
 void Metrics::onConnected() {
     connecting_.fetch_sub(1, std::memory_order_relaxed);
 }
@@ -215,6 +220,8 @@ void Metrics::writePrometheus(std::ostream& stream) const {
         return;
     }
 
+    stream << "# TYPE fluxgate_dispatch_shifts_total counter\n"
+           << "fluxgate_dispatch_shifts_total " << dispatchShifts_.load(std::memory_order_relaxed) << '\n';
     const auto workerCounter = [&](const char* name, std::atomic<std::uint64_t> ForwardingCounters::*member) {
         stream << "# TYPE " << name << " counter\n";
         for (std::size_t i = 0; i < workerCount_; ++i) {

@@ -1133,6 +1133,7 @@ def test_latency_metrics(binary):
         wait_until(lambda: metrics()["fluxgate_connections_in_use"] == "0", "sampled connections not reclaimed")
         data = metrics()
         assert data["fluxgate_latency_sample_interval"] == "1"
+        assert data["fluxgate_dispatch_shifts_total"] == "0"
         for name, count in (("queue_wait", 18), ("backend_select", 18), ("upstream_connect", 18),
                             ("first_response", 17)):
             key = f"fluxgate_{name}_seconds"

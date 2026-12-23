@@ -21,6 +21,7 @@
 #include "fluxgate/BackendPool.h"
 #include "fluxgate/ByteBuffer.h"
 #include "fluxgate/AdmissionBatch.h"
+#include "fluxgate/ClientDispatcher.h"
 #include "fluxgate/Config.h"
 #include "fluxgate/DispatchHistory.h"
 #include "fluxgate/Net.h"
@@ -292,6 +293,58 @@ void testWarningBatch() {
     require(!batch.active() && batch.record(start) && batch.total() == 1, "warning episode not reset");
     fluxgate::WarningBatch verbose(0);
     require(verbose.record(start) && verbose.record(start), "per-event logging disabled");
+}
+
+void testDispatchNotifications() {
+    struct Target {
+        bool available = true;
+        unsigned signals = 0;
+        std::vector<fluxgate::ClientConnection> pending;
+        std::size_t pendingConnections() const { return pending.size(); }
+        bool tryEnqueue(fluxgate::ClientConnection& value) {
+            if (!available) {
+                return false;
+            }
+            pending.emplace_back(std::move(value));
+            return true;
+        }
+        void wake() { ++signals; }
+    };
+    fluxgate::ConnectionBudget permits(8);
+    fluxgate::Metrics metrics(2, 1);
+    std::vector<std::unique_ptr<Target>> targets;
+    targets.emplace_back(new Target);
+    targets.emplace_back(new Target);
+    fluxgate::ClientDispatcher<Target> dispatcher(targets, 4, 500, metrics);
+    const auto start = std::chrono::steady_clock::now();
+    const auto send = [&](int elapsed) {
+        fluxgate::ClientConnection client;
+        client.permit = permits.tryAcquire();
+        client.dispatchedAt = start + std::chrono::microseconds(elapsed);
+        const auto result = dispatcher.dispatch(client);
+        require(static_cast<bool>(client.permit) != result, "queue fallback changed ownership");
+        return result;
+    };
+    require(send(0) && send(1) && send(2) && send(3), "initial dispatch failed");
+    require(targets[0]->signals == 1 && targets[1]->signals == 1, "full batch not notified");
+    targets[1]->pending.clear();
+    require(send(500) && targets[1]->pending.size() == 1, "delayed batch not redirected");
+    dispatcher.wakeWorkers();
+    dispatcher.wakeWorkers();
+    require(targets[0]->signals == 1 && targets[1]->signals == 2, "missing or duplicate tail signal");
+    require(send(501), "partial batch failed");
+    targets[1]->pending.clear();
+    targets[1]->available = false;
+    require(send(502) && targets[0]->pending.size() == 3, "unavailable candidate prevented fallback");
+    targets[0]->available = false;
+    require(!send(503) && permits.inUse() == 3, "full queues retained the rejected permit");
+    dispatcher.wakeWorkers();
+    std::ostringstream text;
+    metrics.writePrometheus(text);
+    require(text.str().find("fluxgate_dispatch_shifts_total 1\n") != std::string::npos,
+            "fallback was counted as a successful shift");
+    targets[0]->pending.clear();
+    require(permits.unused(), "test queue retained a permit");
 }
 
 void testAdmissionBatch() {
@@ -834,6 +887,7 @@ int main() {
         testQueueTimeout();
         testDispatchHistory();
         testAdmissionBatch();
+        testDispatchNotifications();
         testWorkerAdmissionOwnership();
         testTcpSocketFlags();
         testByteBufferCompaction();

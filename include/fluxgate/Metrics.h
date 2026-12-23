@@ -78,6 +78,7 @@ public:
     bool latencyEnabled() const noexcept { return latencySampleInterval_ != 0; }
 
     void onAccepted();                          //Acceptor 成功 accept 一个客户端。
+    void onDispatchShift();                     //按等待时间改投，且候选Worker已接管本批首条。
     void onOpened(bool connecting);             //Worker 已注册一个代理会话。
     void onConnected();                         //会话从非阻塞建连转入转发。
     void onClosed(SessionResult reason, bool connecting);
@@ -103,6 +104,7 @@ private:
     std::uint64_t memoryTotal(MemoryCounters::Counter MemoryCounters::*field) const noexcept;
 
     std::atomic<std::uint64_t> accepted_;
+    std::atomic<std::uint64_t> dispatchShifts_{0};
     std::atomic<std::uint64_t> active_;
     std::atomic<std::uint64_t> connecting_;
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(RejectReason::Count)> rejectedByReason_;
