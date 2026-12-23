@@ -20,6 +20,7 @@
 #include <vector>
 #include "fluxgate/BackendPool.h"
 #include "fluxgate/ByteBuffer.h"
+#include "fluxgate/AdmissionBatch.h"
 #include "fluxgate/Config.h"
 #include "fluxgate/DispatchHistory.h"
 #include "fluxgate/Net.h"
@@ -291,6 +292,16 @@ void testWarningBatch() {
     require(!batch.active() && batch.record(start) && batch.total() == 1, "warning episode not reset");
     fluxgate::WarningBatch verbose(0);
     require(verbose.record(start) && verbose.record(start), "per-event logging disabled");
+}
+
+void testAdmissionBatch() {
+    using fluxgate::admissionBatch;
+    require(admissionBatch(2048, 0, 16) == 16 && admissionBatch(2048, 0, 17) == 32,
+            "idle batch boundary");
+    require(admissionBatch(2048, 1, 128) == 16 && admissionBatch(2048, 31, 128) == 16 &&
+                admissionBatch(2048, 32, 128) == 8, "ready events must limit new work");
+    require(admissionBatch(16, 16, 128) == 8 && admissionBatch(16, 0, 128) == 16 &&
+                admissionBatch(23, 0, 128) == 23, "event cap ignored");
 }
 
 void testDispatchHistory() {
@@ -822,6 +833,7 @@ int main() {
         testWarningBatch();
         testQueueTimeout();
         testDispatchHistory();
+        testAdmissionBatch();
         testWorkerAdmissionOwnership();
         testTcpSocketFlags();
         testByteBufferCompaction();

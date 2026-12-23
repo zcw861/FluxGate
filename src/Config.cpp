@@ -134,6 +134,8 @@ void assignServerValue(AppConfig& config, const std::string& key, const std::str
         config.queueTimeoutMs = static_cast<int>(parseLong(value, key, 0, 60000));
     } else if (key == "dispatch_wait_us") {
         config.dispatchWaitUs = static_cast<int>(parseLong(value, key, 0, 60000000));
+    } else if (key == "adaptive_batch") {
+        config.adaptiveBatch = parseLong(value, key, 0, 1) == 1;
     } else if (key == "warning_interval_ms") {
         config.warningIntervalMs = static_cast<int>(parseLong(value, key, 0, 60000));
     } else if (key == "latency_sample_interval") {
@@ -197,6 +199,7 @@ AppConfig::AppConfig()
       maxConnecting(0),
       queueTimeoutMs(0),
       dispatchWaitUs(0),
+      adaptiveBatch(false),
       warningIntervalMs(1000),
       latencySampleInterval(0),
       healthCheckIntervalMs(3000),
@@ -360,6 +363,7 @@ bool sameStartupSettings(const AppConfig& first, const AppConfig& second) {
                     first.maxConnecting,
                     first.queueTimeoutMs,
                     first.dispatchWaitUs,
+                    first.adaptiveBatch,
                     first.warningIntervalMs,
                     first.statsIntervalSeconds, first.latencySampleInterval,
                     first.healthCheckIntervalMs, first.healthCheckTimeoutMs,
@@ -378,6 +382,7 @@ bool sameStartupSettings(const AppConfig& first, const AppConfig& second) {
                     second.maxConnecting,
                     second.queueTimeoutMs,
                     second.dispatchWaitUs,
+                    second.adaptiveBatch,
                     second.warningIntervalMs,
                     second.statsIntervalSeconds, second.latencySampleInterval,
                     second.healthCheckIntervalMs, second.healthCheckTimeoutMs,

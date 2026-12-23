@@ -58,6 +58,7 @@ struct AppConfig {
     std::size_t maxConnecting;           //全局业务上游在途建连数，0关闭。
     int queueTimeoutMs;                  //派发至出队的最长等待，0关闭。
     int dispatchWaitUs;                  //新批次避开积压队列的等待阈值，0关闭。
+    bool adaptiveBatch;                  //根据当前就绪I/O与积压调整接管量。
     int warningIntervalMs;               //重复接入告警间隔，0逐条记录。
     std::size_t latencySampleInterval;        //每组采样一次，0关闭，1全量。
     int healthCheckIntervalMs;               //主动探测周期。

@@ -11,6 +11,7 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 #include <utility>
+#include "fluxgate/AdmissionBatch.h"
 #include "fluxgate/Logger.h"
 #include "fluxgate/Net.h"
 
@@ -137,7 +138,7 @@ void Worker::run() {
     std::vector<epoll_event> events(config_.maxEvents);
     nextSessionDeadline_ = Clock::time_point::max();
     bool moreAdmissions = false;
-    const auto admissionLimit = std::min<std::size_t>(16, config_.maxEvents);
+    const auto fixedLimit = std::min<std::size_t>(16, config_.maxEvents);
     bool deadlineReached = false;
     //循环采样与接入抽样独立，避免繁忙连接多的Worker缺少事件处理样本。
     LatencySampler loopSamples(config_.latencySampleInterval);
@@ -167,6 +168,7 @@ void Worker::run() {
             expireSessions(now);
         }
 
+        auto ready = static_cast<std::size_t>(count);
         for (int i = 0; i < count; ++i) {
             if (drainExpired()) {
                 break;
@@ -174,6 +176,7 @@ void Worker::run() {
             const epoll_event& event = events[static_cast<std::size_t>(i)];
             const std::uint64_t key = event.data.u64;
             if (key == 0) {
+                --ready; //队列通知本身不计入业务I/O压力。
                 std::uint64_t value = 0;
                 ssize_t result;
                 do {
@@ -234,7 +237,11 @@ void Worker::run() {
             }
         }
 
+        const auto admissionLimit = config_.adaptiveBatch
+            ? admissionBatch(config_.maxEvents, ready, ready ? 0 : queue_.sizeEstimate())
+            : fixedLimit;
         const auto admitted = drainQueue(admissionLimit);
+        //即使缩至8条，只要用满本轮额度就立即再轮询，剩余任务无需等待下一次通知。
         moreAdmissions = admitted == admissionLimit;
         if (metrics_.latencyEnabled() && admitted) {
             auto& counters = forwardingCounters_;

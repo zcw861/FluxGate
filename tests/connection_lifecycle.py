@@ -886,7 +886,7 @@ def test_admission_settings(binary):
                "source_burst=1", "source_rate=1\nsource_burst=3\nsource_idle_seconds=2",
                "source_max_connections=1000001", "source_table_capacity=0", "source_idle_seconds=0",
                "max_connecting=-1", "queue_timeout_ms=60001", "warning_interval_ms=-1",
-               "dispatch_wait_us=-1", "dispatch_wait_us=60000001",
+               "dispatch_wait_us=-1", "dispatch_wait_us=60000001", "adaptive_batch=2",
                "buffer_initial_size=1", "buffer_initial_size=8192\nbuffer_size=4096",
                "buffer_budget_bytes=-1", "buffer_budget_bytes=8191\nbuffer_initial_size=4096")
     with tempfile.TemporaryDirectory(prefix="fluxgate-limits-") as directory:
@@ -1069,6 +1069,32 @@ def test_memory_reload(binary):
                     assert target.recv(1) == b"x"
                     assert memory_metrics(admin)["fluxgate_buffer_bytes"] == 16384
                 wait_until(lambda: memory_metrics(admin)["fluxgate_buffer_bytes"] == 8192, "buffer not released")
+
+
+def test_adaptive_batch(binary):
+    for maximum in (16, 128):
+        admin = management_port()
+        with gateway(binary, workers=1, adaptive_batch=1, max_events=maximum, backlog=256,
+                     management_port=admin, latency_sample_interval=1) as (_, backend, port, _):
+            with ExitStack() as stack:
+                # 后端按收到的编号回显，不能依赖建连完成顺序。
+                clients = []
+                for i in range(96):
+                    client = stack.enter_context(socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT))
+                    client.sendall(bytes([i]))
+                    client.shutdown(socket.SHUT_WR)
+                    clients.append(client)
+                for _ in clients:
+                    with backend.accept()[0] as upstream:
+                        upstream.settimeout(IO_TIMEOUT)
+                        frame = upstream.recv(1)
+                        assert frame and upstream.recv(1) == b""
+                        upstream.sendall(frame)
+                for i, client in enumerate(clients):
+                    assert client.recv(1) == bytes([i]) and client.recv(1) == b""
+            wait_until(lambda: "fluxgate_connections_in_use 0\n" in management_get(admin, "/metrics")[2],
+                       "adaptive batch retained clients")
+            assert 'fluxgate_worker_admitted_total{worker="0"} 96\n' in management_get(admin, "/metrics")[2]
 
 
 def test_dispatch_wait(binary):
@@ -1386,6 +1412,7 @@ if __name__ == "__main__":
                  test_memory_reload,
                  test_latency_metrics,
                  test_dispatch_wait,
+                 test_adaptive_batch,
                  test_management_backend_unavailable, test_management_waits_for_first_probe, test_backend_drain_reload):
         test(sys.argv[1])
         print(f"{test.__name__} passed", flush=True)
