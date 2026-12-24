@@ -6,6 +6,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from soak_resources import resource_plan
+from soak_pacing import due_batch, paced_requests
+from unittest.mock import patch, AsyncMock
 
 
 def plan(count, **options):
@@ -58,11 +60,37 @@ class SoakResources(unittest.TestCase):
         self.assertTrue(plan(10, buffer_budget_bytes=peak, **options)["ok"])
         self.assertFalse(plan(10, buffer_budget_bytes=peak - 1, **options)["ok"])
 
+    def test_burst_reserves_all_concurrent_sockets(self):
+        single = plan(10, short_per_second=20)
+        burst = plan(10, short_per_second=20, short_burst=8)
+        self.assertEqual(burst["peak_sessions"], 18)
+        self.assertEqual(burst["fd_required"], single["fd_required"] + 14)
+        self.assertEqual(burst["initial_peak_buffer_bytes"], 18 * 2 * 65536)
+
     def test_invalid_inputs(self):
         for settings in (dict(port_range=(42, 41)), dict(reserved_ports="42-41"), dict(backend_count=0),
                          dict(client_pairs=0), dict(short_per_second=-1), dict(buffer_initial_size=70000)):
             with self.subTest(settings=settings), self.assertRaises(ValueError):
                 plan(10, **settings)
+
+
+class Pacing(unittest.IsolatedAsyncioTestCase):
+    async def test_never_catch_up_skipped_batches(self):
+        self.assertEqual(list(due_batch(0, 0, 10, 4, 10)), [0, 1, 2, 3])
+        self.assertEqual(list(due_batch(4, 0.85, 10, 4, 10)), [8, 9])
+        calls = AsyncMock()
+        # 第二次唤醒已超出窗口，不能把漏发的请求记作成功。
+        with (patch("soak_pacing.time") as clock, patch("soak_pacing.asyncio.sleep", new_callable=AsyncMock)):
+            clock.monotonic.side_effect = [10, 10, 10.8, 11.1]
+            report = await paced_requests(calls, started=10, duration=1, rate=10, burst=4)
+        self.assertEqual(calls.await_count, 4)
+        self.assertEqual(report["short_deficit"], 6)
+        self.assertFalse(report["short_target_met"])
+
+    async def test_disabled(self):
+        result = await paced_requests(AsyncMock(), started=0, duration=5, rate=0, burst=1)
+        self.assertEqual(result["target_short_requests"], 0)
+        self.assertTrue(result["short_target_met"])
 
 
 if __name__ == "__main__":

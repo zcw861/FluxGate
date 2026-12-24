@@ -21,6 +21,7 @@ from acceptance import (LOOPBACK, ROOT, add_gateway_arguments, check_gateway, fi
                         managed_process, reserve_ports, wait_tcp)
 from baseline import process_sample
 from soak_resources import inspect_resources
+from soak_pacing import paced_requests
 
 
 def log_event(output, event, **fields):
@@ -48,6 +49,11 @@ async def exchange(reader, writer, path, histogram, *, keepalive=True, started=N
     histogram[math.ceil((time.monotonic() - started) * 1000)] += 1
 
 
+def client_source(index, addresses):
+    # 单地址沿用内核自动选端口，多地址轮换使用各自的回环源地址。
+    return (f"127.0.0.{index % addresses + 1}", 0) if addresses > 1 else None
+
+
 async def open_sessions(port, count, clients, client_addresses):
     # 同一事件循环在两次await之间独占迭代器。限制创建的协程数，避免所有会话一起排队。
     indices = iter(range(count))
@@ -55,8 +61,7 @@ async def open_sessions(port, count, clients, client_addresses):
     async def connect():
         for index in indices:
             async with asyncio.timeout(8):
-                # 单地址沿用内核自动选端口，多地址轮换使用各自的回环源地址。
-                source = (f"127.0.0.{index % client_addresses + 1}", 0) if client_addresses > 1 else None
+                source = client_source(index, client_addresses)
                 reader, writer = await asyncio.open_connection(LOOPBACK, port, local_addr=source)
                 clients.append((index, reader, writer))
                 await http_exchange(reader, writer, f"/warmup/{index}")
@@ -78,26 +83,26 @@ async def heartbeat(index, reader, writer, *, started, deadline, period, count, 
         due += period
 
 
-async def churn(port, *, started, deadline, rate, histogram):
-    due = started
-    sequence = 0
-    while due < deadline:
-        await asyncio.sleep(max(0, due - time.monotonic()))
+async def churn(port, *, started, duration, rate, burst, histogram, client_addresses=1, count=0):
+    async def request(sequence):
         began = time.monotonic()
         async with asyncio.timeout(5):
-            reader, writer = await asyncio.open_connection(LOOPBACK, port)
+            # 短连接续用长连接分配后的地址，避免一个来源承担全部突发。
+            source = client_source(count + sequence % burst, client_addresses)
+            reader, writer = await asyncio.open_connection(LOOPBACK, port, local_addr=source)
             try:
                 await exchange(reader, writer, f"/short/{sequence}", histogram, keepalive=False, started=began)
             finally:
                 writer.close()
                 await writer.wait_closed()
-        sequence += 1
-        due = max(due + 1 / rate, time.monotonic())
+
+    return await paced_requests(request, started=started, duration=duration, rate=rate, burst=burst)
 
 
 def snapshot(gateway, backends, admin):
     sample = process_sample(Path(f"/proc/{gateway.pid}"))
     sample.pop("time")
+    sample["load"] = process_sample(Path("/proc/self"))
     sample["backends"] = [process_sample(Path(f"/proc/{backend.pid}")) for backend in backends]
     metrics = gateway_metrics(admin)
     sample["in_use"] = metrics["fluxgate_connections_in_use"]
@@ -175,9 +180,9 @@ async def run(args, output):
                 for index, reader, writer in clients:
                     tasks.create_task(heartbeat(index, reader, writer, started=started, deadline=deadline,
                                                 period=args.heartbeat_interval, count=args.connections, histogram=live))
-                if args.short_per_second:
-                    tasks.create_task(churn(port, started=started, deadline=deadline,
-                                            rate=args.short_per_second, histogram=short))
+                pacing = tasks.create_task(churn(port, started=started, duration=args.duration,
+                                                 rate=args.short_per_second, burst=args.short_burst, histogram=short,
+                                                 client_addresses=args.client_addresses, count=args.connections))
                 await observe(args, started, deadline, gateway, backends, admin, live, short, output)
             elapsed = time.monotonic() - started
         finally:
@@ -192,9 +197,13 @@ async def run(args, output):
         raise AssertionError(f"gateway did not reclaim its sessions: {final}")
     result = {"revision": args.revision, "duration_seconds": round(elapsed, 3), "connections": args.connections,
               "effective_gateway": effective, "gateway": args.gateway, "preflight": args.preflight,
+              **pacing.result(), "short_burst": args.short_burst,
               "long": summarize(live), "short": summarize(short), "initial_gateway_fds": baseline_fds,
               "final_gateway_fds": final_fds, "gateway_exit_code": gateway.returncode, "final_metrics": final}
     (args.output / "summary.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    if not result["short_target_met"]:
+        log_event(output, "underloaded", **result)
+        raise AssertionError(f"short request target missed by {result['short_deficit']}")
     log_event(output, "completed", **result)
 
 
@@ -212,6 +221,7 @@ def main():
     parser.add_argument("--heartbeat-interval", type=int, default=10)
     parser.add_argument("--sample-interval", type=int, default=60)
     parser.add_argument("--short-per-second", type=int, default=20)
+    parser.add_argument("--short-burst", type=int, default=1, help="requests per batch at the specified average rate")
     parser.add_argument("--gateway-cpus", default="0-3")
     parser.add_argument("--backend-cpus", default="4-5")
     args = parser.parse_args()
@@ -221,6 +231,8 @@ def main():
         parser.error("use 1–16 client addresses and 2–16 backend endpoints")
     if not 1 <= args.heartbeat_interval <= 20 or args.short_per_second < 0:
         parser.error("use a heartbeat interval of 1–20 seconds and a nonnegative short-connection rate")
+    if not 1 <= args.short_burst <= min(256, max(1, args.short_per_second)):
+        parser.error("short-burst must be in 1–256 and no larger than the enabled rate")
     if not args.preflight_only and not (args.binary and args.output and args.revision):
         parser.error("normal runs require --binary, --revision and --output")
     if args.max_connections is None:
@@ -231,7 +243,8 @@ def main():
     if initial and not 4096 <= initial <= 65536:
         parser.error("buffer_initial_size must be 0 or 4096–65536")
     plan = inspect_resources(args.connections, client_pairs=args.client_addresses, backend_count=args.backend_count,
-                             short_per_second=args.short_per_second, buffer_initial_size=initial,
+                             short_per_second=args.short_per_second, short_burst=args.short_burst,
+                             buffer_initial_size=initial,
                              buffer_budget_bytes=options.get("buffer_budget_bytes", 0))
     if args.max_connections < plan["peak_sessions"]:
         plan["errors"].append(f"max-connections below required peak {plan['peak_sessions']}")

@@ -21,24 +21,25 @@ def _ports_per_pair(port_range, reserved_ports):
 
 
 def resource_plan(connections, *, fd_soft, fd_hard, port_range, reserved_ports="",
-                  client_pairs=1, backend_count=2, short_per_second=20,
+                  client_pairs=1, backend_count=2, short_per_second=20, short_burst=1,
                   buffer_size=65536, buffer_initial_size=0, buffer_budget_bytes=0):
-    """按长连接目标和串行短连接流量估算最低需求，便于使用固定输入复查。"""
-    if min(connections, client_pairs, backend_count) < 1 or short_per_second < 0:
+    """按长连接目标和短连接峰值估算最低需求，便于使用固定输入复查。"""
+    if min(connections, client_pairs, backend_count, short_burst) < 1 or short_per_second < 0:
         raise ValueError("invalid connection count, endpoint count or short-connection rate")
     if buffer_size <= 0 or not 0 <= buffer_initial_size <= buffer_size or buffer_budget_bytes < 0:
         raise ValueError("invalid buffer settings")
     errors, warnings = [], []
     # 网关每个会话持有两端套接字。沿用既有预留，额外考虑源地址和后端探测及监听。
-    fd_required = 2 * connections + 4096 + (client_pairs - 1) + 2 * max(0, backend_count - 2)
+    in_flight = min(short_burst, short_per_second) if short_per_second else 0
+    fd_required = 2 * (connections + max(0, in_flight - 1)) + 4096 + (client_pairs - 1) + 2 * max(0, backend_count - 2)
     # Linux上的RLIM_INFINITY为-1，不能直接拿它和所需数量比较。
     if 0 <= fd_hard < fd_required:
         errors.append(f"file descriptor hard limit {fd_hard} below planned {fd_required} per process")
     elif 0 <= fd_soft < fd_required:
         warnings.append(f"file descriptor soft limit needs raising from {fd_soft} to {fd_required}")
 
-    # 短连接按串行方式发送，至少需要一个额外端口。两段TCP连接各有独立的四元组。
-    peak = connections + int(short_per_second > 0)
+    # 每次只允许一批短连接在途。两段TCP连接各有独立的四元组。
+    peak = connections + in_flight
     ports = _ports_per_pair(port_range, reserved_ports)
     minimum = (peak + ports - 1) // ports if ports else None
     if not ports:
