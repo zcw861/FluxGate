@@ -2,12 +2,17 @@
 #define FLUXGATE_CLIENTACCEPTOR_H
 
 #include <mutex>
+#include <sys/socket.h>
+#include "admission/AdmissionBackoff.h"
+#include "admission/ClientConnection.h"
+#include "admission/SourceTable.h"
+#include "admission/TokenBucket.h"
+#include "base/NonCopyable.h"
 #include "config/Config.h"
-#include "fluxgate/AdmissionBackoff.h"
-#include "fluxgate/ProxySession.h"
-#include "fluxgate/SourceTable.h"
 
 namespace fluxgate {
+
+class Metrics;
 
 //一次accept4只消耗一份批次预算。拒绝和EINTR也要让出处理存量I/O的机会。
 enum class AcceptResult { Ready, Skip, Stop };

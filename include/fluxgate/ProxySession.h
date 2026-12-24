@@ -6,43 +6,15 @@
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <utility>
+#include "admission/ClientConnection.h"
+#include "admission/ConnectionBudget.h"
 #include "backend/BackendPool.h"
 #include "base/NonCopyable.h"
 #include "base/UniqueFd.h"
 #include "fluxgate/ByteBuffer.h"
-#include "fluxgate/ConnectionBudget.h"
 #include "metrics/Metrics.h"
 
 namespace fluxgate {
-
-//从 Acceptor 到 ProxySession 始终由同一个对象持有客户端 fd 和预算令牌。
-struct ClientConnection {
-    ConnectionBudget::Permit permit; //声明在 fd 之前，确保析构时先关 fd。
-    ConnectionBudget::Permit sourcePermit; //来源表持有预算，令牌与连接一起跨线程移动。
-    UniqueFd fd;
-    std::string address;
-    //排队超时与采样共用起点。只有抽中的连接写直方图，两个字段由SPSC一起发布。
-    std::chrono::steady_clock::time_point dispatchedAt{};
-    bool latencySampled = false;
-
-    bool sampled() const noexcept { return latencySampled; }
-
-    ClientConnection() = default;
-    ClientConnection(ConnectionBudget::Permit reservation, UniqueFd socket, std::string peer) noexcept
-        : permit(std::move(reservation)), fd(std::move(socket)), address(std::move(peer)) {}
-
-    ClientConnection(ClientConnection&&) noexcept = default;
-    ClientConnection& operator=(ClientConnection&& other) noexcept {
-        fd = std::move(other.fd);
-        sourcePermit = std::move(other.sourcePermit);
-        permit = std::move(other.permit);
-        address = std::move(other.address);
-        dispatchedAt = other.dispatchedAt; //复用槽位时未采样连接也必须覆盖旧时间戳。
-        latencySampled = other.latencySampled;
-        return *this;
-    }
-};
 
 /**
  * @brief 管理一条“客户端 Socket <-> 后端 Socket”的完整代理会话。

@@ -6,8 +6,8 @@
 #include <cstddef>
 #include <memory>
 #include <vector>
-#include "fluxgate/DispatchHistory.h"
-#include "fluxgate/ProxySession.h"
+#include "admission/ClientConnection.h"
+#include "admission/DispatchHistory.h"
 #include "metrics/Metrics.h"
 
 namespace fluxgate {

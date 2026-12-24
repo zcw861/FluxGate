@@ -1,0 +1,11 @@
+fluxgate_add_module(fluxgate_admission
+    ClientAcceptor.cpp
+    ClientAcceptor.h
+    ClientConnection.h
+    ClientDispatcher.h
+    AdmissionBackoff.h
+    ConnectionBudget.h
+    DispatchHistory.h
+    SourceTable.h
+    TokenBucket.h
+)

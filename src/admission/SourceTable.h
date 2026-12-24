@@ -11,9 +11,9 @@
 #include <netinet/in.h>
 #include <tuple>
 #include <utility>
+#include "admission/ConnectionBudget.h"
+#include "admission/TokenBucket.h"
 #include "base/NonCopyable.h"
-#include "fluxgate/ConnectionBudget.h"
-#include "fluxgate/TokenBucket.h"
 
 namespace fluxgate {
 
