@@ -1,5 +1,6 @@
 """Shared loopback fixtures for release acceptance tools."""
 
+import argparse
 from contextlib import ExitStack, contextmanager
 from http.client import HTTPConnection
 import json
@@ -83,11 +84,71 @@ def wait_tcp(process, port):
     wait_until(ready, f"port {port} did not start listening")
 
 
-def gateway_config(port, management, backend_ports, *, workers=4, limit=4096, timeout_ms=5000, backlog=4096):
+# 只开放测量所需的数值项，避免覆盖回环地址、端口或插入新的配置段。
+SERVER_OPTIONS = {
+    "admission_rate", "admission_burst", "admission_observe_only", "source_rate", "source_burst",
+    "source_table_capacity", "source_idle_seconds", "source_max_connections", "max_connecting",
+    "buffer_initial_size", "buffer_budget_bytes", "session_cache_per_worker", "latency_sample_interval",
+    "dispatch_wait_us", "queue_timeout_ms", "adaptive_batch", "pending_per_worker",
+}
+
+
+def server_option(value):
+    key, _, number = value.partition("=")
+    if key not in SERVER_OPTIONS or not re.fullmatch(r"[0-9]+", number):
+        raise argparse.ArgumentTypeError("expected a supported server option KEY=INTEGER")
+    return key, int(number)
+
+
+def add_gateway_arguments(parser, *, compare=False, default_limit=4096):
+    group = parser.add_argument_group("FluxGate")
+    group.add_argument("--workers", type=int, default=4, help="gateway worker count (default: 4)")
+    group.add_argument("--reuse-port", choices=("auto", "0", "1"), default="auto",
+                       help="auto uses the binary default; 0/1 force single/per-worker listening")
+    if compare:
+        group.add_argument("--previous-reuse-port", choices=("auto", "0", "1"),
+                           help="override --reuse-port only for the previous version")
+    group.add_argument("--max-connections", type=int, default=default_limit)
+    group.add_argument("--server-option", action="append", type=server_option, default=[], metavar="KEY=INTEGER",
+                       help="repeat for limits, memory, sampling or scheduling: " + ", ".join(sorted(SERVER_OPTIONS)))
+
+
+def gateway_options(parser, args, *, previous=False):
+    if not 1 <= args.workers <= 128:
+        parser.error("workers must be in 1..128")
+    if not 1 <= args.max_connections <= 1000000:
+        parser.error("max-connections must be in 1..1000000")
+    options = dict(args.server_option)
+    if len(options) != len(args.server_option):
+        parser.error("duplicate server option")
+    mode = (args.previous_reuse_port if previous else None) or args.reuse_port
+    if mode == "1" and (options.get("dispatch_wait_us") or options.get("queue_timeout_ms")):
+        parser.error("reuse-port=1 conflicts with dispatch_wait_us and queue_timeout_ms")
+    return dict(workers=args.workers, limit=args.max_connections, reuse_port=mode, options=options)
+
+
+def check_gateway(binary, config, log):
+    # 旧版本不输出监听模式，保留原文和空值，避免按当前版本的规则推断旧版行为。
+    with log.open("wb") as output:
+        subprocess.run([binary, "--check", "-c", config], stdout=output, stderr=subprocess.STDOUT,
+                       timeout=15, check=True)
+    report = log.read_text(encoding="utf-8")
+    workers = re.search(r"(\d+) worker\(s\)", report)
+    mode = re.search(r"reuse_port=([01])\b", report)
+    return {"workers": int(workers[1]) if workers else None, "reuse_port": int(mode[1]) if mode else None}
+
+
+def gateway_config(port, management, backend_ports, *, workers=4, limit=4096, timeout_ms=5000, backlog=4096,
+                   reuse_port="auto", options=None):
     header = (f"[server]\nlisten_host = {LOOPBACK}\nlisten_port = {port}\nmanagement_port = {management}\n"
               f"workers = {workers}\nbacklog = {backlog}\nmax_connections = {limit}\n"
               f"buffer_size = 65536\nconnect_timeout_ms = 3000\nidle_timeout_seconds = 60\n"
               f"shutdown_timeout_ms = {timeout_ms}\nstats_interval_seconds = 0\nlog_level = info\n")
+    # 省略auto可让尚不支持reuse_port的旧版继续读取同一套配置。
+    if reuse_port != "auto":
+        header += f"reuse_port = {reuse_port}\n"
+    for key, value in (options or {}).items():
+        header += f"{key} = {value}\n"
     return header + "".join(f"\n[backend node-{n}]\nhost = {LOOPBACK}\nport = {backend}\n"
                             for n, backend in enumerate(backend_ports, 1))
 

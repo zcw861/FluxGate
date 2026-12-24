@@ -17,7 +17,8 @@ import subprocess
 from threading import Event, Thread
 import time
 
-from acceptance import LOOPBACK, gateway_config, managed_process, reserve_ports, wait_tcp
+from acceptance import (LOOPBACK, add_gateway_arguments, check_gateway, gateway_config,
+                        gateway_options, managed_process, reserve_ports, wait_tcp)
 from baseline import process_sample, result_value
 
 
@@ -83,7 +84,7 @@ def backend_config(path, port, body_root):
 }}""")
 
 
-def stream_config(path, port, backends, module):
+def stream_config(path, port, backends, module, workers):
     upstreams = " ".join(f"server {LOOPBACK}:{backend};" for backend in backends)
     nginx_config(path, f"""stream {{
     upstream app {{ least_conn; {upstreams} }}
@@ -96,7 +97,7 @@ def stream_config(path, port, backends, module):
         proxy_half_close on;
         proxy_next_upstream off;
     }}
-}}""", workers=2, module=module)
+}}""", workers=workers, module=module)
 
 
 def process_group(processes):
@@ -215,6 +216,7 @@ async def slow_profile(out, ports, concurrency):
 def run_case(args, profile, concurrency, variant, out, body_root):
     out.mkdir()
     clock_shift_ms = None
+    effective = None
     *backend_ports, proxy_port, admin = reserve_ports(4)
     configs = [out / f"backend-{i}.conf" for i in range(2)]
     with ExitStack() as resources:
@@ -231,19 +233,22 @@ def run_case(args, profile, concurrency, variant, out, body_root):
             config = out / "proxy.conf"
             gateway_cpus = ",".join(map(str, args.gateway_cpus))
             if variant == "stream":
-                stream_config(config, proxy_port, backend_ports, args.stream_module)
+                stream_config(config, proxy_port, backend_ports, args.stream_module, args.workers)
                 process = resources.enter_context(managed_process(nginx_command(config, gateway_cpus), out / "proxy.log",
                                                                    stop_signal=signal.SIGQUIT))
             else:
-                settings = gateway_config(proxy_port, admin, backend_ports, workers=2)
+                options = args.previous_settings if variant == "previous" else args.current_settings
+                settings = gateway_config(proxy_port, admin, backend_ports, **options)
                 if variant == "deferred":
                     settings = settings.replace("[server]\n", "[server]\ndefer_accept_seconds = 1\n", 1)
                 config.write_text(settings, encoding="utf-8")
                 binary = args.previous if variant == "previous" else args.current
+                effective = check_gateway(binary, config, out / "check.log")
                 process = resources.enter_context(managed_process([
                     "taskset", "-c", gateway_cpus, binary, "-c", config,
                 ], out / "proxy.log"))
-            wait_tcp(process, proxy_port)
+            # 通过管理口测启动，避免业务探针抢占首个限流令牌。
+            wait_tcp(process, proxy_port if variant == "stream" else admin)
             proxy.append(process)
 
         if profile == "mixed":
@@ -271,6 +276,8 @@ def run_case(args, profile, concurrency, variant, out, body_root):
                "successful_rps": (attempts - failures) / duration,
                "p99_ms": latencies[math.ceil(len(latencies) * .99) - 1] if latencies else None,
                "upstream_request_mib_s": received / duration / MIB, "upstream_response_mib_s": sent / duration / MIB}
+    if effective is not None:
+        metrics["effective_gateway"] = effective
     for role in ("proxy", "backends"):
         metrics[f"{role}_cpu_seconds"] = samples[-1][role]["cpu_seconds"] - samples[0][role]["cpu_seconds"]
         metrics[f"{role}_peak_rss_kib"] = max(row[role]["rss_kib"] for row in samples)
@@ -334,11 +341,14 @@ def main():
     parser.add_argument("--stream-module", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rounds", type=int, default=3)
-    parser.add_argument("--gateway-cpus", nargs=2, type=int, default=[6, 7])
+    add_gateway_arguments(parser, compare=True)
+    parser.add_argument("--gateway-cpus", nargs="+", type=int, default=[6, 7])
     parser.add_argument("--backend-cpus", nargs=2, type=int, default=[8, 9])
     parser.add_argument("--load-cpus", nargs=2, type=int, default=[10, 11])
     parser.add_argument("--include-deferred", action="store_true", help="also test TCP_DEFER_ACCEPT for short HTTP requests")
     args = parser.parse_args()
+    args.current_settings = gateway_options(parser, args)
+    args.previous_settings = gateway_options(parser, args, previous=True)
     if args.rounds < 1:
         parser.error("rounds must be positive")
     cpus = args.gateway_cpus + args.backend_cpus + args.load_cpus
@@ -355,6 +365,8 @@ def main():
     metadata = {name: {"file": str(getattr(args, name)), "sha256": hashlib.sha256(getattr(args, name).read_bytes()).hexdigest()}
                 for name in ("previous", "current", "stream_module")}
     (args.output / "environment.json").write_text(json.dumps({"binaries": metadata, "rounds": args.rounds,
+        "gateway": {"previous": args.previous_settings, "current": args.current_settings},
+        "nginx_stream_workers": args.workers,
         "gateway_cpus": args.gateway_cpus, "backend_cpus": args.backend_cpus, "load_cpus": args.load_cpus,
         "include_deferred": args.include_deferred, "nginx": subprocess.getoutput("nginx -v")}, indent=2) + "\n",
         encoding="utf-8")
