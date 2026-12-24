@@ -22,6 +22,7 @@ def _ports_per_pair(port_range, reserved_ports):
 
 def resource_plan(connections, *, fd_soft, fd_hard, port_range, reserved_ports="",
                   client_pairs=1, backend_count=2, short_per_second=20, short_burst=1,
+                  source_max_connections=0, admission_observe_only=False,
                   buffer_size=65536, buffer_initial_size=0, buffer_budget_bytes=0):
     """按长连接目标和短连接峰值估算最低需求，便于使用固定输入复查。"""
     if min(connections, client_pairs, backend_count, short_burst) < 1 or short_per_second < 0:
@@ -40,6 +41,11 @@ def resource_plan(connections, *, fd_soft, fd_hard, port_range, reserved_ports="
 
     # 每次只允许一批短连接在途。两段TCP连接各有独立的四元组。
     peak = connections + in_flight
+    # 长连接与一批短连接连续轮换地址，最忙来源的会话数等于向上取整的平均值。
+    source_peak = (peak + client_pairs - 1) // client_pairs
+    if source_max_connections and source_peak > source_max_connections:
+        report = warnings if admission_observe_only else errors
+        report.append(f"source_max_connections {source_max_connections} below source peak {source_peak}")
     ports = _ports_per_pair(port_range, reserved_ports)
     minimum = (peak + ports - 1) // ports if ports else None
     if not ports:
@@ -60,7 +66,7 @@ def resource_plan(connections, *, fd_soft, fd_hard, port_range, reserved_ports="
     return {
         "ok": not errors, "errors": errors, "warnings": warnings,
         "fd_soft": fd_soft, "fd_hard": fd_hard, "fd_required": fd_required,
-        "connections": connections, "peak_sessions": peak,
+        "connections": connections, "peak_sessions": peak, "peak_per_source": source_peak,
         "port_range": list(port_range), "reserved_ports": reserved_ports.strip(), "ports_per_pair": ports,
         "client_pairs": client_pairs, "client_pairs_required": minimum,
         "backend_count": backend_count, "upstream_pairs_required": minimum,

@@ -244,6 +244,8 @@ def main():
         parser.error("buffer_initial_size must be 0 or 4096–65536")
     plan = inspect_resources(args.connections, client_pairs=args.client_addresses, backend_count=args.backend_count,
                              short_per_second=args.short_per_second, short_burst=args.short_burst,
+                             source_max_connections=options.get("source_max_connections", 0),
+                             admission_observe_only=options.get("admission_observe_only", 0),
                              buffer_initial_size=initial,
                              buffer_budget_bytes=options.get("buffer_budget_bytes", 0))
     if args.max_connections < plan["peak_sessions"]:

@@ -67,6 +67,15 @@ class SoakResources(unittest.TestCase):
         self.assertEqual(burst["fd_required"], single["fd_required"] + 14)
         self.assertEqual(burst["initial_peak_buffer_bytes"], 18 * 2 * 65536)
 
+    def test_source_peak_respects_observe_only(self):
+        settings = dict(client_pairs=2, short_per_second=10, short_burst=3)
+        self.assertEqual(plan(10, **settings)["peak_per_source"], 7)
+        self.assertTrue(plan(10, source_max_connections=7, **settings)["ok"])
+        self.assertFalse(plan(10, source_max_connections=6, **settings)["ok"])
+        observe = plan(10, source_max_connections=6, admission_observe_only=True, **settings)
+        self.assertTrue(observe["ok"])
+        self.assertIn("source_max_connections", observe["warnings"][0])
+
     def test_invalid_inputs(self):
         for settings in (dict(port_range=(42, 41)), dict(reserved_ports="42-41"), dict(backend_count=0),
                          dict(client_pairs=0), dict(short_per_second=-1), dict(buffer_initial_size=70000)):
