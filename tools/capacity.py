@@ -135,6 +135,23 @@ def observe(proxy, backends):
         sample()
 
 
+def read_ab_run(out, index, expected, clock_shift_ms):
+    """核对一条发压进程的摘要与逐请求结果，缺样本时不能用剩余的快请求判定达标。"""
+    raw = (out / f"ab-{index}.log").read_text(encoding="utf-8")
+    elapsed = result_value(raw, "Time taken for tests:", float)
+    completed = result_value(raw, "Complete requests:", int)
+    failed = result_value(raw, "Failed requests:", int)
+    non_2xx = result_value(raw, "Non-2xx responses:", int, optional=True)
+    if completed > expected or failed > completed or non_2xx > completed:
+        raise ValueError(f"invalid ApacheBench counts in {out}/ab-{index}.log")
+    path = out / f"latency-{index}.tsv"
+    samples = list(read_ab_latencies(path, elapsed, clock_shift_ms))
+    if len(samples) != completed:
+        raise ValueError(f"{path}: {len(samples)} samples for {completed} completed requests")
+    failures = min(expected, expected - completed + failed + non_2xx)
+    return elapsed, failures, samples
+
+
 def ab_profile(out, ports, profile, concurrency, load_cpus):
     path = "/large" if profile == "large" else "/small"
     counts = {"keepalive": (20000, 20000), "short": (6000, 6000),
@@ -162,15 +179,11 @@ def ab_profile(out, ports, profile, concurrency, load_cpus):
     attempts, failures, latencies = 0, 0, []
     ends = []
     for i, expected in enumerate(counts):
-        raw = (out / f"ab-{i}.log").read_text(encoding="utf-8")
-        elapsed = result_value(raw, "Time taken for tests:", float)
+        elapsed, failed, samples = read_ab_run(out, i, expected, clock_shift_ms)
         ends.append(launched[i] + elapsed)
-        completed = result_value(raw, "Complete requests:", int)
-        failed = result_value(raw, "Failed requests:", int)
-        non_2xx = result_value(raw, "Non-2xx responses:", int, optional=True)
         attempts += expected
-        failures += min(expected, expected - completed + failed + non_2xx)
-        latencies.extend(read_ab_latencies(out / f"latency-{i}.tsv", elapsed, clock_shift_ms))
+        failures += failed
+        latencies.extend(samples)
     # Use ApacheBench's load interval and launch skew, excluding exit polling and TSV writes.
     return attempts, failures, latencies, max(ends) - launched[0], clock_shift_ms
 
@@ -322,7 +335,9 @@ def clock_checked_case(args, profile, concurrency, variant, out, body_root, inva
     for attempt in range(3):
         attempt_dir = out.with_name(f"{out.name}-retry{attempt}") if attempt else out
         try:
-            return run_case(args, profile, concurrency, variant, attempt_dir, body_root)
+            result = run_case(args, profile, concurrency, variant, attempt_dir, body_root)
+            result["directory"] = attempt_dir.name
+            return result
         except ClockAdjustment as error:
             shift, = error.args
             record = {"directory": attempt_dir.name, "clock_shift_ms": shift}
@@ -383,6 +398,7 @@ def main():
                     for variant in variants[offset:] + variants[:offset]:
                         out = args.output / f"{round_id}-{profile}-{concurrency}-{variant}"
                         result = clock_checked_case(args, profile, concurrency, variant, out, body_root, invalid)
+                        result["round"] = round_id
                         rows.append(result)
                         raw.write(json.dumps(result) + "\n")
                         print(f"{round_id} {profile} {concurrency} {variant} "

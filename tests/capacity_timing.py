@@ -31,13 +31,31 @@ class CapacityTiming(unittest.TestCase):
             with self.subTest(seconds=seconds), self.assertRaises(capacity.ClockAdjustment):
                 self.read([0], seconds)
 
+    def test_counts_agree_with_tsv(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            points = root / "latency-0.tsv"
+            points.write_text("ttime\n2\n4\n", encoding="utf-8")
+
+            def read(completed, failed=0, status=0):
+                (root / "ab-0.log").write_text(
+                    f"Time taken for tests: 0.6\nComplete requests: {completed}\n"
+                    f"Failed requests: {failed}\nNon-2xx responses: {status}\n", encoding="utf-8")
+                return capacity.read_ab_run(root, 0, 3, 0.1)
+
+            self.assertEqual(read(2), (0.6, 1, [2.0, 4.0]))
+            self.assertEqual(read(2, 1)[1], 2)
+            for counts in ((3,), (1,), (4,), (2, 3), (2, 0, 3)):
+                with self.subTest(counts=counts), self.assertRaises(ValueError):
+                    read(*counts)
+
     def test_retry_keeps_bad_run(self):
         invalid = StringIO()
         with self.assertRaises(capacity.ClockAdjustment) as caught:
             self.read([2, 6571])
-        with patch.object(capacity, "run_case", side_effect=[caught.exception, "verified"]) as run:
+        with patch.object(capacity, "run_case", side_effect=[caught.exception, {"verified": True}]) as run:
             result = capacity.clock_checked_case(None, "short", 256, "current", Path("cold"), None, invalid)
-        self.assertEqual(result, "verified")
+        self.assertEqual(result, {"verified": True, "directory": "cold-retry1"})
         self.assertEqual([call.args[4] for call in run.call_args_list], [Path("cold"), Path("cold-retry1")])
         record = json.loads(invalid.getvalue())
         self.assertEqual(record["directory"], "cold")
