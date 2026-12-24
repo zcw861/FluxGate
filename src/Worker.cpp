@@ -163,7 +163,16 @@ bool Worker::updateListener(Clock::time_point& waitUntil) {
     try {
         updateFdInterest(listener_.get(), enabled ? EPOLLIN : 0U, listenerKey, listenerInterest_);
         return true;
-    } catch (const std::exception& error) {
+    } catch (const std::system_error& error) {
+        const int code = error.code().value();
+        if (enabled && listenerInterest_ == 0 && (code == ENOMEM || code == ENOSPC)) {
+            //epoll的监听槽位可能仍未恢复。延长退避，只暂停接入，原有会话继续收发。
+            if (backoff_.pause()) {
+                FG_LOG_WARN("worker=%zu listener registration deferred: %s", index_, error.what());
+            }
+            waitUntil = std::min(waitUntil, backoff_.deadline());
+            return true;
+        }
         FG_LOG_ERROR("worker=%zu listener epoll update failed: %s", index_, error.what());
         return false;
     }
@@ -640,7 +649,7 @@ void Worker::setFdEvents(int fd, int operation, std::uint32_t events, std::uint6
     event.data.u64 = key;
     event.events = events;
     if (::epoll_ctl(epollFd_.get(), operation, fd, operation == EPOLL_CTL_DEL ? nullptr : &event) < 0) {
-        throw epollError("epoll_ctl failed");
+        throw std::system_error(errno, std::generic_category(), "epoll_ctl failed");
     }
 }
 

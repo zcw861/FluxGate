@@ -38,6 +38,19 @@ namespace {
 thread_local bool failNextWrite = false;
 thread_local int failListenAt = 0;
 thread_local int groupFds[2] = {-1, -1};
+//仅在指定监听首次注册成功后启用，运行中的Worker会依次遇到两次可恢复故障。
+std::atomic<int> retryListener{-1};
+std::atomic<int> registrationFailures{0};
+}
+
+extern "C" int __real_epoll_ctl(int epfd, int op, int fd, epoll_event* event);
+
+extern "C" int __wrap_epoll_ctl(int epfd, int op, int fd, epoll_event* event) {
+    if (op == EPOLL_CTL_ADD && fd == retryListener.load() && registrationFailures.load() < 2) {
+        errno = registrationFailures.fetch_add(1) == 0 ? ENOMEM : ENOSPC;
+        return -1;
+    }
+    return __real_epoll_ctl(epfd, op, fd, event);
 }
 
 extern "C" int __real_listen(int fd, int backlog);
@@ -559,6 +572,60 @@ void testDirectWorkerBackoff() {
     const auto& counters = metrics.forwardingCounters(0);
     require(budget.unused() && counters.admitted == 1 && counters.queueWait.snapshot().cumulative.back() == 0 &&
                 counters.backendSelect.snapshot().cumulative.back() == 1, "direct admission accounting failed");
+}
+
+void testListenerRegistrationRecovery() {
+    using namespace fluxgate;
+    const auto endpoint = resolveTcpEndpoint("127.0.0.1", 0);
+    UniqueFd backend(createListenSocket(endpoint, 16));
+    auto listeners = createWorkerListeners(endpoint, 1, 16, 0);
+    const auto addressOf = [](int fd) {
+        sockaddr_in value{};
+        socklen_t length = sizeof(value);
+        require(::getsockname(fd, reinterpret_cast<sockaddr*>(&value), &length) == 0, "getsockname failed");
+        return value;
+    };
+    auto address = addressOf(listeners.front().get());
+    const auto connectClient = [&] {
+        UniqueFd peer(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+        require(::connect(peer.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0,
+                "client connect failed");
+        return peer;
+    };
+    const auto acceptBackend = [&] {
+        pollfd ready{backend.get(), POLLIN, 0};
+        require(::poll(&ready, 1, 2500) == 1, "listener did not recover");
+        return UniqueFd(::accept4(backend.get(), nullptr, nullptr, SOCK_CLOEXEC));
+    };
+    AppConfig config;
+    BackendPool pool({{"test", "127.0.0.1", ntohs(addressOf(backend.get()).sin_port), 1U}});
+    Metrics metrics(1);
+    ConnectionBudget budget(2), dialing(2);
+    BufferBudget buffers(0);
+    AdmissionBackoff backoff;
+    ClientAcceptor acceptor(config, metrics, budget, backoff, true);
+    const int listener = listeners.front().get();
+    Worker worker(0, config, pool, metrics, backoff, dialing, buffers, std::move(listeners.front()), &acceptor);
+    worker.start();
+    auto first = connectClient();
+    auto upstream = acceptBackend();
+    require(upstream.valid(), "missing existing connection");
+    registrationFailures.store(0);
+    retryListener.store(listener);
+    backoff.pause();
+    worker.wake();
+    auto next = connectClient();
+    auto second = acceptBackend();
+    retryListener.store(-1);
+    require(registrationFailures == 2 && second.valid(), "listener did not retry registration");
+    require(::send(first.get(), "s", 1, MSG_NOSIGNAL) == 1, "existing client disconnected");
+    pollfd data{upstream.get(), POLLIN, 0};
+    char value;
+    require(::poll(&data, 1, 2000) == 1 && ::recv(upstream.get(), &value, 1, 0) == 1 && value == 's',
+            "listener registration failure interrupted a session");
+    worker.stop();
+    worker.join();
+    require(budget.unused(), "registration recovery leaked permits");
 }
 
 void testWorkerAdmissionOwnership(bool adaptive) {
@@ -1219,6 +1286,7 @@ int main() {
         testWorkerListeners();
         testSharedSourceAdmission();
         testDirectWorkerBackoff();
+        testListenerRegistrationRecovery();
         testWorkerAdmissionOwnership(false);
         testWorkerAdmissionOwnership(true);
         testTcpSocketFlags();
