@@ -60,7 +60,7 @@ async def connect_client(host, port, source):
         raise
 
 
-async def open_sessions(port, count, clients, client_addresses, *, host=LOOPBACK):
+async def open_sessions(port, count, clients, client_addresses, *, host=LOOPBACK, owners=None):
     # 同一事件循环在两次await之间独占迭代器。限制创建的协程数，避免所有会话一起排队。
     indices = iter(range(count))
 
@@ -70,7 +70,10 @@ async def open_sessions(port, count, clients, client_addresses, *, host=LOOPBACK
                 source = client_source(index, client_addresses)
                 reader, writer = await connect_client(host, port, source)
                 clients.append((index, reader, writer))
-                await http_exchange(reader, writer, f"/warmup/{index}")
+                owner = await http_exchange(reader, writer, f"/warmup/{index}")
+                # 单后端退出测试按最初归属核对原连接，普通压测无需额外保存映射。
+                if owners is not None:
+                    owners[index] = owner
 
     async with asyncio.TaskGroup() as tasks:
         for _ in range(min(128, count)):

@@ -24,6 +24,12 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME fluxgate_benchmark_config
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/benchmark_config.py"
                 "$<TARGET_FILE:fluxgate>")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND Python3_VERSION VERSION_GREATER_EQUAL "3.11")
+        add_test(NAME fluxgate_capacity_recovery
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/capacity_recovery.py"
+                    "$<TARGET_FILE:fluxgate>")
+        set_tests_properties(fluxgate_capacity_recovery PROPERTIES TIMEOUT 45)
+    endif()
     add_test(NAME fluxgate_lifecycle
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/connection_lifecycle.py"
                 "$<TARGET_FILE:fluxgate>")
