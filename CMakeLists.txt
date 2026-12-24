@@ -27,6 +27,7 @@ find_package(Threads REQUIRED)
 add_library(fluxgate_core
     src/Backend.cpp
     src/BackendPool.cpp
+    src/ClientAcceptor.cpp
     src/Config.cpp
     src/HealthChecker.cpp
     src/Logger.cpp

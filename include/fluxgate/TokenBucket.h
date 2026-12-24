@@ -6,7 +6,7 @@
 
 namespace fluxgate {
 
-//只有Acceptor消费和补充令牌，不需要跨线程同步。一个令牌用十亿份表示，保留不足一枚的余量。
+//令牌由单个接入线程或共享策略锁保护。一个令牌用十亿份表示，保留不足一枚的余量。
 class TokenBucket {
 public:
     using Clock = std::chrono::steady_clock;

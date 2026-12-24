@@ -26,14 +26,13 @@
 #include "fluxgate/BackendPool.h"
 #include "fluxgate/Config.h"
 #include "fluxgate/ConnectionBudget.h"
+#include "fluxgate/ClientAcceptor.h"
 #include "fluxgate/ClientDispatcher.h"
 #include "fluxgate/HealthChecker.h"
 #include "fluxgate/Logger.h"
 #include "fluxgate/ManagementServer.h"
 #include "fluxgate/Metrics.h"
 #include "fluxgate/Net.h"
-#include "fluxgate/SourceTable.h"
-#include "fluxgate/TokenBucket.h"
 #include "fluxgate/UniqueFd.h"
 #include "fluxgate/Worker.h"
 
@@ -359,11 +358,8 @@ int main(int argc, char* argv[]) {
         fluxgate::ConnectionBudget budget(config.maxConnections);
         fluxgate::ConnectionBudget connectingBudget(config.maxConnecting);
         fluxgate::BufferBudget bufferBudget(config.bufferBudgetBytes);
-        //表中预算被排队连接和会话引用，销毁顺序必须晚于所有Worker。
-        const bool trackSources = config.sourceRate || config.sourceMaxConnections;
-        fluxgate::SourceTable sources(config.sourceTableCapacity, std::chrono::seconds(config.sourceIdleSeconds),
-                                       config.sourceRate, config.sourceBurst);
         fluxgate::AdmissionBackoff backoff;
+        fluxgate::ClientAcceptor acceptor(config, metrics, budget, backoff, false);
         fluxgate::HealthChecker healthChecker(backendPool, config);
 
         std::vector<std::unique_ptr<fluxgate::Worker> > workers;
@@ -391,7 +387,6 @@ int main(int argc, char* argv[]) {
         constexpr std::size_t acceptedPerPoll = 64;
         fluxgate::ClientDispatcher<fluxgate::Worker> dispatcher(workers, acceptedPerPoll, config.dispatchWaitUs, metrics);
         fluxgate::LatencySampler admissionSamples(config.latencySampleInterval);
-        fluxgate::TokenBucket globalRate(config.admissionRate, config.admissionBurst);
         BackendConfigReload reload(options.configPath, config, backendPool);
 
         for (;;) {
@@ -430,71 +425,14 @@ int main(int argc, char* argv[]) {
 
             //每批接入后重新检查信号，持续有新连接时也能进入排空。
             for (std::size_t accepted = 0; accepted < acceptedPerPoll && !backoff.active(); ++accepted) {
-                sockaddr_storage address;
-                std::memset(&address, 0, sizeof(address));
-                socklen_t length = sizeof(address);
-                fluxgate::UniqueFd clientFd(::accept4(listenFd.get(), reinterpret_cast<sockaddr*>(&address), &length,
-                                                      SOCK_NONBLOCK | SOCK_CLOEXEC));
-                if (!clientFd.valid()) {
-                    const int error = errno;
-                    if (error == EAGAIN || error == EWOULDBLOCK) {
-                        break;
-                    }
-                    if (error == EINTR) {
-                        continue;
-                    }
-                    if (fluxgate::isSocketResourceError(error)) {
-                        metrics.onAcceptResourceExhaustion();
-                        if (backoff.pause()) {
-                            FG_LOG_WARN("accept4 resource exhaustion: %s", std::strerror(error));
-                        }
-                    } else {
-                        FG_LOG_WARN("accept4 failed: %s", std::strerror(error));
-                    }
+                fluxgate::ClientConnection client;
+                const auto result = acceptor.acceptOne(listenFd.get(), client);
+                if (result == fluxgate::AcceptResult::Stop) {
                     break;
                 }
-
-                metrics.onAccepted();
-                //在分配额度和格式化地址前限制接入尝试。关闭时跳过读钟。
-                using Clock = std::chrono::steady_clock;
-                const auto now = config.admissionRate || trackSources ? Clock::now() : Clock::time_point{};
-                if (config.admissionRate && !globalRate.take(now) &&
-                    metrics.rejectLimit(fluxgate::RejectReason::GlobalRate, config.admissionObserveOnly)) {
+                if (result == fluxgate::AcceptResult::Skip) {
                     continue;
                 }
-                auto permit = budget.tryAcquire();
-                if (!permit) {
-                    metrics.onRejected(fluxgate::RejectReason::ConnectionBudget);
-                    continue;
-                }
-                fluxgate::ClientConnection client(std::move(permit), std::move(clientFd), {});
-                if (trackSources) {
-                    fluxgate::SourceTable::Entry* source = nullptr;
-                    try {
-                        source = sources.lookup(address, now);
-                    } catch (const std::bad_alloc&) {
-                        //新增条目无法分配时与容量耗尽使用同一策略，已有来源仍可转发。
-                    }
-                    if (!source) {
-                        if (metrics.rejectLimit(fluxgate::RejectReason::SourceTable, config.admissionObserveOnly)) {
-                            continue;
-                        }
-                    } else {
-                        if (!source->rate.take(now) &&
-                            metrics.rejectLimit(fluxgate::RejectReason::SourceRate, config.admissionObserveOnly)) {
-                            continue;
-                        }
-                        if (config.sourceMaxConnections) {
-                            //只有本线程能增加来源占用。Worker并发归还只会减少占用。
-                            if (source->clients.inUse() >= config.sourceMaxConnections &&
-                                metrics.rejectLimit(fluxgate::RejectReason::SourceLimit, config.admissionObserveOnly)) {
-                                continue;
-                            }
-                            client.sourcePermit = source->clients.tryAcquire();
-                        }
-                    }
-                }
-                client.address = fluxgate::peerAddress(address);
                 //派发重试仍属于同一次接入，时间戳只在首次投递前获取。
                 client.latencySampled = admissionSamples.next();
                 if (config.queueTimeoutMs || (config.dispatchWaitUs && workers.size() > 1) || client.sampled()) {

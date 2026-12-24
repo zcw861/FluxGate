@@ -22,6 +22,7 @@
 #include "fluxgate/BackendPool.h"
 #include "fluxgate/ByteBuffer.h"
 #include "fluxgate/AdmissionBatch.h"
+#include "fluxgate/ClientAcceptor.h"
 #include "fluxgate/ClientDispatcher.h"
 #include "fluxgate/Config.h"
 #include "fluxgate/DispatchHistory.h"
@@ -481,6 +482,52 @@ void testWorkerListeners() {
     socklen_t length = sizeof(reuse);
     require(::getsockopt(single.get(), SOL_SOCKET, SO_REUSEPORT, &reuse, &length) == 0 && !reuse,
             "ordinary listener unexpectedly joined a reuse group");
+}
+
+//不同接入线程同时处理同一个来源，只能成功取得一份来源并发额度。
+void testSharedSourceAdmission() {
+    using namespace fluxgate;
+    AppConfig config;
+    config.sourceMaxConnections = 1;
+    Metrics metrics;
+    ConnectionBudget budget(4);
+    AdmissionBackoff backoff;
+    ClientAcceptor acceptor(config, metrics, budget, backoff, true);
+    UniqueFd listeners[4], peers[4];
+    ClientConnection clients[4];
+    for (int i = 0; i < 4; ++i) {
+        listeners[i].reset(createListenSocket("127.0.0.1", 0, 8));
+        sockaddr_in dst{};
+        socklen_t length = sizeof(dst);
+        require(::getsockname(listeners[i].get(), reinterpret_cast<sockaddr*>(&dst), &length) == 0,
+                "could not inspect admission listener");
+        peers[i].reset(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+        require(::connect(peers[i].get(), reinterpret_cast<sockaddr*>(&dst), length) == 0, "client connect failed");
+    }
+    std::atomic<int> admitted{0};
+    std::atomic<bool> start{false};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 4; ++i) {
+        threads.emplace_back([&, i] {
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            if (acceptor.acceptOne(listeners[i].get(), clients[i]) == AcceptResult::Ready) {
+                ++admitted;
+            } else {
+                clients[i] = ClientConnection();
+            }
+        });
+    }
+    start.store(true, std::memory_order_release);
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    require(admitted == 1 && budget.inUse() == 1, "source concurrency limit was multiplied");
+    for (auto& client : clients) {
+        client = ClientConnection();
+    }
+    require(budget.unused(), "admission leaked global permits");
 }
 
 void testWorkerAdmissionOwnership(bool adaptive) {
@@ -1139,6 +1186,7 @@ int main() {
         testAdmissionBatch();
         testDispatchNotifications();
         testWorkerListeners();
+        testSharedSourceAdmission();
         testWorkerAdmissionOwnership(false);
         testWorkerAdmissionOwnership(true);
         testTcpSocketFlags();

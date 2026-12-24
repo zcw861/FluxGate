@@ -17,7 +17,7 @@
 
 namespace fluxgate {
 
-//仅Acceptor修改索引和最近访问顺序。按地址聚合，不能把临时端口作为来源身份。
+//单接入线程或共享策略锁保护索引和最近访问顺序。按地址聚合，不能把临时端口作为来源身份。
 class SourceTable : private NonCopyable {
     using Clock = TokenBucket::Clock;
     using Key = std::pair<std::array<unsigned char, 16>, std::uint32_t>;
@@ -26,7 +26,7 @@ class SourceTable : private NonCopyable {
 public:
     struct Entry {
         TokenBucket rate;
-        //观察模式也要跟踪超限连接。策略上限由唯一增加额度的Acceptor判断。
+        //观察模式也要跟踪超限连接。上限检查与增加额度由接入方串行完成。
         ConnectionBudget clients{std::numeric_limits<std::size_t>::max()};
         Clock::time_point seen;
         Order::iterator position;
