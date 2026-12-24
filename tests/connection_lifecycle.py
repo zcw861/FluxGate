@@ -1333,14 +1333,15 @@ def test_management_waits_for_first_probe(binary):
         assert 'fluxgate_backend_healthy{backend="test"} 1' in management_get(admin_port, "/metrics")[2]
 
 
-def test_backend_drain_reload(binary):
+def test_backend_drain_reload(binary, workers=2):
     admin_port = management_port()
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as spare:
         spare.bind((ADDRESS, 0))
         spare.listen()
         spare.settimeout(IO_TIMEOUT)
         extra = (("spare", spare.getsockname()[1]),)
-        with gateway(binary, management_port=admin_port, extra_backends=extra) as (process, first, port, log):
+        with gateway(binary, workers=workers, management_port=admin_port,
+                     extra_backends=extra) as (process, first, port, log):
             probe, _ = spare.accept()
             with probe:
                 probe.settimeout(IO_TIMEOUT)
@@ -1350,6 +1351,12 @@ def test_backend_drain_reload(binary):
             drained = original.replace("[backend test]\n", "[backend test]\ndraining = true\n")
             all_drained = drained.replace("[backend spare]\n", "[backend spare]\ndraining = true\n")
             resumed = all_drained.replace("[backend test]\ndraining = true", "[backend test]\ndraining = false")
+
+            def changed_workers(contents):
+                # Both listener modes must actually change a startup setting before SIGHUP.
+                setting = f"workers = {workers}\n"
+                assert contents.count(setting) == 1, "unexpected worker setting in the test configuration"
+                return contents.replace(setting, f"workers = {workers + 1}\n")
 
             def reload(contents):
                 replacement = config.with_suffix(".new")
@@ -1404,7 +1411,7 @@ def test_backend_drain_reload(binary):
                     wait_until(lambda: "draining must be true or false" in log.read_text(encoding="utf-8"),
                                "invalid drain update was not rejected")
                     assert "fluxgate_routing_generation 2" in samples()
-                    reload(drained.replace("workers = 2", "workers = 3"))
+                    reload(changed_workers(drained))
                     wait_until(lambda: "reload cannot change server or health check settings" in
                                log.read_text(encoding="utf-8"), "unsupported startup setting was not rejected")
                     assert "fluxgate_routing_generation 2" in samples()
@@ -1457,7 +1464,7 @@ def test_backend_drain_reload(binary):
                     wait_until(lambda: log.read_text(encoding="utf-8").count(
                         "backend configuration applied generation=6") == 2,
                         "reloading the same config did not keep the routing generation")
-                    invalid = original.replace("workers = 2", "workers = 3")
+                    invalid = changed_workers(original)
                     reload(invalid)
                     wait_until(lambda: log.read_text(encoding="utf-8").count(
                         "reload cannot change server or health check settings") == 2,
@@ -1514,9 +1521,12 @@ if __name__ == "__main__":
                  test_dispatch_wait,
                  test_adaptive_batch,
                  test_scheduling_drain,
-                 test_management_backend_unavailable, test_management_waits_for_first_probe, test_backend_drain_reload):
+                 test_management_backend_unavailable, test_management_waits_for_first_probe):
         test(sys.argv[1])
         print(f"{test.__name__} passed", flush=True)
+    for workers in (2, 4):
+        test_backend_drain_reload(sys.argv[1], workers=workers)
+        print(f"test_backend_drain_reload with {workers} workers passed", flush=True)
     for test in (test_fd_exhaustion_backoff, test_shutdown_deadline):
         test(sys.argv[1], reuse_port=1)
         print(f"{test.__name__} with reuse_port passed", flush=True)
