@@ -1,4 +1,4 @@
-"""只测试资源估算，不实际占用端口或启动网关。"""
+"""校验资源估算和定时发压，独立进程测试只使用本机临时回环端口。"""
 
 from pathlib import Path
 import sys
@@ -151,6 +151,27 @@ class Pacing(unittest.IsolatedAsyncioTestCase):
                     await read_payload(reader, False)
             else:
                 await read_payload(reader, False)
+
+    @unittest.skipUnless(sys.platform == "linux" and sys.version_info >= (3, 11), "Linux asyncio fixture")
+    async def test_separate_short_reports_exactly_one_batch(self):
+        import asyncio
+        from collections import Counter
+        import time
+        from async_upstream import handle_client
+        from soak_driver import short_driver
+
+        server = await asyncio.start_server(lambda r, w: handle_client(r, w, "test"), "127.0.0.1", 0)
+        settings = dict(duration=1, rate=8, burst=8, client_addresses=2, count=0)
+        async with server:
+            histogram = Counter()
+            with short_driver(server.sockets[0].getsockname()[1], settings) as drive:
+                report = await drive(time.monotonic() + 0.05, histogram)
+        self.assertEqual(sum(histogram.values()), 8)
+        self.assertEqual(report["short_deficit"], 0)
+        self.assertEqual(report["short_dispatch_lag"]["requests"], 8)
+        self.assertEqual(report["short_from_due"]["requests"], 8)
+        self.assertGreaterEqual(report["short_from_due"]["p99_ms_upper_bound"],
+                                report["short_dispatch_lag"]["p99_ms_upper_bound"])
 
     async def test_disabled(self):
         result = await paced_requests(AsyncMock(), started=0, duration=5, rate=0, burst=1)

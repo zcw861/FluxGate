@@ -26,6 +26,7 @@ from soak_resources import client_source, inspect_resources
 from soak_pacing import paced_requests
 from soak_metrics import check_totals, reclaimed, sessions
 from soak_payload import payload_load
+from soak_driver import short_driver
 
 
 def log_event(output, event, **fields):
@@ -121,19 +122,26 @@ async def heartbeats(clients, *, started, deadline, period, histogram):
 
 
 async def churn(port, *, started, duration, rate, burst, histogram, client_addresses=1, count=0, host=LOOPBACK):
+    sent_lag, scheduled = Counter(), Counter()
+
     async def request(sequence):
+        due = started + (sequence // burst * burst) / rate
         began = time.monotonic()
+        sent_lag[max(0, math.ceil((began - due) * 1000))] += 1
         async with asyncio.timeout(5):
             # 短连接续用长连接分配后的地址，避免一个来源承担全部突发。
             source = client_source(count + sequence % burst, client_addresses)
             reader, writer = await connect_client(host, port, source)
             try:
                 await exchange(reader, writer, f"/short/{sequence}", histogram, keepalive=False, started=began)
+                scheduled[max(0, math.ceil((time.monotonic() - due) * 1000))] += 1
             finally:
                 writer.close()
                 await writer.wait_closed()
 
-    return await paced_requests(request, started=started, duration=duration, rate=rate, burst=burst)
+    report = await paced_requests(request, started=started, duration=duration, rate=rate, burst=burst)
+    # 一批任务同时就绪，各个请求实际开始时间仍可能相差数十毫秒。
+    return {**report, "short_dispatch_lag": summarize(sent_lag), "short_from_due": summarize(scheduled)}
 
 
 def snapshot(gateway, backends, admin):
@@ -156,7 +164,7 @@ async def observe(args, started, deadline, gateway, backends, admin, live, short
         elapsed = now - started
         sample = await asyncio.to_thread(snapshot, gateway, backends, admin)
         log_event(output, "sample", elapsed_seconds=round(elapsed, 3),
-                  long=summarize(live), short=summarize(short), **sample)
+                  long=summarize(live), short=None if args.separate_short else summarize(short), **sample)
         if sample["forwarding"] < args.connections or any(sample[key] for key in (
             "rejected", "connect_failures", "accept_exhaustion", "backoff", "resize_denied"
         )):
@@ -215,6 +223,9 @@ async def run(args, output):
         baseline = await asyncio.to_thread(snapshot, gateway, backends, admin)
         baseline_fds = baseline["fd_count"]
         log_event(output, "baseline", **baseline)
+        settings = dict(duration=args.duration, rate=args.short_per_second, burst=args.short_burst,
+                        client_addresses=args.client_addresses, count=args.connections)
+        driver = resources.enter_context(short_driver(port, settings)) if args.separate_short else None
         clients = []
         live, short = Counter(), Counter()
         try:
@@ -231,16 +242,15 @@ async def run(args, output):
             normal = clients[:regular] if regular < args.connections else clients
             large, slow = clients[regular:boundary], clients[boundary:]
             # 所有连接和初始记录均已准备好，心跳、短连接和资源采样共用一个起点。
-            started = time.monotonic()
+            started = time.monotonic() + (0.05 if driver else 0)
             deadline = started + args.duration
             async with asyncio.TaskGroup() as tasks:
                 large_load = tasks.create_task(payload_load(large, started=started, duration=args.duration, slow=False))
                 slow_load = tasks.create_task(payload_load(slow, started=started, duration=args.duration, slow=True))
                 heartbeat = tasks.create_task(heartbeats(normal, started=started, deadline=deadline,
                                                          period=args.heartbeat_interval, histogram=live))
-                pacing = tasks.create_task(churn(port, started=started, duration=args.duration,
-                                                 rate=args.short_per_second, burst=args.short_burst, histogram=short,
-                                                 client_addresses=args.client_addresses, count=args.connections))
+                pacing = tasks.create_task(driver(started, short) if driver else
+                                           churn(port, started=started, histogram=short, **settings))
                 await observe(args, started, deadline, gateway, backends, admin, live, short, output)
             elapsed = time.monotonic() - started
             del normal, large, slow
@@ -285,6 +295,7 @@ def main():
     parser.add_argument("--heartbeat-interval", type=int, default=10)
     parser.add_argument("--sample-interval", type=int, default=60)
     parser.add_argument("--short-per-second", type=int, default=20)
+    parser.add_argument("--separate-short", action="store_true", help="run short traffic in a separate load process")
     parser.add_argument("--short-burst", type=int, default=1, help="requests per batch at the specified average rate")
     parser.add_argument("--gateway-cpus", default="0-3")
     parser.add_argument("--backend-cpus", default="4-5")
@@ -297,6 +308,8 @@ def main():
         parser.error("use 1–16 client addresses and 2–16 backend endpoints")
     if not 1 <= args.heartbeat_interval <= 20 or args.short_per_second < 0:
         parser.error("use a heartbeat interval of 1–20 seconds and a nonnegative short-connection rate")
+    if args.separate_short and not args.short_per_second:
+        parser.error("--separate-short requires a positive short rate")
     if not 1 <= args.short_burst <= min(256, max(1, args.short_per_second)):
         parser.error("short-burst must be in 1–256 and no larger than the enabled rate")
     if not args.preflight_only and not (args.binary and args.output and args.revision):
