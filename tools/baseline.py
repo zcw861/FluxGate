@@ -16,6 +16,16 @@ import time
 import urllib.parse
 
 
+def open_fd_count(proc):
+    # 支持该计数的Linux内核直接给出当前打开数。FDSize是描述符表的容量，不能替代实际数量。
+    directory = proc / "fd"
+    count = directory.stat().st_size
+    if count:
+        return count
+    # 较旧的内核返回0。此时才枚举名称，避免为每个描述符创建Path对象。
+    return len(os.listdir(directory))
+
+
 def process_sample(proc):
     stat = (proc / "stat").read_text().rsplit(")", maxsplit=1)[1].split()
     status = (proc / "status").read_text()
@@ -23,7 +33,7 @@ def process_sample(proc):
         "time": time.monotonic(),
         "cpu_seconds": (int(stat[11]) + int(stat[12])) / os.sysconf("SC_CLK_TCK"),
         "rss_kib": int(re.search(r"^VmRSS:\s+(\d+)", status, re.MULTILINE)[1]),
-        "fd_count": sum(1 for _ in (proc / "fd").iterdir()),
+        "fd_count": open_fd_count(proc),
     }
 
 

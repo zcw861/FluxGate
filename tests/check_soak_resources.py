@@ -5,6 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from baseline import open_fd_count
 from soak_resources import resource_plan
 from soak_pacing import due_batch, paced_requests
 from unittest.mock import patch, AsyncMock
@@ -16,6 +17,17 @@ def plan(count, **options):
 
 
 class SoakResources(unittest.TestCase):
+    def test_open_fd_count_fast_path_and_fallback(self):
+        proc = Path("/proc/123")
+        with patch("pathlib.Path.stat") as stat, patch("baseline.os.listdir") as entries:
+            stat.return_value.st_size = 200019
+            self.assertEqual(open_fd_count(proc), 200019)
+            entries.assert_not_called()
+            stat.return_value.st_size = 0
+            entries.return_value = ["0", "2", "17"]
+            self.assertEqual(open_fd_count(proc), 3)
+            entries.assert_called_once_with(proc / "fd")
+
     def test_capacity_steps(self):
         for count, pairs in ((10000, 1), (50000, 2), (100000, 4)):
             with self.subTest(count=count):
