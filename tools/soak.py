@@ -71,16 +71,39 @@ async def open_sessions(port, count, clients, client_addresses):
             tasks.create_task(connect())
 
 
-async def heartbeat(index, reader, writer, *, started, deadline, period, count, histogram):
-    due = started + period * index / count
-    sequence = 0
-    while due < deadline:
-        await asyncio.sleep(max(0, due - time.monotonic()))
-        if time.monotonic() - due >= period:
-            raise AssertionError(f"live session {index} missed a heartbeat interval")
-        await exchange(reader, writer, f"/hold/{index}/{sequence}", histogram)
-        sequence += 1
-        due += period
+async def heartbeats(clients, *, started, deadline, period, histogram):
+    # 一条时间线均匀安排所有会话。单个事件循环会在两次await之间独占取号和计数。
+    count = len(clients)
+    ticks = iter(range(math.ceil((deadline - started) * count / period)))
+    busy = set()
+    available = 1
+
+    async def send():
+        nonlocal available
+        for tick in ticks:
+            due = started + tick * period / count
+            delay = due - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            sequence, position = divmod(tick, count)
+            index, reader, writer = clients[position]
+            if index in busy or time.monotonic() - due >= period:
+                raise AssertionError(f"live session {index} missed a heartbeat interval")
+
+            # 只在全部协程都将等待回包时补充一个。已完成的协程继续取号，避免每次都新建任务。
+            available -= 1
+            if not available:
+                available += 1
+                tasks.create_task(send())
+            busy.add(index)
+            try:
+                await exchange(reader, writer, f"/hold/{index}/{sequence}", histogram)
+            finally:
+                busy.remove(index)
+                available += 1
+
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(send())
 
 
 async def churn(port, *, started, duration, rate, burst, histogram, client_addresses=1, count=0):
@@ -170,16 +193,16 @@ async def run(args, output):
         live, short = Counter(), Counter()
         try:
             await open_sessions(port, args.connections, clients, args.client_addresses)
-            started = time.monotonic()
-            deadline = started + args.duration
             log_event(output, "steady_started", revision=args.revision,
                       target_seconds=args.duration, connections=len(clients),
                       gateway_pid=gateway.pid, backend_pids=[backend.pid for backend in backends],
                       data_port=port, management_port=admin, initial_gateway_fds=baseline_fds)
+            # 所有连接和初始记录均已准备好，心跳、短连接和资源采样共用一个起点。
+            started = time.monotonic()
+            deadline = started + args.duration
             async with asyncio.TaskGroup() as tasks:
-                for index, reader, writer in clients:
-                    tasks.create_task(heartbeat(index, reader, writer, started=started, deadline=deadline,
-                                                period=args.heartbeat_interval, count=args.connections, histogram=live))
+                tasks.create_task(heartbeats(clients, started=started, deadline=deadline,
+                                             period=args.heartbeat_interval, histogram=live))
                 pacing = tasks.create_task(churn(port, started=started, duration=args.duration,
                                                  rate=args.short_per_second, burst=args.short_burst, histogram=short,
                                                  client_addresses=args.client_addresses, count=args.connections))
