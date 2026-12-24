@@ -12,11 +12,15 @@
 #include <unistd.h>
 #include <utility>
 #include "fluxgate/AdmissionBatch.h"
+#include "fluxgate/ClientAcceptor.h"
 #include "fluxgate/Logger.h"
 #include "fluxgate/Net.h"
 
 namespace fluxgate {
 namespace {
+
+//会话编号从1开始，编码后的最小事件键为2。0留给eventfd，1留给监听。
+constexpr std::uint64_t listenerKey = 1;
 
 //为epoll/eventfd 系统调用附加errno描述。
 std::runtime_error epollError(const std::string& action) {
@@ -27,7 +31,8 @@ std::runtime_error epollError(const std::string& action) {
 
 //每个Worker 创建独立epoll和eventfd，避免多个线程并发操作同一个事件循环。
 Worker::Worker(std::size_t index, const AppConfig& config, BackendPool& backendPool, Metrics& metrics,
-               AdmissionBackoff& backoff, ConnectionBudget& connectingBudget, BufferBudget& bufferBudget)
+               AdmissionBackoff& backoff, ConnectionBudget& connectingBudget, BufferBudget& bufferBudget,
+               UniqueFd listener, ClientAcceptor* acceptor)
     : index_(index),
       config_(config),
       backendPool_(backendPool),
@@ -40,10 +45,13 @@ Worker::Worker(std::size_t index, const AppConfig& config, BackendPool& backendP
       connectWarnings_(config.warningIntervalMs),
       epollFd_(::epoll_create1(EPOLL_CLOEXEC)),
       wakeFd_(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)),
+      listener_(std::move(listener)),
+      acceptor_(acceptor),
+      listenerInterest_(0),
       running_(false),
       draining_(false),
       drainDeadline_(Clock::time_point::max()),
-      queue_(std::min(config.pendingPerWorker, config.maxConnections)),
+      queue_(listener_.valid() ? 1 : std::min(config.pendingPerWorker, config.maxConnections)),
       sessionPool_(std::min(config.sessionCachePerWorker, config.maxConnections), forwardingCounters_.memory),
       nextSessionId_(1),
       nextSessionDeadline_(Clock::time_point::max()) {
@@ -53,7 +61,13 @@ Worker::Worker(std::size_t index, const AppConfig& config, BackendPool& backendP
     if (!wakeFd_.valid()) {
         throw epollError("eventfd failed");
     }
+    if (listener_.valid() != (acceptor_ != nullptr)) {
+        throw std::invalid_argument("worker listener and acceptor must be provided together");
+    }
     setFdEvents(wakeFd_.get(), EPOLL_CTL_ADD, EPOLLIN, 0);
+    if (listener_.valid()) {
+        updateFdInterest(listener_.get(), EPOLLIN, listenerKey, listenerInterest_);
+    }
 }
 
 Worker::~Worker() {
@@ -82,6 +96,10 @@ void Worker::drainUntil(Clock::time_point deadline) {
     //主线程先结束入队，再向 Worker 发布截止时间和此前的接入任务。
     drainDeadline_ = deadline;
     draining_.store(true, std::memory_order_release);
+    if (listener_.valid()) {
+        //先发布排空，再让内核停止接入。保留fd到线程结束，防止并发close导致编号复用。
+        ::shutdown(listener_.get(), SHUT_RDWR);
+    }
     wake();
 }
 
@@ -116,7 +134,7 @@ void Worker::wake() {
 
 //成功发布后队列持有 fd，唤醒结果独立于所有权转移。
 bool Worker::tryEnqueue(ClientConnection& client) {
-    return accepting() && queue_.tryPush(std::move(client));
+    return !listener_.valid() && accepting() && queue_.tryPush(std::move(client));
 }
 
 bool Worker::accepting() const noexcept {
@@ -132,6 +150,25 @@ bool Worker::drainExpired() const {
     return deadline != Clock::time_point::max() && Clock::now() >= deadline;
 }
 
+//水平触发监听在积压时会持续就绪。退避期间完整摘下，等待重试时间或更早的会话截止。
+bool Worker::updateListener(Clock::time_point& waitUntil) {
+    bool enabled = accepting();
+    if (enabled) {
+        const auto retry = backoff_.deadline();
+        if (retry != Clock::time_point::min() && Clock::now() < retry) {
+            waitUntil = std::min(waitUntil, retry);
+            enabled = false;
+        }
+    }
+    try {
+        updateFdInterest(listener_.get(), enabled ? EPOLLIN : 0U, listenerKey, listenerInterest_);
+        return true;
+    } catch (const std::exception& error) {
+        FG_LOG_ERROR("worker=%zu listener epoll update failed: %s", index_, error.what());
+        return false;
+    }
+}
+
 //Worker 在 I/O 就绪或最近截止时间到达时继续执行。
 void Worker::run() {
     FG_LOG_INFO("worker=%zu started", index_);
@@ -142,14 +179,19 @@ void Worker::run() {
     bool deadlineReached = false;
     //循环采样与接入抽样独立，避免繁忙连接多的Worker缺少事件处理样本。
     LatencySampler loopSamples(config_.latencySampleInterval);
+    LatencySampler admissionSamples(listener_.valid() ? config_.latencySampleInterval : 0);
 
     while (running_.load()) {
         const auto deadline = drainDeadline();
         if (deadline != Clock::time_point::max() && sessions_.empty() && queue_.empty()) {
             break;
         }
+        auto waitUntil = std::min(nextSessionDeadline_, deadline);
+        if (listener_.valid() && !updateListener(waitUntil)) {
+            break;
+        }
         const int count = ::epoll_wait(epollFd_.get(), events.data(), static_cast<int>(events.size()),
-                                       moreAdmissions ? 0 : pollTimeoutUntil(std::min(nextSessionDeadline_, deadline), 1000));
+                                       moreAdmissions ? 0 : pollTimeoutUntil(waitUntil, 1000));
         if (count < 0) {
             if (errno == EINTR) {
                 continue;
@@ -168,6 +210,7 @@ void Worker::run() {
             expireSessions(now);
         }
 
+        bool listenerReady = false;
         auto ready = static_cast<std::size_t>(count);
         for (int i = 0; i < count; ++i) {
             if (drainExpired()) {
@@ -175,6 +218,12 @@ void Worker::run() {
             }
             const epoll_event& event = events[static_cast<std::size_t>(i)];
             const std::uint64_t key = event.data.u64;
+            if (key == listenerKey) {
+                //先处理整批存量I/O，随后再限量接入。监听本身不参与自适应缩批。
+                --ready;
+                listenerReady = true;
+                continue;
+            }
             if (key == 0) {
                 --ready; //队列通知本身不计入业务I/O压力。
                 std::uint64_t value = 0;
@@ -244,9 +293,11 @@ void Worker::run() {
         const auto admissionLimit = config_.adaptiveBatch
             ? admissionBatch(config_.maxEvents, ready, ready ? 0 : queue_.sizeEstimate())
             : fixedLimit;
-        const auto admitted = drainQueue(admissionLimit);
-        //即使缩至8条，只要用满本轮额度就立即再轮询，剩余任务无需等待下一次通知。
-        moreAdmissions = admitted == admissionLimit;
+        const auto admitted = listener_.valid()
+            ? (listenerReady ? acceptClients(admissionLimit, admissionSamples) : 0)
+            : drainQueue(admissionLimit);
+        //队列用满额度时主动再轮询。直接接入由水平触发的内核队列负责再次通知。
+        moreAdmissions = !listener_.valid() && admitted == admissionLimit;
         if (metrics_.latencyEnabled() && admitted) {
             auto& counters = forwardingCounters_;
             counters.admitted.store(counters.admitted.load(std::memory_order_relaxed) + admitted,
@@ -263,6 +314,10 @@ void Worker::run() {
     }
 
     running_.store(false);
+    if (listener_.valid() && !draining_.load(std::memory_order_acquire)) {
+        //异常退出也必须退出复用组，避免内核继续把新连接交给已停止的Worker。
+        ::shutdown(listener_.get(), SHUT_RDWR);
+    }
 
     if (deadlineReached) {
         FG_LOG_INFO("worker=%zu drain deadline reached forced_sessions=%zu", index_, sessions_.size());
@@ -273,6 +328,32 @@ void Worker::run() {
     finishWarnings(unavailableWarnings_, "no_healthy_backend", "stopped");
     finishWarnings(connectWarnings_, "connect", "stopped");
     FG_LOG_INFO("worker=%zu stopped", index_);
+}
+
+std::size_t Worker::acceptClients(std::size_t limit, LatencySampler& samples) {
+    std::size_t admitted = 0;
+    for (std::size_t attempted = 0; attempted < limit && accepting() && !backoff_.active(); ++attempted) {
+        ClientConnection client;
+        const auto result = acceptor_->acceptOne(listener_.get(), client);
+        if (result == AcceptResult::Stop) {
+            break;
+        }
+        if (result == AcceptResult::Skip) {
+            continue;
+        }
+        if (!accepting()) {
+            metrics_.onRejected(RejectReason::Shutdown);
+            break;
+        }
+        client.latencySampled = samples.next();
+        if (client.sampled()) {
+            //直接接管没有用户态排队。仍需为首次写回保留时间起点。
+            client.dispatchedAt = Clock::now();
+        }
+        createSession(std::move(client));
+        ++admitted;
+    }
+    return admitted;
 }
 
 //接入突发时分小批建连，让已注册的 Socket 可以穿插处理就绪 I/O。
@@ -289,7 +370,7 @@ std::size_t Worker::drainQueue(std::size_t limit) {
 
 //会话构造、索引和 epoll 注册使用同一条异常回收路径。
 void Worker::createSession(ClientConnection client) {
-    if (config_.queueTimeoutMs || client.sampled()) {
+    if (!listener_.valid() && (config_.queueTimeoutMs || client.sampled())) {
         const auto waited = Clock::now() - client.dispatchedAt;
         if (client.sampled()) {
             forwardingCounters_.queueWait.observe(waited);

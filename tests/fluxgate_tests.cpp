@@ -530,6 +530,37 @@ void testSharedSourceAdmission() {
     require(budget.unused(), "admission leaked global permits");
 }
 
+//退避先于线程启动，监听已积压一个连接。定时到期后必须自行恢复，不依赖新的连接唤醒。
+void testDirectWorkerBackoff() {
+    using namespace fluxgate;
+    AppConfig config;
+    config.latencySampleInterval = 1;
+    auto listeners = createWorkerListeners(resolveTcpEndpoint("127.0.0.1", 0), 1, 16, 0);
+    sockaddr_in address{};
+    socklen_t length = sizeof(address);
+    require(::getsockname(listeners[0].get(), reinterpret_cast<sockaddr*>(&address), &length) == 0,
+            "could not inspect worker listener");
+    BackendPool pool({{"test", "127.0.0.1", 19001, 1U}});
+    pool.routing()->backends[0].backend->setHealthy(false);
+    Metrics metrics(1, 1);
+    ConnectionBudget budget(1), dialing(1);
+    BufferBudget buffers(0);
+    AdmissionBackoff backoff;
+    ClientAcceptor acceptor(config, metrics, budget, backoff, true);
+    Worker worker(0, config, pool, metrics, backoff, dialing, buffers, std::move(listeners[0]), &acceptor);
+    UniqueFd peer(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    require(::connect(peer.get(), reinterpret_cast<sockaddr*>(&address), length) == 0, "direct connect failed");
+    backoff.pause();
+    worker.start();
+    pollfd ready{peer.get(), POLLIN, 0};
+    require(::poll(&ready, 1, 2000) == 1 && !backoff.active(), "worker ignored or failed to leave backoff");
+    worker.drainUntil(std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    worker.join();
+    const auto& counters = metrics.forwardingCounters(0);
+    require(budget.unused() && counters.admitted == 1 && counters.queueWait.snapshot().cumulative.back() == 0 &&
+                counters.backendSelect.snapshot().cumulative.back() == 1, "direct admission accounting failed");
+}
+
 void testWorkerAdmissionOwnership(bool adaptive) {
     fluxgate::UniqueFd listener(fluxgate::createListenSocket("127.0.0.1", 0, 16));
     sockaddr_in address{};
@@ -1187,6 +1218,7 @@ int main() {
         testDispatchNotifications();
         testWorkerListeners();
         testSharedSourceAdmission();
+        testDirectWorkerBackoff();
         testWorkerAdmissionOwnership(false);
         testWorkerAdmissionOwnership(true);
         testTcpSocketFlags();

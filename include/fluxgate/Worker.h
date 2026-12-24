@@ -23,16 +23,19 @@
 
 namespace fluxgate {
 
+class ClientAcceptor;
+
 /**
  * @brief 一个独立的 Worker Reactor。
  *
  * 每个 Worker 拥有一个线程、一个 epoll、一个 eventfd 和自己的全部 ProxySession。
- * 主线程通过 SPSC 队列投递新连接，批次结束后写 eventfd 唤醒 Worker。会话状态由所属 Worker 独占。
+ * 单监听模式由主线程通过SPSC投递，多监听模式由Worker直接接收。会话始终由所属Worker独占。
  */
 class Worker : private NonCopyable {
 public:
     Worker(std::size_t index, const AppConfig& config, BackendPool& backendPool, Metrics& metrics,
-           AdmissionBackoff& backoff, ConnectionBudget& connectingBudget, BufferBudget& bufferBudget);
+           AdmissionBackoff& backoff, ConnectionBudget& connectingBudget, BufferBudget& bufferBudget,
+           UniqueFd listener = {}, ClientAcceptor* acceptor = nullptr);
     ~Worker();
 
     void start(); //启动事件循环线程。
@@ -70,6 +73,8 @@ private:
     void run(); //epoll事件循环和退出清理流程。
     Clock::time_point drainDeadline() const;
     bool drainExpired() const;
+    bool updateListener(Clock::time_point& waitUntil);
+    std::size_t acceptClients(std::size_t limit, LatencySampler& samples);
     std::size_t drainQueue(std::size_t limit); //返回本轮实际接管数，用满限额时立即处理下一轮。
     void createSession(ClientConnection client); //选择后端、发起连接并注册两个Socket。
     UpstreamAttempt openUpstream(Backend& backend, Clock::time_point deadline);
@@ -96,6 +101,9 @@ private:
     WarningBatch connectWarnings_;
     UniqueFd epollFd_;                   //本 Worker 独占的 epoll 实例。
     UniqueFd wakeFd_;                    //主线程通知新连接或停止事件的 eventfd。
+    UniqueFd listener_;                   //只在直接接管模式有效。线程结束前不释放或替换fd。
+    ClientAcceptor* acceptor_;            //由主线程持有，生命周期覆盖整个Worker组。
+    std::uint32_t listenerInterest_;      //仅本Worker修改，资源退避时临时移除。
     std::atomic<bool> running_;
     std::atomic<bool> draining_;
     Clock::time_point drainDeadline_;   //仅由主线程写一次，随后发布 draining_。
