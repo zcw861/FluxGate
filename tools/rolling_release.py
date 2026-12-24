@@ -14,8 +14,9 @@ import sys
 from threading import Event, Thread
 import time
 
-from acceptance import (LOOPBACK, ROOT, final_gateway_metrics, gateway_config, gateway_metrics,
-                        http_get, managed_process, reserve_ports, wait_tcp, wait_until)
+from acceptance import (LOOPBACK, ROOT, add_gateway_arguments, check_gateway, final_gateway_metrics,
+                        gateway_config, gateway_metrics, gateway_options, http_get, managed_process,
+                        reserve_ports, wait_tcp, wait_until)
 
 
 def verify_payload(path):
@@ -27,33 +28,40 @@ def verify_payload(path):
 
 
 class Instance:
-    def __init__(self, name, data_port, admin, backend, output, resources, cpu):
+    def __init__(self, name, data_port, admin, backend, args, resources):
         self.name, self.data_port, self.admin = name, data_port, admin
-        self.output = output / name
+        self.output = args.output / name
         self.output.mkdir()
-        self.config = self.output / "fluxgate.conf"
-        self.config.write_text(gateway_config(data_port, admin, [backend], workers=2), encoding="utf-8")
-        self.resources, self.cpu = resources, cpu
+        self.backend = backend
+        self.settings = {args.previous: args.previous_settings, args.candidate: args.current_settings}
+        self.resources, self.cpu = resources, args.gateway_cpus
+        self.starts = []
         self.serial = 0
 
     def start(self, release):
         self.revision = verify_payload(release)
+        # 每次切换前用目标版本检查对应配置。回滚时恢复旧版参数，并保留前一轮证据。
+        self.serial += 1
+        config = self.output / f"run-{self.serial}.conf"
+        options = self.settings[release]
+        config.write_text(gateway_config(self.data_port, self.admin, [self.backend], **options), encoding="utf-8")
+        effective = check_gateway(release / "bin/fluxgate", config, self.output / f"check-{self.serial}.log")
         candidate = self.output / "current.next"
         candidate.symlink_to(release, target_is_directory=True)
         current = self.output / "current"
         candidate.replace(current)
         binary = current / "bin/fluxgate"
-        self.serial += 1
         self.log = self.output / f"run-{self.serial}.log"
-        with (self.output / f"check-{self.serial}.log").open("wb") as log:
-            subprocess.run([binary, "--check", "-c", self.config], check=True, stdout=log, stderr=subprocess.STDOUT)
         self.process = self.resources.enter_context(managed_process([
-            "taskset", "-c", self.cpu, binary, "-c", self.config,
+            "taskset", "-c", self.cpu, binary, "-c", config,
         ], self.log))
         wait_tcp(self.process, self.admin)
         wait_until(lambda: http_get(self.admin, "/readyz")[0] == 200, f"gateway {self.name} was not ready")
         if Path(f"/proc/{self.process.pid}/exe").resolve(strict=True) != (release / "bin/fluxgate"):
             raise AssertionError(f"gateway {self.name} started the wrong executable")
+
+        self.starts.append({"revision": self.revision, "config": config.name, "requested": options,
+                            "effective_gateway": effective})
 
     def drain_and_stop(self):
         wait_until(lambda: gateway_metrics(self.admin)["fluxgate_connections_in_use"] == 0,
@@ -100,14 +108,18 @@ class LiveClient:
             self.connection.close()
         else:
             raise AssertionError(f"could not attach a persistent client to {target}")
+        # 探针必须沿用首次建好的连接，禁止HTTP客户端悄悄重连掩盖中断。
+        self.connection.auto_open = False
         self.frames, self.failure = 1, None
+        self.label = label
         self.stop = Event()
 
         def relay():
             while not self.stop.wait(0.008):
                 try:
-                    if reply(self.connection, f"/live/{label}/{self.frames}") != target:
-                        raise AssertionError("established connection changed backend")
+                    if (reply(self.connection, f"/live/{label}/{self.frames}") != target
+                            or self.connection.sock is None):
+                        raise AssertionError("established connection closed or changed backend")
                     self.frames += 1
                 except (OSError, HTTPException, ValueError, AssertionError) as error:
                     self.failure = repr(error)
@@ -187,16 +199,19 @@ def run(args):
                 "--port", str(port), "--name", name,
             ], args.output / f"backend-{name}.log"))
             wait_tcp(backend, port)
-        a = Instance("a", ports[2], ports[4], ports[0], args.output, resources, args.gateway_cpus)
-        b = Instance("b", ports[3], ports[5], ports[1], args.output, resources, args.gateway_cpus)
+        a = Instance("a", ports[2], ports[4], ports[0], args, resources)
+        b = Instance("b", ports[3], ports[5], ports[1], args, resources)
         a.start(args.previous)
         b.start(args.previous)
         both = (a, b)
         ingress = Ingress(args, ports[6], both, resources)
         ingress.working({"a", "b"})
 
+        probes = []
+
         def hold(target, label):
             probe = LiveClient(ingress.port, target, label)
+            probes.append(probe)
             resources.callback(probe.close)
             return probe
 
@@ -229,6 +244,7 @@ def run(args):
             minimum = retiring.surviving() + 8
             wait_until(lambda: retiring.surviving() >= minimum, "established traffic did not continue during drain")
             retiring.close()
+            retiring.surviving()
             instance.drain_and_stop()
             instance.start(release)
             ingress.reload(both)
@@ -260,6 +276,7 @@ def run(args):
         transitions.append({"operation": "instance_loss", "first_success_ms": (recovered["completed"] - fault_started) * 1000,
                             "affected_session_error": killed.failure, "surviving_frames": b_new.surviving()})
         b_new.close()
+        b_new.surviving()
         fault_ended = time.monotonic()
         stop_traffic()
 
@@ -272,7 +289,10 @@ def run(args):
     latency = sorted((row["completed"] - row["started"]) * 1000 for row in attempts if row["error"] is None)
     result = {"transitions": transitions, "new_attempts": len(attempts), "planned_failures": planned_failures,
               "fault_window_failures": fault_failures, "new_request_p99_ms": latency[math.ceil(len(latency) * .99) - 1],
-              "affected_established_sessions": 1, "other_established_interruptions": 0}
+              "starts": {instance.name: instance.starts for instance in both},
+              "probes": {probe.label: {"frames": probe.frames, "error": probe.failure} for probe in probes},
+              "affected_established_sessions": int(killed.failure is not None),
+              "other_established_interruptions": sum(probe.failure is not None for probe in probes if probe is not killed)}
     (args.output / "summary.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result), flush=True)
     if planned_failures:
@@ -287,7 +307,10 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--gateway-cpus", default="6-7")
     parser.add_argument("--backend-cpus", default="8-9")
+    add_gateway_arguments(parser, compare=True)
     args = parser.parse_args()
+    args.current_settings = gateway_options(parser, args)
+    args.previous_settings = gateway_options(parser, args, previous=True)
     for field in ("previous", "candidate", "stream_module"):
         setattr(args, field, getattr(args, field).resolve(strict=True))
     if args.previous == args.candidate:
