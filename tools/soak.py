@@ -16,9 +16,11 @@ import signal
 import sys
 import time
 
-from acceptance import (LOOPBACK, ROOT, final_gateway_metrics, gateway_config, gateway_metrics,
-                        http_exchange, managed_process, reserve_ports, wait_tcp)
+from acceptance import (LOOPBACK, ROOT, add_gateway_arguments, check_gateway, final_gateway_metrics,
+                        gateway_config, gateway_metrics, gateway_options, http_exchange,
+                        managed_process, reserve_ports, wait_tcp)
 from baseline import process_sample
+from soak_resources import inspect_resources
 
 
 def log_event(output, event, **fields):
@@ -46,18 +48,22 @@ async def exchange(reader, writer, path, histogram, *, keepalive=True, started=N
     histogram[math.ceil((time.monotonic() - started) * 1000)] += 1
 
 
-async def open_sessions(port, count, clients):
-    limit = asyncio.Semaphore(128)
+async def open_sessions(port, count, clients, client_addresses):
+    # 同一事件循环在两次await之间独占迭代器。限制创建的协程数，避免所有会话一起排队。
+    indices = iter(range(count))
 
-    async def connect(index):
-        async with limit, asyncio.timeout(8):
-            reader, writer = await asyncio.open_connection(LOOPBACK, port)
-            clients.append((index, reader, writer))
-            await http_exchange(reader, writer, f"/warmup/{index}")
+    async def connect():
+        for index in indices:
+            async with asyncio.timeout(8):
+                # 单地址沿用内核自动选端口，多地址轮换使用各自的回环源地址。
+                source = (f"127.0.0.{index % client_addresses + 1}", 0) if client_addresses > 1 else None
+                reader, writer = await asyncio.open_connection(LOOPBACK, port, local_addr=source)
+                clients.append((index, reader, writer))
+                await http_exchange(reader, writer, f"/warmup/{index}")
 
     async with asyncio.TaskGroup() as tasks:
-        for index in range(count):
-            tasks.create_task(connect(index))
+        for _ in range(min(128, count)):
+            tasks.create_task(connect())
 
 
 async def heartbeat(index, reader, writer, *, started, deadline, period, count, histogram):
@@ -135,9 +141,11 @@ async def verify_reclaim(process, admin, baseline_fds):
 async def run(args, output):
     current = asyncio.current_task()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, current.cancel)
-    port, admin, *backend_ports = reserve_ports(4)
+    port, admin, *backend_ports = reserve_ports(2 + args.backend_count)
     config = args.output / "fluxgate.conf"
-    config.write_text(gateway_config(port, admin, backend_ports, limit=max(4096, args.connections + 2000)), encoding="utf-8")
+    config.write_text(gateway_config(port, admin, backend_ports, **args.gateway), encoding="utf-8")
+    effective = check_gateway(args.binary, config, args.output / "check.log")
+    log_event(output, "checked", effective_gateway=effective)
     gateway_log = args.output / "gateway.log"
     with ExitStack() as resources:
         backends = []
@@ -156,7 +164,7 @@ async def run(args, output):
         clients = []
         live, short = Counter(), Counter()
         try:
-            await open_sessions(port, args.connections, clients)
+            await open_sessions(port, args.connections, clients, args.client_addresses)
             started = time.monotonic()
             deadline = started + args.duration
             log_event(output, "steady_started", revision=args.revision,
@@ -183,6 +191,7 @@ async def run(args, output):
     )):
         raise AssertionError(f"gateway did not reclaim its sessions: {final}")
     result = {"revision": args.revision, "duration_seconds": round(elapsed, 3), "connections": args.connections,
+              "effective_gateway": effective, "gateway": args.gateway, "preflight": args.preflight,
               "long": summarize(live), "short": summarize(short), "initial_gateway_fds": baseline_fds,
               "final_gateway_fds": final_fds, "gateway_exit_code": gateway.returncode, "final_metrics": final}
     (args.output / "summary.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
@@ -191,9 +200,13 @@ async def run(args, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", required=True, type=Path)
-    parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--revision", required=True)
+    parser.add_argument("--binary", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--revision")
+    parser.add_argument("--preflight-only", action="store_true", help="show resource estimates without starting any process")
+    parser.add_argument("--client-addresses", type=int, default=1, help="number of loopback source addresses")
+    parser.add_argument("--backend-count", type=int, default=2)
+    add_gateway_arguments(parser, default_limit=None)
     parser.add_argument("--connections", type=int, default=10000)
     parser.add_argument("--duration", type=int, default=86400)
     parser.add_argument("--heartbeat-interval", type=int, default=10)
@@ -202,16 +215,39 @@ def main():
     parser.add_argument("--gateway-cpus", default="0-3")
     parser.add_argument("--backend-cpus", default="4-5")
     args = parser.parse_args()
-    if not 1 <= args.connections <= 20000 or args.duration < 1 or args.sample_interval < 1:
-        parser.error("use 1–20000 connections and positive duration/sample interval")
+    if not 1 <= args.connections <= 100000 or args.duration < 1 or args.sample_interval < 1:
+        parser.error("use 1–100000 connections and positive duration/sample interval")
+    if not 1 <= args.client_addresses <= 16 or not 2 <= args.backend_count <= 16:
+        parser.error("use 1–16 client addresses and 2–16 backend endpoints")
     if not 1 <= args.heartbeat_interval <= 20 or args.short_per_second < 0:
         parser.error("use a heartbeat interval of 1–20 seconds and a nonnegative short-connection rate")
+    if not args.preflight_only and not (args.binary and args.output and args.revision):
+        parser.error("normal runs require --binary, --revision and --output")
+    if args.max_connections is None:
+        args.max_connections = max(4096, args.connections + 2000)
+    args.gateway = gateway_options(parser, args)
+    options = args.gateway["options"]
+    initial = options.get("buffer_initial_size", 0)
+    if initial and not 4096 <= initial <= 65536:
+        parser.error("buffer_initial_size must be 0 or 4096–65536")
+    plan = inspect_resources(args.connections, client_pairs=args.client_addresses, backend_count=args.backend_count,
+                             short_per_second=args.short_per_second, buffer_initial_size=initial,
+                             buffer_budget_bytes=options.get("buffer_budget_bytes", 0))
+    if args.max_connections < plan["peak_sessions"]:
+        plan["errors"].append(f"max-connections below required peak {plan['peak_sessions']}")
+        plan["ok"] = False
+    args.preflight = plan
+    if args.output:
+        args.output = args.output.resolve()
+        args.output.mkdir(parents=True)
+        (args.output / "preflight.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+    if args.preflight_only or not plan["ok"]:
+        print(json.dumps(plan, indent=2), flush=True)
+        return 0 if plan["ok"] else 2
     args.binary = args.binary.resolve(strict=True)
-    args.output = args.output.resolve()
-    args.output.mkdir(parents=True)
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    needed = 2 * args.connections + 4096
-    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, needed), hard))
+    # 只调整当前测试进程及其子进程的软上限。预检失败和只读模式都不写入。
+    if 0 <= plan["fd_soft"] < plan["fd_required"]:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (plan["fd_required"], plan["fd_hard"]))
     with (args.output / "events.jsonl").open("w", encoding="utf-8", buffering=1) as output:
         log_event(output, "starting", revision=args.revision, binary_sha256=hashlib.sha256(args.binary.read_bytes()).hexdigest(),
                   settings={key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
@@ -225,4 +261,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

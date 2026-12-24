@@ -17,6 +17,8 @@ find_package(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
     add_test(NAME fluxgate_capacity_timing
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/capacity_timing.py")
+    add_test(NAME fluxgate_soak_resources
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/check_soak_resources.py")
     add_test(NAME fluxgate_benchmark_config
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/benchmark_config.py"
                 "$<TARGET_FILE:fluxgate>")
