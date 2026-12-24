@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import signal
+import sys
 import socket
 from statistics import median
 import subprocess
@@ -78,6 +79,7 @@ def backend_config(path, port, body_root):
     sendfile on;
     server {{
         listen {LOOPBACK}:{port} backlog=4096;
+        location = /warm {{ access_log off; return 200 '{'x' * 39}'; }}
         location = /small {{ return 200 '{'x' * 39}'; }}
         location = /large {{ root {json.dumps(str(body_root))}; }}
     }}
@@ -152,8 +154,8 @@ def read_ab_run(out, index, expected, clock_shift_ms):
     return elapsed, failures, samples
 
 
-def ab_profile(out, ports, profile, concurrency, load_cpus):
-    path = "/large" if profile == "large" else "/small"
+def ab_profile(out, ports, profile, concurrency, load_cpus, *, warmup=False):
+    path = "/warm" if warmup else ("/large" if profile == "large" else "/small")
     counts = {"keepalive": (20000, 20000), "short": (6000, 6000),
               "large": (1000, 1000), "mixed": (20000, 2400)}[profile]
     children, launched = [], []
@@ -268,6 +270,13 @@ def run_case(args, profile, concurrency, variant, out, body_root):
             for i in range(256):
                 resources.enter_context(socket.create_connection((LOOPBACK, ports[i % len(ports)]), timeout=3))
 
+        if args.warmup:
+            # 相同进程先承受一轮完整短连接。单独路径关闭访问日志，预热流量不计入正式带宽。
+            warm = out / "warmup"
+            warm.mkdir()
+            if ab_profile(warm, ports, profile, concurrency, args.load_cpus, warmup=True)[1]:
+                raise RuntimeError(f"warmup failed, see {warm}")
+
         with observe(proxy, backends) as samples:
             if profile == "slow":
                 attempts, failures, latencies, duration = asyncio.run(slow_profile(out, ports, concurrency))
@@ -303,7 +312,7 @@ def run_case(args, profile, concurrency, variant, out, body_root):
     return metrics
 
 
-def summarize(rows):
+def summarize(rows, *, warmup=False):
     grouped = {}
     for row in rows:
         key = (row["profile"], row["concurrency"], row["variant"])
@@ -328,7 +337,14 @@ def summarize(rows):
             eligible = [item for item in results if item["profile"] == profile and item["variant"] == variant and item["qualifies"]]
             if eligible:
                 boundaries.append(max(eligible, key=lambda item: item["successful_rps"]))
-    return {"results": results, "highest_measured_qualifying_loads": boundaries}
+    summary = {"results": results, "highest_measured_qualifying_loads": boundaries,
+               "mode": "warm" if warmup else "cold", "qualified": all(r["qualifies"] for r in results)}
+    # 256并发冷启动有单独的优化目标，不能用中位数掩盖个别轮次变慢，也不替代容量标准。
+    summary["cold_start_goal_met"] = {
+        r["variant"]: r["qualifies"] and r["worst_p99_ms"] <= 30 for r in results
+        if not warmup and r["profile"] == "short" and r["concurrency"] == 256}
+    summary["comparisons"] = compare_versions(summary)
+    return summary
 
 
 def clock_checked_case(args, profile, concurrency, variant, out, body_root, invalid):
@@ -349,11 +365,80 @@ def clock_checked_case(args, profile, concurrency, variant, out, body_root, inva
     raise RuntimeError(f"wall time changed in three consecutive attempts for {out.name}")
 
 
+def compare_versions(summary):
+    """相同负载下比较中位数。吞吐越高越好，延迟差为正表示变慢。"""
+    indexed = {(r["profile"], r["concurrency"], r["variant"]): r for r in summary["results"]}
+    pairs = []
+    for (profile, concurrency, variant), current in indexed.items():
+        old = indexed.get((profile, concurrency, "previous"))
+        if variant != "current" or old is None:
+            continue
+        old_rate = old["successful_rps"]
+        delta = 100 * (current["successful_rps"] / old_rate - 1) if old_rate else None
+        latency = None
+        if "p99_ms" in old and "p99_ms" in current:
+            latency = current["p99_ms"] - old["p99_ms"]
+        pairs.append({"profile": profile, "concurrency": concurrency, "throughput_change_pct": delta,
+                      "p99_change_ms": latency, "lost_qualification": old["qualifies"] and not current["qualifies"]})
+    return pairs
+
+
+def write_report(path, rows, summary):
+    lines = ["# 容量对照", "", "每轮按同一路径合并两路发压的请求，P99表示覆盖99%请求的耗时。"
+             "汇总取各轮中位数，任一轮失败率高于0.1%或延迟超线即标为未达标。", "",
+             "| 负载 | 并发 | 路径 | 轮数 | 成功请求/秒 | P99(ms) | 最差P99(ms) | 失败 | 达标 |",
+             "|---|---:|---|---:|---:|---:|---:|---:|---|"]
+    for r in summary["results"]:
+        lines.append(f"| {r['profile']} | {r['concurrency']} | {r['variant']} | {r['runs']} | "
+                     f"{r['successful_rps']:.1f} | {r.get('p99_ms', '—')} | {r['worst_p99_ms']} | "
+                     f"{r['failures']} | {'是' if r['qualifies'] else '否'} |")
+    lines.insert(2, "同进程预热后测量。" if summary["mode"] == "warm" else "每个组合重新启动，未执行预热。")
+    if summary["cold_start_goal_met"]:
+        lines += ["", "## 256并发短连接冷启动逐轮P99不超过30ms且容量达标", ""]
+        for name, met in summary["cold_start_goal_met"].items():
+            lines.append(f"- {name} {'达到' if met else '未达到'}")
+    if summary["comparisons"]:
+        lines += ["", "## 当前版相对对照版", "", "吞吐变化为负表示下降，延迟差为正表示变慢。", "",
+                  "| 负载 | 并发 | 吞吐变化 | P99差(ms) | 从达标变为未达标 |", "|---|---:|---:|---:|---|"]
+        for pair in summary["comparisons"]:
+            delta = pair["throughput_change_pct"]
+            value = f"{delta:+.2f}%" if delta is not None else "—"
+            lines.append(f"| {pair['profile']} | {pair['concurrency']} | {value} | {pair['p99_change_ms']} | "
+                         f"{'是' if pair['lost_qualification'] else '否'} |")
+    lines += ["", "## 每轮数据", "", "监听列为网关实际报告的值，1为多监听，0为单监听，未报告时留空。", "",
+              "| 轮次 | 原始目录 | 线程 | 监听 | 成功请求/秒 | P99(ms) | 失败 |", "|---:|---|---:|---:|---:|---:|---:|"]
+    for r in rows:
+        config = r.get("effective_gateway", {})
+        worker, mode = config.get("workers"), config.get("reuse_port")
+        lines.append(f"| {r['round']} | [{r['directory']}]({r['directory']}/) | {worker or ''} | "
+                     f"{mode if mode is not None else ''} | {r['successful_rps']:.1f} | {r['p99_ms']} | {r['failures']} |")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def binary_info(path, build):
+    record = {"file": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    revision = path.parent.parent / "REVISION"
+    if path.parent.name == "bin" and revision.is_file():
+        record["revision"] = revision.read_text(encoding="utf-8").strip()
+    commands = (build or path.parent) / "compile_commands.json"
+    if commands.is_file():
+        # 只取程序入口的编译命令，不拷贝可能含环境变量的整份CMake缓存。
+        entries = json.loads(commands.read_text(encoding="utf-8"))
+        record["compile"] = next((item for item in entries if Path(item["file"]).name == "main.cpp"), None)
+    return record
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--previous", type=Path, required=True)
-    parser.add_argument("--current", type=Path, required=True)
-    parser.add_argument("--stream-module", type=Path, required=True)
+    parser.add_argument("--previous", type=Path)
+    parser.add_argument("--current", type=Path)
+    parser.add_argument("--previous-build", type=Path)
+    parser.add_argument("--current-build", type=Path)
+    parser.add_argument("--stream-module", type=Path)
+    parser.add_argument("--profiles", nargs="+", choices=PROFILES, default=list(PROFILES))
+    parser.add_argument("--variants", nargs="+", choices=VARIANTS, default=list(VARIANTS))
+    parser.add_argument("--require-qualified", action="store_true", help="exit 1 after saving any failed capacity check")
+    parser.add_argument("--warmup", action="store_true", help="run one excluded round before each short test")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rounds", type=int, default=3)
     add_gateway_arguments(parser, compare=True)
@@ -366,22 +451,39 @@ def main():
     args.previous_settings = gateway_options(parser, args, previous=True)
     if args.rounds < 1:
         parser.error("rounds must be positive")
+    if len(set(args.profiles)) != len(args.profiles) or len(set(args.variants)) != len(args.variants):
+        parser.error("duplicate profiles or variants")
+    if args.warmup and args.profiles != ["short"]:
+        parser.error("--warmup requires --profiles short")
+    if args.include_deferred and ("current" not in args.variants or "short" not in args.profiles):
+        parser.error("--include-deferred requires current and short")
     cpus = args.gateway_cpus + args.backend_cpus + args.load_cpus
     if len(set(cpus)) != len(cpus) or not set(cpus) <= os.sched_getaffinity(0):
         parser.error("assign distinct available Linux CPUs to the gateway, backends and load generators")
     os.sched_setaffinity(0, args.load_cpus)
-    for name in ("previous", "current", "stream_module"):
-        setattr(args, name, getattr(args, name).resolve(strict=True))
+    metadata = {}
+    for variant in args.variants:
+        if variant == "direct":
+            continue
+        name = "stream_module" if variant == "stream" else variant
+        path = getattr(args, name)
+        build = getattr(args, name + "_build", None)
+        if not path or not path.is_file():
+            parser.error(f"{variant} requires --{name.replace('_', '-')} FILE")
+        if build and not (build / "compile_commands.json").is_file():
+            parser.error(f"missing compile_commands.json in {build}")
+        path = path.resolve()
+        setattr(args, name, path)
+        metadata[name] = binary_info(path, build)
     args.output = args.output.resolve()
     args.output.mkdir(parents=True)
     body_root = args.output / "fixtures"
     body_root.mkdir()
     (body_root / "large").write_bytes(b"x" * (256 * 1024))
-    metadata = {name: {"file": str(getattr(args, name)), "sha256": hashlib.sha256(getattr(args, name).read_bytes()).hexdigest()}
-                for name in ("previous", "current", "stream_module")}
     (args.output / "environment.json").write_text(json.dumps({"binaries": metadata, "rounds": args.rounds,
         "gateway": {"previous": args.previous_settings, "current": args.current_settings},
-        "nginx_stream_workers": args.workers,
+        "nginx_stream_workers": args.workers, "kernel": os.uname().release, "argv": sys.argv,
+        "profiles": args.profiles, "variants": args.variants, "warmup": args.warmup,
         "gateway_cpus": args.gateway_cpus, "backend_cpus": args.backend_cpus, "load_cpus": args.load_cpus,
         "include_deferred": args.include_deferred, "nginx": subprocess.getoutput("nginx -v")}, indent=2) + "\n",
         encoding="utf-8")
@@ -389,8 +491,9 @@ def main():
     with ((args.output / "runs.jsonl").open("w", encoding="utf-8", buffering=1) as raw,
           (args.output / "clock-adjustments.jsonl").open("w", encoding="utf-8", buffering=1) as invalid):
         for round_id in range(1, args.rounds + 1):
-            for profile, (concurrencies, _) in PROFILES.items():
-                variants = VARIANTS
+            for profile in args.profiles:
+                concurrencies, _ = PROFILES[profile]
+                variants = tuple(args.variants)
                 if args.include_deferred and profile == "short":
                     variants += ("deferred",)
                 for i, concurrency in enumerate(concurrencies):
@@ -403,8 +506,11 @@ def main():
                         raw.write(json.dumps(result) + "\n")
                         print(f"{round_id} {profile} {concurrency} {variant} "
                               f"{result['successful_rps']:.0f} req/s P99={result['p99_ms']}ms failures={result['failures']}", flush=True)
-    summary = summarize(rows)
+    summary = summarize(rows, warmup=args.warmup)
     (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    write_report(args.output / "REPORT.md", rows, summary)
+    if args.require_qualified and not summary["qualified"]:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

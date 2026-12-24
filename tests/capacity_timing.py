@@ -49,6 +49,52 @@ class CapacityTiming(unittest.TestCase):
                 with self.subTest(counts=counts), self.assertRaises(ValueError):
                     read(*counts)
 
+    def test_report_keeps_worst_round_and_separates_goals(self):
+        def row(variant, rps, latency):
+            return dict(profile="short", concurrency=256, variant=variant, successful_rps=rps,
+                        p99_ms=latency, failure_ratio=0, failures=0, upstream_request_mib_s=1,
+                        upstream_response_mib_s=1, proxy_cpu_seconds=1, proxy_cpu_us_per_success=1,
+                        proxy_peak_rss_kib=1, proxy_peak_fds=1, backends_cpu_seconds=1,
+                        directory=variant, round=1)
+
+        rows = [row("previous", 100, 30), row("current", 110, 20), row("current", 110, 31)]
+        result = capacity.summarize(rows)
+        self.assertTrue(result["qualified"])
+        self.assertEqual(result["cold_start_goal_met"], {"previous": True, "current": False})
+        self.assertAlmostEqual(result["comparisons"][0]["throughput_change_pct"], 10)
+        self.assertEqual(result["comparisons"][0]["p99_change_ms"], -4.5)
+        self.assertFalse(capacity.summarize(rows, warmup=True)["cold_start_goal_met"])
+        rows.append(row("current", 110, 81))
+        failed = capacity.summarize(rows)
+        self.assertFalse(failed["qualified"])
+        self.assertTrue(failed["comparisons"][0]["lost_qualification"])
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "REPORT.md"
+            capacity.write_report(report, rows, failed)
+            self.assertIn("+10.00%", report.read_text(encoding="utf-8"))
+
+    def test_failure_exit_preserves_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "report"
+            argv = ["capacity.py", "--variants", "direct", "--profiles", "short",
+                    "--rounds", "1", "--output", str(out), "--require-qualified"]
+            row = dict(profile="short", concurrency=256, variant="direct", directory="slow",
+                       successful_rps=10, p99_ms=81, failure_ratio=0, failures=0,
+                       proxy_cpu_seconds=0, proxy_cpu_us_per_success=0, proxy_peak_rss_kib=0,
+                       proxy_peak_fds=0, backends_cpu_seconds=0, upstream_request_mib_s=1,
+                       upstream_response_mib_s=1)
+            with (patch.object(sys, "argv", argv), patch.object(capacity.os, "uname", create=True) as uname,
+                  patch.object(capacity.os, "sched_getaffinity", return_value=set(range(12)), create=True),
+                  patch.object(capacity.os, "sched_setaffinity", create=True),
+                  patch.object(capacity.subprocess, "getoutput", return_value="test"),
+                  patch.object(capacity, "clock_checked_case", side_effect=lambda *args: row.copy())):
+                uname.return_value.release = "test"
+                with self.assertRaises(SystemExit) as exit_code:
+                    capacity.main()
+            self.assertEqual(exit_code.exception.code, 1)
+            self.assertFalse(json.loads((out / "summary.json").read_text())["qualified"])
+            self.assertIn("81", (out / "REPORT.md").read_text(encoding="utf-8"))
+
     def test_retry_keeps_bad_run(self):
         invalid = StringIO()
         with self.assertRaises(capacity.ClockAdjustment) as caught:
