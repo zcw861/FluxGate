@@ -20,6 +20,7 @@ from acceptance import (LOOPBACK, ROOT, add_gateway_arguments, check_gateway, fi
                         gateway_config, gateway_metrics, gateway_options, http_exchange,
                         managed_process, reserve_ports, wait_tcp)
 from baseline import process_sample
+from merge_soak import summarize
 from soak_resources import inspect_resources
 from soak_pacing import paced_requests
 
@@ -28,17 +29,6 @@ def log_event(output, event, **fields):
     line = json.dumps({"time": datetime.now().astimezone().isoformat(), "event": event, **fields})
     output.write(line + "\n")
     print(line, flush=True)
-
-
-def summarize(histogram):
-    count = sum(histogram.values())
-    if not count:
-        return {"requests": 0, "p99_ms_upper_bound": None}
-    rank = math.ceil(count * 0.99)
-    for milliseconds, observations in sorted(histogram.items()):
-        rank -= observations
-        if rank <= 0:
-            return {"requests": count, "p99_ms_upper_bound": milliseconds}
 
 
 async def exchange(reader, writer, path, histogram, *, keepalive=True, started=None):
@@ -54,7 +44,7 @@ def client_source(index, addresses):
     return (f"127.0.0.{index % addresses + 1}", 0) if addresses > 1 else None
 
 
-async def open_sessions(port, count, clients, client_addresses):
+async def open_sessions(port, count, clients, client_addresses, *, host=LOOPBACK):
     # 同一事件循环在两次await之间独占迭代器。限制创建的协程数，避免所有会话一起排队。
     indices = iter(range(count))
 
@@ -62,7 +52,7 @@ async def open_sessions(port, count, clients, client_addresses):
         for index in indices:
             async with asyncio.timeout(8):
                 source = client_source(index, client_addresses)
-                reader, writer = await asyncio.open_connection(LOOPBACK, port, local_addr=source)
+                reader, writer = await asyncio.open_connection(host, port, local_addr=source)
                 clients.append((index, reader, writer))
                 await http_exchange(reader, writer, f"/warmup/{index}")
 
@@ -106,13 +96,13 @@ async def heartbeats(clients, *, started, deadline, period, histogram):
         tasks.create_task(send())
 
 
-async def churn(port, *, started, duration, rate, burst, histogram, client_addresses=1, count=0):
+async def churn(port, *, started, duration, rate, burst, histogram, client_addresses=1, count=0, host=LOOPBACK):
     async def request(sequence):
         began = time.monotonic()
         async with asyncio.timeout(5):
             # 短连接续用长连接分配后的地址，避免一个来源承担全部突发。
             source = client_source(count + sequence % burst, client_addresses)
-            reader, writer = await asyncio.open_connection(LOOPBACK, port, local_addr=source)
+            reader, writer = await asyncio.open_connection(host, port, local_addr=source)
             try:
                 await exchange(reader, writer, f"/short/{sequence}", histogram, keepalive=False, started=began)
             finally:
