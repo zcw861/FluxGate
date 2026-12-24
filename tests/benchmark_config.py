@@ -7,12 +7,25 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from acceptance import add_gateway_arguments, check_gateway, gateway_config, gateway_options
+from rolling_release import reply
 
 
 class BenchmarkConfig(unittest.TestCase):
+    def test_probe_rejects_incomplete_json(self):
+        connection = Mock()
+        response = connection.getresponse.return_value
+        response.status = 200
+        for payload in (b"null", b"{}", b"[]", b'{"path":"/x"}', b'{"path":"/x","backend":42}'):
+            response.read.return_value = payload
+            with self.subTest(payload=payload), self.assertRaises(AssertionError):
+                reply(connection, "/x")
+        response.read.return_value = b'{"path":"/x","backend":"a"}'
+        self.assertEqual(reply(connection, "/x"), "a")
+
     def settings(self, *arguments, previous=False):
         parser = argparse.ArgumentParser()
         add_gateway_arguments(parser, compare=True)

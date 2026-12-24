@@ -81,7 +81,9 @@ def reply(connection, path, close=False):
     if response.status != 200:
         raise AssertionError(f"unexpected status {response.status}: {path}")
     body = json.loads(response.read())
-    if body["path"] != path:
+    # 合法JSON也可能是错误响应。统一转成探针能记录的失败，避免后台线程静默退出。
+    if (not isinstance(body, dict) or body.get("path") != path
+            or not isinstance(body.get("backend"), str) or not body["backend"]):
         raise AssertionError(f"wrong response payload: {path}")
     return body["backend"]
 
@@ -103,7 +105,7 @@ class LiveClient:
             except BaseException:
                 self.connection.close()
                 raise
-            if actual == target:
+            if actual == target and self.connection.sock is not None:
                 break
             self.connection.close()
         else:
