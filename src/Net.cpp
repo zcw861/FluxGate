@@ -148,13 +148,23 @@ int createListenSocket(const std::string& host, std::uint16_t port, int backlog,
     return createListenSocket(resolveTcpEndpoint(host, port), backlog, noDelay, deferAcceptSeconds);
 }
 
-int createListenSocket(const ResolvedEndpoint& endpoint, int backlog, bool noDelay, int deferAcceptSeconds) {
+namespace {
+
+UniqueFd openListener(const ResolvedEndpoint& endpoint, int backlog, bool noDelay, int deferAcceptSeconds,
+                      bool reusePort) {
     UniqueFd socketFd(::socket(endpoint.address.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP));
     if (!socketFd.valid()) {
         throw systemError("socket failed");
     }
 
     setReuseAddress(socketFd.get());
+    //同组的第一个Socket也必须在bind前设置。默认监听和管理端口保持独占。
+    if (reusePort) {
+        const int enabled = 1;
+        if (::setsockopt(socketFd.get(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)) < 0) {
+            throw systemError("setsockopt(SO_REUSEPORT) failed");
+        }
+    }
     if (noDelay) {
         //Linux 接入套接字继承监听套接字的 TCP_NODELAY。先设置，再开放监听。
         setTcpNoDelay(socketFd.get());
@@ -170,7 +180,33 @@ int createListenSocket(const ResolvedEndpoint& endpoint, int backlog, bool noDel
     if (::listen(socketFd.get(), backlog) < 0) {
         throw systemError("listen failed");
     }
-    return socketFd.release();
+    return socketFd;
+}
+
+}
+
+int createListenSocket(const ResolvedEndpoint& endpoint, int backlog, bool noDelay, int deferAcceptSeconds) {
+    return openListener(endpoint, backlog, noDelay, deferAcceptSeconds, false).release();
+}
+
+std::vector<UniqueFd> createWorkerListeners(ResolvedEndpoint endpoint, std::size_t count, int backlog,
+                                            int deferAcceptSeconds) {
+    if (count == 0) {
+        throw std::invalid_argument("listener group needs at least one worker");
+    }
+    std::vector<UniqueFd> listeners;
+    listeners.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        //在创建线程前完成整组监听。后续bind或listen抛出时，已有fd随局部容器一同回收。
+        listeners.push_back(openListener(endpoint, backlog, true, deferAcceptSeconds, true));
+        //端口为0时，以首个监听实际获得的端口为准，其余成员绑定同一地址。
+        if (i == 0 && count > 1 &&
+            ::getsockname(listeners.front().get(), reinterpret_cast<sockaddr*>(&endpoint.address),
+                          &endpoint.length) < 0) {
+            throw systemError("getsockname(listener) failed");
+        }
+    }
+    return listeners;
 }
 
 //EINPROGRESS不是错误，表示连接将在后续EPOLLOUT事件中完成。

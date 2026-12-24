@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <string>
 #include <sys/socket.h>
+#include <vector>
+#include "fluxgate/UniqueFd.h"
 
 namespace fluxgate {
 
@@ -34,6 +36,10 @@ int createListenSocket(const std::string& host, std::uint16_t port, int backlog,
                        bool noDelay = false, int deferAcceptSeconds = 0);
 int createListenSocket(const ResolvedEndpoint& endpoint, int backlog,
                        bool noDelay = false, int deferAcceptSeconds = 0);
+
+/** @brief 一次性创建同一地址的独立业务监听，任一失败时释放整组。 */
+std::vector<UniqueFd> createWorkerListeners(ResolvedEndpoint endpoint, std::size_t count, int backlog,
+                                            int deferAcceptSeconds);
 
 /** @brief 使用 getaddrinfo 将主机名和端口解析为 sockaddr。 */
 ResolvedEndpoint resolveTcpEndpoint(const std::string& host, std::uint16_t port);

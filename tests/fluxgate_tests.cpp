@@ -12,6 +12,7 @@
 #include <poll.h>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
 #include <string>
 #include <sys/epoll.h>
 #include <sys/socket.h>
@@ -34,6 +35,22 @@
 
 namespace {
 thread_local bool failNextWrite = false;
+thread_local int failListenAt = 0;
+thread_local int groupFds[2] = {-1, -1};
+}
+
+extern "C" int __real_listen(int fd, int backlog);
+
+//只在测试线程内让第二个listen失败，同时记录已监听和未监听的fd以核对回收。
+extern "C" int __wrap_listen(int fd, int backlog) {
+    if (failListenAt > 0) {
+        groupFds[--failListenAt] = fd;
+        if (failListenAt == 0) {
+            errno = EADDRINUSE;
+            return -1;
+        }
+    }
+    return __real_listen(fd, backlog);
 }
 
 extern "C" ssize_t __real_write(int fd, const void* data, std::size_t size);
@@ -425,6 +442,45 @@ void testQueueTimeout() {
                     "queue timing contaminated latency samples");
         }
     }
+}
+
+void testWorkerListeners() {
+    const auto endpoint = fluxgate::resolveTcpEndpoint("127.0.0.1", 0);
+    failListenAt = 2;
+    bool failed = false;
+    try {
+        fluxgate::createWorkerListeners(endpoint, 3, 16, 0);
+    } catch (const std::system_error& error) {
+        failed = error.code().value() == EADDRINUSE;
+    }
+    require(failed && failListenAt == 0, "partial listen failure was not reported");
+    for (int fd : groupFds) {
+        require(fd >= 0 && ::fcntl(fd, F_GETFD) == -1 && errno == EBADF, "partial listener leaked");
+    }
+
+    const auto listeners = fluxgate::createWorkerListeners(endpoint, 3, 16, 1);
+    require(listeners.size() == 3, "wrong listener count");
+    std::uint16_t port = 0;
+    for (const auto& fd : listeners) {
+        sockaddr_in address{};
+        socklen_t length = sizeof(address);
+        require(::getsockname(fd.get(), reinterpret_cast<sockaddr*>(&address), &length) == 0 &&
+                    address.sin_port && (!port || port == address.sin_port), "listeners bound different ports");
+        port = address.sin_port;
+        const auto enabled = [&](int level, int option) {
+            int value = 0;
+            socklen_t size = sizeof(value);
+            return ::getsockopt(fd.get(), level, option, &value, &size) == 0 && value > 0;
+        };
+        require(enabled(SOL_SOCKET, SO_REUSEPORT) && enabled(SOL_SOCKET, SO_ACCEPTCONN) &&
+                    enabled(IPPROTO_TCP, TCP_NODELAY) && enabled(IPPROTO_TCP, TCP_DEFER_ACCEPT),
+                "worker listener options not applied");
+    }
+    fluxgate::UniqueFd single(fluxgate::createListenSocket(endpoint, 16));
+    int reuse = 1;
+    socklen_t length = sizeof(reuse);
+    require(::getsockopt(single.get(), SOL_SOCKET, SO_REUSEPORT, &reuse, &length) == 0 && !reuse,
+            "ordinary listener unexpectedly joined a reuse group");
 }
 
 void testWorkerAdmissionOwnership(bool adaptive) {
@@ -1082,6 +1138,7 @@ int main() {
         testDispatchHistory();
         testAdmissionBatch();
         testDispatchNotifications();
+        testWorkerListeners();
         testWorkerAdmissionOwnership(false);
         testWorkerAdmissionOwnership(true);
         testTcpSocketFlags();
