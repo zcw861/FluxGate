@@ -14,9 +14,9 @@
 #include "admission/ConnectionBudget.h"
 #include "backend/BackendPool.h"
 #include "base/Logger.h"
-#include "fluxgate/Worker.h"
 #include "metrics/Metrics.h"
 #include "net/Net.h"
+#include "worker/Worker.h"
 
 namespace fluxgate {
 namespace {

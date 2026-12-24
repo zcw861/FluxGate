@@ -16,10 +16,10 @@
 #include "base/UniqueFd.h"
 #include "base/WarningBatch.h"
 #include "config/Config.h"
-#include "fluxgate/ProxySession.h"
-#include "fluxgate/SessionPool.h"
-#include "fluxgate/SpscQueue.h"
 #include "metrics/Metrics.h"
+#include "session/ProxySession.h"
+#include "session/SessionPool.h"
+#include "worker/SpscQueue.h"
 
 namespace fluxgate {
 

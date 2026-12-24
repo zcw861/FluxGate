@@ -32,9 +32,9 @@
 #include "base/UniqueFd.h"
 #include "config/Config.h"
 #include "fluxgate/ManagementServer.h"
-#include "fluxgate/Worker.h"
 #include "metrics/Metrics.h"
 #include "net/Net.h"
+#include "worker/Worker.h"
 
 namespace {
 

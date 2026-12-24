@@ -27,12 +27,12 @@
 #include "backend/BackendPool.h"
 #include "backend/HealthChecker.h"
 #include "config/Config.h"
-#include "fluxgate/AdmissionBatch.h"
-#include "fluxgate/ByteBuffer.h"
-#include "fluxgate/ProxySession.h"
-#include "fluxgate/SpscQueue.h"
-#include "fluxgate/Worker.h"
 #include "net/Net.h"
+#include "session/ByteBuffer.h"
+#include "session/ProxySession.h"
+#include "worker/AdmissionBatch.h"
+#include "worker/SpscQueue.h"
+#include "worker/Worker.h"
 
 namespace {
 thread_local bool failNextWrite = false;

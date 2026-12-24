@@ -39,8 +39,6 @@ endif()
 
 add_library(fluxgate_core
     src/ManagementServer.cpp
-    src/ProxySession.cpp
-    src/Worker.cpp
 )
 
 target_link_libraries(fluxgate_core PUBLIC fluxgate_options)

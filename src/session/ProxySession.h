@@ -11,8 +11,8 @@
 #include "backend/BackendPool.h"
 #include "base/NonCopyable.h"
 #include "base/UniqueFd.h"
-#include "fluxgate/ByteBuffer.h"
 #include "metrics/Metrics.h"
+#include "session/ByteBuffer.h"
 
 namespace fluxgate {
 
