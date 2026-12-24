@@ -24,6 +24,7 @@ from baseline import process_sample
 from merge_soak import summarize
 from soak_resources import client_source, inspect_resources
 from soak_pacing import paced_requests
+from soak_metrics import check_totals, reclaimed, sessions
 
 
 def log_event(output, event, **fields):
@@ -76,6 +77,7 @@ async def open_sessions(port, count, clients, client_addresses, *, host=LOOPBACK
 
 
 async def heartbeats(clients, *, started, deadline, period, histogram):
+    lag = Counter()
     # 一条时间线均匀安排所有会话。单个事件循环会在两次await之间独占取号和计数。
     count = len(clients)
     ticks = iter(range(math.ceil((deadline - started) * count / period)))
@@ -91,7 +93,9 @@ async def heartbeats(clients, *, started, deadline, period, histogram):
                 await asyncio.sleep(delay)
             sequence, position = divmod(tick, count)
             index, reader, writer = clients[position]
-            if index in busy or time.monotonic() - due >= period:
+            delay = time.monotonic() - due
+            lag[max(0, math.ceil(delay * 1000))] += 1
+            if index in busy or delay >= period:
                 raise AssertionError(f"live session {index} missed a heartbeat interval")
 
             # 只在全部协程都将等待回包时补充一个。已完成的协程继续取号，避免每次都新建任务。
@@ -108,6 +112,8 @@ async def heartbeats(clients, *, started, deadline, period, histogram):
 
     async with asyncio.TaskGroup() as tasks:
         tasks.create_task(send())
+    # 计划时间到实际开始发出请求的延误，与发送到收到回复的往返时间分开报告。
+    return {**summarize(lag), "max_ms": max(lag, default=None)}
 
 
 async def churn(port, *, started, duration, rate, burst, histogram, client_addresses=1, count=0, host=LOOPBACK):
@@ -131,12 +137,7 @@ def snapshot(gateway, backends, admin):
     sample.pop("time")
     sample["load"] = process_sample(Path("/proc/self"))
     sample["backends"] = [process_sample(Path(f"/proc/{backend.pid}")) for backend in backends]
-    metrics = gateway_metrics(admin)
-    sample["in_use"] = metrics["fluxgate_connections_in_use"]
-    sample["forwarding"] = metrics['fluxgate_sessions{state="forwarding"}']
-    sample["connect_failures"] = metrics["fluxgate_upstream_connect_failures_total"]
-    sample["rejected"] = sum(value for name, value in metrics.items()
-                             if name.startswith("fluxgate_connections_rejected_total{"))
+    sample.update(sessions(gateway_metrics(admin)))
     return sample
 
 
@@ -152,7 +153,9 @@ async def observe(args, started, deadline, gateway, backends, admin, live, short
         sample = await asyncio.to_thread(snapshot, gateway, backends, admin)
         log_event(output, "sample", elapsed_seconds=round(elapsed, 3),
                   long=summarize(live), short=summarize(short), **sample)
-        if sample["forwarding"] < args.connections or sample["rejected"] or sample["connect_failures"]:
+        if sample["forwarding"] < args.connections or any(sample[key] for key in (
+            "rejected", "connect_failures", "accept_exhaustion", "backoff", "resize_denied"
+        )):
             raise AssertionError("steady load lost forwarding sessions or reported admission errors")
         if now >= deadline:
             return
@@ -160,14 +163,26 @@ async def observe(args, started, deadline, gateway, backends, admin, live, short
         due = min(now + args.sample_interval, deadline)
 
 
-async def verify_reclaim(process, admin, baseline_fds):
-    async with asyncio.timeout(5):
-        while True:
-            metrics = await asyncio.to_thread(gateway_metrics, admin)
-            current_fds = process_sample(Path(f"/proc/{process.pid}"))["fd_count"]
-            if metrics["fluxgate_connections_in_use"] == 0 and current_fds <= baseline_fds + 4:
-                return current_fds
-            await asyncio.sleep(0.05)
+async def verify_reclaim(process, backends, admin, baseline_fds, output):
+    until = time.monotonic() + 5
+    while True:
+        sample = await asyncio.to_thread(snapshot, process, backends, admin)
+        if reclaimed(sample, baseline_fds):
+            return sample
+        if time.monotonic() >= until:
+            log_event(output, "reclaim_timeout", **sample)
+            raise AssertionError("connections or buffers still in use after closing clients")
+        await asyncio.sleep(0.05)
+
+
+async def close_sessions(clients):
+    # 分批关闭并释放引用，控制大量会话同时退出时等待任务和回调的内存开销。
+    while clients:
+        batch = clients[-512:]
+        del clients[-512:]
+        for _, _, writer in batch:
+            writer.close()
+        await asyncio.gather(*(writer.wait_closed() for _, _, writer in batch), return_exceptions=True)
 
 
 async def run(args, output):
@@ -192,41 +207,47 @@ async def run(args, output):
             "taskset", "-c", args.gateway_cpus, str(args.binary), "-c", str(config),
         ], gateway_log))
         wait_tcp(gateway, admin)
-        baseline_fds = process_sample(Path(f"/proc/{gateway.pid}"))["fd_count"]
+        baseline = await asyncio.to_thread(snapshot, gateway, backends, admin)
+        baseline_fds = baseline["fd_count"]
+        log_event(output, "baseline", **baseline)
         clients = []
         live, short = Counter(), Counter()
         try:
+            opening = time.monotonic()
             await open_sessions(port, args.connections, clients, args.client_addresses)
+            setup_seconds = time.monotonic() - opening
             log_event(output, "steady_started", revision=args.revision,
-                      target_seconds=args.duration, connections=len(clients),
+                      setup_seconds=setup_seconds, target_seconds=args.duration, connections=len(clients),
                       gateway_pid=gateway.pid, backend_pids=[backend.pid for backend in backends],
                       data_port=port, management_port=admin, initial_gateway_fds=baseline_fds)
             # 所有连接和初始记录均已准备好，心跳、短连接和资源采样共用一个起点。
             started = time.monotonic()
             deadline = started + args.duration
             async with asyncio.TaskGroup() as tasks:
-                tasks.create_task(heartbeats(clients, started=started, deadline=deadline,
-                                             period=args.heartbeat_interval, histogram=live))
+                heartbeat = tasks.create_task(heartbeats(clients, started=started, deadline=deadline,
+                                                         period=args.heartbeat_interval, histogram=live))
                 pacing = tasks.create_task(churn(port, started=started, duration=args.duration,
                                                  rate=args.short_per_second, burst=args.short_burst, histogram=short,
                                                  client_addresses=args.client_addresses, count=args.connections))
                 await observe(args, started, deadline, gateway, backends, admin, live, short, output)
             elapsed = time.monotonic() - started
         finally:
-            for _, _, writer in clients:
-                writer.close()
-            await asyncio.gather(*(writer.wait_closed() for _, _, writer in clients), return_exceptions=True)
-        final_fds = await verify_reclaim(gateway, admin, baseline_fds)
+            closing = time.monotonic()
+            await close_sessions(clients)
+        released = await verify_reclaim(gateway, backends, admin, baseline_fds, output)
+        reclaim_seconds = time.monotonic() - closing
+        log_event(output, "reclaimed", reclaim_seconds=reclaim_seconds, **released)
     final = final_gateway_metrics(gateway_log)
-    if gateway.returncode != 0 or any(final[key] for key in (
-        "connections_in_use", "active", "rejected", "connect_failures", "closed_io_error", "closed_drain_deadline",
-    )):
-        raise AssertionError(f"gateway did not reclaim its sessions: {final}")
+    if gateway.returncode != 0:
+        raise AssertionError(f"gateway exited with {gateway.returncode}")
+    check_totals(final, args.connections + sum(short.values()))
     result = {"revision": args.revision, "duration_seconds": round(elapsed, 3), "connections": args.connections,
               "effective_gateway": effective, "gateway": args.gateway, "preflight": args.preflight,
-              **pacing.result(), "short_burst": args.short_burst,
+              **pacing.result(), "short_burst": args.short_burst, "heartbeat_lag": heartbeat.result(),
               "long": summarize(live), "short": summarize(short), "initial_gateway_fds": baseline_fds,
-              "final_gateway_fds": final_fds, "gateway_exit_code": gateway.returncode, "final_metrics": final}
+              "setup_seconds": setup_seconds, "reclaim_seconds": reclaim_seconds,
+              "baseline": baseline, "reclaimed": released,
+              "final_gateway_fds": released["fd_count"], "gateway_exit_code": gateway.returncode, "final_metrics": final}
     (args.output / "summary.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     if not result["short_target_met"]:
         log_event(output, "underloaded", **result)

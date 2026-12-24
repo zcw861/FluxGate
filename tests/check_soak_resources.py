@@ -6,6 +6,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from baseline import open_fd_count
+from soak_metrics import check_totals, reclaimed, sessions
 from soak_resources import client_source, resource_plan
 from soak_pacing import due_batch, paced_requests
 from unittest.mock import patch, AsyncMock
@@ -36,6 +37,25 @@ class SoakResources(unittest.TestCase):
             self.assertEqual(len(set(sources)), count)
             self.assertNotIn(("127.0.0.1", 0), sources)
             self.assertEqual(client_source(count, count), sources[0])
+
+    def test_reclaim_checks_gateway_backends_and_buffers(self):
+        sample = dict(in_use=0, pending=0, connecting=0, forwarding=0, buffer_bytes=0,
+                      backend_active={"node-1": 0}, cached_sessions=2, rss_kib=100, fd_count=19)
+        self.assertTrue(reclaimed(sample, 19))
+        for change in (dict(in_use=1), dict(pending=1), dict(connecting=1), dict(forwarding=1),
+                       dict(buffer_bytes=1), dict(backend_active={"node-1": 1}), dict(fd_count=24)):
+            self.assertFalse(reclaimed({**sample, **change}, 19))
+        with self.assertRaises(ValueError):
+            sessions({})
+
+    def test_account_for_every_session(self):
+        final = dict(connections_in_use=0, active=0, connecting=0, rejected=0, connect_failures=0,
+                     accept_resource_exhaustion=0, accepted=101, closed_end_of_stream=101)
+        check_totals(final, 101)
+        for change in (dict(accepted=102), dict(closed_end_of_stream=100), dict(closed_idle_timeout=1),
+                       dict(accept_resource_exhaustion=1)):
+            with self.assertRaises(AssertionError):
+                check_totals({**final, **change}, 101)
 
     def test_capacity_steps(self):
         for count, pairs in ((10000, 1), (50000, 2), (100000, 4)):

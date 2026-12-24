@@ -14,7 +14,7 @@ import time
 
 from baseline import process_sample
 from merge_soak import summarize
-from soak import churn, heartbeats, log_event, open_sessions
+from soak import churn, close_sessions, heartbeats, log_event, open_sessions
 from soak_resources import inspect_resources
 
 
@@ -49,8 +49,8 @@ async def run(args, output):
         deadline = started + args.duration
         before = process_sample(Path("/proc/self"))
         async with asyncio.TaskGroup() as tasks:
-            tasks.create_task(heartbeats(clients, started=started, deadline=deadline,
-                                         period=args.heartbeat_interval, histogram=live))
+            heartbeat = tasks.create_task(heartbeats(clients, started=started, deadline=deadline,
+                                                     period=args.heartbeat_interval, histogram=live))
             pacing = tasks.create_task(churn(args.port, started=started, duration=args.duration,
                                              rate=args.short_per_second, burst=args.short_burst,
                                              histogram=short, host=args.host))
@@ -64,17 +64,15 @@ async def run(args, output):
             log_event(output, "underloaded", **pacing.result(), short=summarize(short))
             raise RuntimeError("missed scheduled requests")
     finally:
-        for _, _, writer in clients:
-            writer.close()
-        await asyncio.gather(*(writer.wait_closed() for _, _, writer in clients), return_exceptions=True)
+        await close_sessions(clients)
 
     result = {"run_id": args.run_id, "shard": args.shard, "shards": args.shards,
-              "host": args.host, "port": args.port, "connections": len(clients),
+              "host": args.host, "port": args.port, "connections": args.connections,
               "window_start_unix": start, "window_end_unix": start + args.duration,
               "start_lag_ms": round(lag * 1000, 3), "clock_shift_ms": round(shift * 1000, 3),
               "elapsed_seconds": elapsed, "load_start": before, "load_end": after,
               "heartbeat_interval": args.heartbeat_interval, "short_per_second": args.short_per_second,
-              "short_burst": args.short_burst, **pacing.result(),
+              "short_burst": args.short_burst, **pacing.result(), "heartbeat_lag": heartbeat.result(),
               "long": summarize(live), "short": summarize(short),
               "long_histogram_ms": dict(live), "short_histogram_ms": dict(short)}
     (args.output / "summary.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
