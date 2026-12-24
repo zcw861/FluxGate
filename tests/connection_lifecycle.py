@@ -501,7 +501,8 @@ def test_http_health_probe(binary):
 
 
 def test_worker_dispatch_under_idle_skew(binary):
-    with gateway(binary, workers=4) as (_, backend, port, log), ExitStack() as connections:
+    # 按批轮转只适用于单监听，显式覆盖四Worker默认值。
+    with gateway(binary, workers=4, reuse_port=0) as (_, backend, port, log), ExitStack() as connections:
         def open_session():
             client, upstream = connections.enter_context(connection(backend, port))
             client_port = client.getsockname()[1]
@@ -883,10 +884,23 @@ def test_warning_recovery(binary):
         assert "reason=no_healthy_backend state=stopped total=2 suppressed=1" in log.read_text(encoding="utf-8")
 
 
+def test_listener_mode_selection(binary):
+    cases = (("", 1), ("workers=2", 0), ("workers=8", 0), ("reuse_port=auto\nworkers=4", 1),
+             ("workers=4\nreuse_port=0", 0), ("workers=2\nreuse_port=1", 1),
+             ("queue_timeout_ms=10\nworkers=4", 0), ("workers=4\ndispatch_wait_us=10", 0))
+    with tempfile.TemporaryDirectory(prefix="fluxgate-listener-mode-") as directory:
+        config = Path(directory, "mode.conf")
+        for settings, expected in cases:
+            config.write_text(f"[server]\n{settings}\n[backend test]\nhost={ADDRESS}\nport=9001\n", encoding="utf-8")
+            result = subprocess.run([binary, "--check", "-c", str(config)], check=True,
+                                    text=True, stdout=subprocess.PIPE, timeout=IO_TIMEOUT)
+            assert f"reuse_port={expected}" in result.stdout, (settings, result.stdout)
+
+
 def test_reuse_port(binary):
     admin = management_port()
     # 同一来源使用不同临时端口。保持租约不释放，核对跨监听共享的上限。
-    with gateway(binary, workers=4, reuse_port=1, management_port=admin, latency_sample_interval=1,
+    with gateway(binary, workers=4, management_port=admin, latency_sample_interval=1,
                  source_max_connections=64, source_table_capacity=1, shutdown_timeout_ms=2000,
                  log_level="info") as (process, backend, port, log):
         with ExitStack() as held:
@@ -907,7 +921,7 @@ def test_reuse_port(binary):
 
             config = log.with_name("gateway.conf")
             original = config.read_text(encoding="utf-8")
-            config.write_text(original.replace("reuse_port = 1", "reuse_port = 0") + "draining=true\n",
+            config.write_text(original.replace("workers = 4", "workers = 4\nreuse_port = 0") + "draining=true\n",
                               encoding="utf-8")
             process.send_signal(signal.SIGHUP)
             wait_until(lambda: "reload cannot change server" in log.read_text(encoding="utf-8"),
@@ -1476,7 +1490,7 @@ def test_backend_drain_reload(binary):
 if __name__ == "__main__":
     for test in (test_client_half_close, test_backend_half_close, test_deferred_client_first, test_simultaneous_half_close,
                  test_startup_fd_table, test_fd_reuse, test_connection_budget_recovery, test_pending_capacity_recovery,
-                 test_fd_exhaustion_backoff, test_reuse_port,
+                 test_fd_exhaustion_backoff, test_listener_mode_selection, test_reuse_port,
                  test_worker_dispatch_under_idle_skew,
                  test_connect_timeout, test_connect_retry, test_passive_ejection_and_recovery, test_http_health_probe,
                  test_idle_timeout, test_parallel_health_probe,

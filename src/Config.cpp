@@ -87,7 +87,8 @@ void assignServerValue(AppConfig& config, const std::string& key, const std::str
     } else if (key == "backlog") {
         config.backlog = static_cast<int>(parseLong(value, key, 16, 65535));
     } else if (key == "reuse_port") {
-        config.reusePort = parseLong(value, key, 0, 1) == 1;
+        config.listenerMode = lower(value) == "auto" ? ListenerMode::Automatic
+            : (parseLong(value, key, 0, 1) == 1 ? ListenerMode::ReusePort : ListenerMode::Single);
     } else if (key == "defer_accept_seconds") {
         config.deferAcceptSeconds = static_cast<int>(parseLong(value, key, 0, 60));
     } else if (key == "max_connections") {
@@ -177,7 +178,7 @@ AppConfig::AppConfig()
       managementPort(0),
       workers(4),
       backlog(1024),
-      reusePort(false),
+      listenerMode(ListenerMode::Automatic),
       deferAcceptSeconds(0),
       maxConnections(4096),
       pendingPerWorker(1024),
@@ -328,7 +329,7 @@ AppConfig parseConfig(std::istream& input) {
         throw std::runtime_error("buffer_budget_bytes must cover both initial buffers");
     }
     //直接接管没有跨线程派发队列，不能静默绕过已配置的等待保护。
-    if (config.reusePort && (config.queueTimeoutMs || config.dispatchWaitUs)) {
+    if (config.listenerMode == ListenerMode::ReusePort && (config.queueTimeoutMs || config.dispatchWaitUs)) {
         throw std::runtime_error("reuse_port requires queue_timeout_ms=0 and dispatch_wait_us=0");
     }
     if (config.admissionRate == 0 && config.admissionBurst != 0) {
@@ -358,7 +359,7 @@ AppConfig parseConfig(std::istream& input) {
 
 bool sameStartupSettings(const AppConfig& first, const AppConfig& second) {
     return std::tie(first.listenHost, first.listenPort, first.managementPort, first.workers, first.backlog,
-                    first.reusePort, first.deferAcceptSeconds,
+                    first.listenerMode, first.deferAcceptSeconds,
                     first.maxConnections, first.pendingPerWorker, first.maxEvents, first.bufferSize,
                     first.sessionCachePerWorker,
                     first.bufferInitialSize,
@@ -377,7 +378,7 @@ bool sameStartupSettings(const AppConfig& first, const AppConfig& second) {
                     first.healthCheckMaxInFlight, first.healthCheckFailureThreshold,
                     first.healthCheckSuccessThreshold, first.passiveFailureThreshold, first.logLevel)
         == std::tie(second.listenHost, second.listenPort, second.managementPort, second.workers, second.backlog,
-                    second.reusePort, second.deferAcceptSeconds,
+                    second.listenerMode, second.deferAcceptSeconds,
                     second.maxConnections, second.pendingPerWorker, second.maxEvents, second.bufferSize,
                     second.sessionCachePerWorker,
                     second.bufferInitialSize,

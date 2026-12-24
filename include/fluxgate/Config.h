@@ -26,6 +26,8 @@ struct BackendConfig {
           weight(backendWeight), draining(startDraining) {}
 };
 
+enum class ListenerMode { Automatic, Single, ReusePort };
+
 /** @brief FluxGate 启动后使用的完整配置对象。 */
 struct AppConfig {
     std::string listenHost;                  //代理监听地址。
@@ -33,7 +35,7 @@ struct AppConfig {
     std::uint16_t managementPort;            //本机管理端口，0 表示关闭。
     std::size_t workers;                     //Worker Reactor线程数量。
     int backlog;                             //listen()等待 accept 的全连接队列提示值。
-    bool reusePort;                          //每个Worker持有同一接入地址的独立监听，启动时确定。
+    ListenerMode listenerMode;               //启动时选择单监听或每Worker独立监听。
     int deferAcceptSeconds;                  //0 为普通接入，正值启用 TCP_DEFER_ACCEPT。
     std::size_t maxConnections;              //整个进程的待接入、建连和转发总预算。
     std::size_t pendingPerWorker;            //单个 Worker 的待接入队列容量。
@@ -73,6 +75,15 @@ struct AppConfig {
 
     /** @brief 构造包含安全默认值的配置，文件中未出现的项目使用这些默认值。 */
     AppConfig();
+
+    //等全部配置解析完后再按实际Worker数判断，不能依赖INI字段出现顺序。
+    bool useWorkerListeners() const noexcept {
+        if (listenerMode != ListenerMode::Automatic) {
+            return listenerMode == ListenerMode::ReusePort;
+        }
+        //自动模式保留需要用户态排队等待保护或跨队列改投的部署语义。
+        return workers == 4 && queueTimeoutMs == 0 && dispatchWaitUs == 0;
+    }
 };
 
 /** @brief 严格读取并校验 INI 配置文件。 */

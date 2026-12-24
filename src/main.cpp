@@ -70,7 +70,7 @@ void prepareDescriptorTable(int signalFd, const fluxgate::AppConfig& config) {
     //探测取消通知和一次超额接入，管理端口开启时再计监听、取消通知和一个客户端。
     constexpr std::size_t fixedSlots = 7;
     //基础值已含一个监听和一个尚未取额度的客户端。并行接入时每个Worker各预留一份。
-    const auto extraSlots = config.reusePort ? 2 * (config.workers - 1) : 0;
+    const auto extraSlots = config.useWorkerListeners() ? 2 * (config.workers - 1) : 0;
     const std::size_t slots = fixedSlots + extraSlots + 2 * config.maxConnections + 2 * config.workers
                             + config.healthCheckMaxInFlight + (config.managementPort ? 3U : 0U);
     //最多预备16K个槽位，覆盖默认4096条双向会话并限制大配置的启动开销，更大规模由内核按需增长。
@@ -348,15 +348,16 @@ int main(int argc, char* argv[]) {
         }
         fluxgate::BackendPool backendPool(config.backends);
 
+        const bool direct = config.useWorkerListeners();
         if (options.checkOnly) {
             std::cout << "configuration is valid; resolved " << backendPool.routing()->backends.size() << " backend(s); "
-                      << config.workers << " worker(s)\n";
+                      << config.workers << " worker(s); reuse_port=" << (direct ? 1 : 0) << "\n";
             return 0;
         }
 
         fluxgate::UniqueFd listenFd;
         std::vector<fluxgate::UniqueFd> listeners;
-        if (config.reusePort) {
+        if (direct) {
             listeners = fluxgate::createWorkerListeners(listenEndpoint, config.workers, config.backlog,
                                                         config.deferAcceptSeconds);
         } else {
@@ -367,7 +368,7 @@ int main(int argc, char* argv[]) {
         fluxgate::ConnectionBudget connectingBudget(config.maxConnecting);
         fluxgate::BufferBudget bufferBudget(config.bufferBudgetBytes);
         fluxgate::AdmissionBackoff backoff;
-        fluxgate::ClientAcceptor acceptor(config, metrics, budget, backoff, config.reusePort);
+        fluxgate::ClientAcceptor acceptor(config, metrics, budget, backoff, direct);
         fluxgate::HealthChecker healthChecker(backendPool, config);
 
         std::vector<std::unique_ptr<fluxgate::Worker> > workers;
@@ -375,8 +376,8 @@ int main(int argc, char* argv[]) {
         for (std::size_t i = 0; i < config.workers; ++i) {
             workers.push_back(std::unique_ptr<fluxgate::Worker>(
                 new fluxgate::Worker(i, config, backendPool, metrics, backoff, connectingBudget, bufferBudget,
-                                     config.reusePort ? std::move(listeners[i]) : fluxgate::UniqueFd(),
-                                     config.reusePort ? &acceptor : nullptr)));
+                                     direct ? std::move(listeners[i]) : fluxgate::UniqueFd(),
+                                     direct ? &acceptor : nullptr)));
         }
         //整组监听和epoll注册都成功后才启动，部分初始化失败时没有线程正在接入。
         for (const auto& worker : workers) {
@@ -395,7 +396,7 @@ int main(int argc, char* argv[]) {
         FG_LOG_INFO("FluxGate listening on %s:%u with %zu worker(s) and %zu backend(s)",
                     config.listenHost.c_str(), static_cast<unsigned int>(config.listenPort),
                     config.workers, config.backends.size());
-        if (config.reusePort) {
+        if (direct) {
             FG_LOG_INFO("reuse_port enabled with %zu worker listeners", config.workers);
         }
 
@@ -407,7 +408,7 @@ int main(int argc, char* argv[]) {
 
         for (;;) {
             //多监听时listenFd为-1，poll只等信号和重载任务，退避由各Worker处理。
-            const int retryInMs = config.reusePort ? 0 : fluxgate::pollTimeoutUntil(backoff.deadline(), 100);
+            const int retryInMs = direct ? 0 : fluxgate::pollTimeoutUntil(backoff.deadline(), 100);
             descriptors[1].fd = retryInMs > 0 ? -1 : listenFd.get();
             int pollTimeout = retryInMs > 0 ? retryInMs : -1;
             if (reload.pending()) {
