@@ -6,7 +6,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from baseline import open_fd_count
-from soak_resources import resource_plan
+from soak_resources import client_source, resource_plan
 from soak_pacing import due_batch, paced_requests
 from unittest.mock import patch, AsyncMock
 
@@ -27,6 +27,15 @@ class SoakResources(unittest.TestCase):
             entries.return_value = ["0", "2", "17"]
             self.assertEqual(open_fd_count(proc), 3)
             entries.assert_called_once_with(proc / "fd")
+
+    def test_client_sources_do_not_take_upstream_ports(self):
+        self.assertIsNone(client_source(0, 1))
+        self.assertEqual(plan(50000, client_pairs=2)["client_sources"], ["127.0.0.2", "127.0.0.3"])
+        for count in (2, 4, 8, 16):
+            sources = [client_source(i, count) for i in range(count)]
+            self.assertEqual(len(set(sources)), count)
+            self.assertNotIn(("127.0.0.1", 0), sources)
+            self.assertEqual(client_source(count, count), sources[0])
 
     def test_capacity_steps(self):
         for count, pairs in ((10000, 1), (50000, 2), (100000, 4)):

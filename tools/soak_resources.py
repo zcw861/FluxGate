@@ -4,6 +4,11 @@ import os
 from pathlib import Path
 
 
+def client_source(index, addresses):
+    # 单地址由内核自动选择。指定多地址时把127.0.0.1留给网关连接各后端。
+    return (f"127.0.0.{index % addresses + 2}", 0) if addresses > 1 else None
+
+
 def _ports_per_pair(port_range, reserved_ports):
     """计算一个源地址到一个目标端点的临时端口上界，包含范围的两个端点。"""
     low, high = port_range
@@ -68,6 +73,7 @@ def resource_plan(connections, *, fd_soft, fd_hard, port_range, reserved_ports="
         "fd_soft": fd_soft, "fd_hard": fd_hard, "fd_required": fd_required,
         "connections": connections, "peak_sessions": peak, "peak_per_source": source_peak,
         "port_range": list(port_range), "reserved_ports": reserved_ports.strip(), "ports_per_pair": ports,
+        "client_sources": [client_source(i, client_pairs)[0] for i in range(client_pairs)] if client_pairs > 1 else [],
         "client_pairs": client_pairs, "client_pairs_required": minimum,
         "backend_count": backend_count, "upstream_pairs_required": minimum,
         "initial_buffer_bytes": connections * per_session, "initial_peak_buffer_bytes": peak * per_session,

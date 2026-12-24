@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import resource
 import signal
+import socket
 import sys
 import time
 
@@ -21,7 +22,7 @@ from acceptance import (LOOPBACK, ROOT, add_gateway_arguments, check_gateway, fi
                         managed_process, reserve_ports, wait_tcp)
 from baseline import process_sample
 from merge_soak import summarize
-from soak_resources import inspect_resources
+from soak_resources import client_source, inspect_resources
 from soak_pacing import paced_requests
 
 
@@ -39,9 +40,22 @@ async def exchange(reader, writer, path, histogram, *, keepalive=True, started=N
     histogram[math.ceil((time.monotonic() - started) * 1000)] += 1
 
 
-def client_source(index, addresses):
-    # 单地址沿用内核自动选端口，多地址轮换使用各自的回环源地址。
-    return (f"127.0.0.{index % addresses + 1}", 0) if addresses > 1 else None
+async def connect_client(host, port, source):
+    if source is None:
+        return await asyncio.open_connection(host, port)
+    # bind到指定地址时让内核在知道目标端点后才选择端口，避免前一轮连接占住整组源端口。
+    if not hasattr(socket, "IP_BIND_ADDRESS_NO_PORT"):
+        return await asyncio.open_connection(host, port, local_addr=source)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.setblocking(False)
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_BIND_ADDRESS_NO_PORT, 1)
+        sock.bind(source)
+        await asyncio.get_running_loop().sock_connect(sock, (host, port))
+        return await asyncio.open_connection(sock=sock)
+    except BaseException:
+        sock.close()
+        raise
 
 
 async def open_sessions(port, count, clients, client_addresses, *, host=LOOPBACK):
@@ -52,7 +66,7 @@ async def open_sessions(port, count, clients, client_addresses, *, host=LOOPBACK
         for index in indices:
             async with asyncio.timeout(8):
                 source = client_source(index, client_addresses)
-                reader, writer = await asyncio.open_connection(host, port, local_addr=source)
+                reader, writer = await connect_client(host, port, source)
                 clients.append((index, reader, writer))
                 await http_exchange(reader, writer, f"/warmup/{index}")
 
@@ -102,7 +116,7 @@ async def churn(port, *, started, duration, rate, burst, histogram, client_addre
         async with asyncio.timeout(5):
             # 短连接续用长连接分配后的地址，避免一个来源承担全部突发。
             source = client_source(count + sequence % burst, client_addresses)
-            reader, writer = await asyncio.open_connection(host, port, local_addr=source)
+            reader, writer = await connect_client(host, port, source)
             try:
                 await exchange(reader, writer, f"/short/{sequence}", histogram, keepalive=False, started=began)
             finally:
@@ -264,6 +278,7 @@ def main():
     if args.max_connections < plan["peak_sessions"]:
         plan["errors"].append(f"max-connections below required peak {plan['peak_sessions']}")
         plan["ok"] = False
+    plan["deferred_source_port"] = args.client_addresses > 1 and hasattr(socket, "IP_BIND_ADDRESS_NO_PORT")
     args.preflight = plan
     if args.output:
         args.output = args.output.resolve()
