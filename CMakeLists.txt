@@ -25,10 +25,7 @@ find_package(Threads REQUIRED)
 
 # 每个模块编译一次，统一归档到fluxgate_core，主程序与测试共用实现。
 add_library(fluxgate_options INTERFACE)
-target_include_directories(fluxgate_options INTERFACE
-    "${PROJECT_SOURCE_DIR}/src"
-    "${PROJECT_SOURCE_DIR}/include"
-)
+target_include_directories(fluxgate_options INTERFACE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(fluxgate_options INTERFACE Threads::Threads)
 
 # 检测选项必须同时应用到模块源文件和最终链接步骤。
@@ -37,18 +34,11 @@ if(FLUXGATE_ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_link_options(fluxgate_options INTERFACE -fsanitize=address,undefined)
 endif()
 
-add_library(fluxgate_core
-    src/ManagementServer.cpp
-)
-
+# 程序和静态库在构建根目录输出，源码清单由各功能目录维护。
+add_library(fluxgate_core STATIC)
 target_link_libraries(fluxgate_core PUBLIC fluxgate_options)
-fluxgate_set_warnings(fluxgate_core)
+add_executable(fluxgate)
 add_subdirectory(src)
-
-# 主程序只保留进程生命周期和 Acceptor，网络核心来自 fluxgate_core。
-add_executable(fluxgate src/main.cpp)
-target_link_libraries(fluxgate PRIVATE fluxgate_core)
-fluxgate_set_warnings(fluxgate)
 
 # cmake --install 可安装可执行文件与默认配置。
 install(TARGETS fluxgate RUNTIME DESTINATION bin)

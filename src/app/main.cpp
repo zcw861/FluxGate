@@ -31,7 +31,7 @@
 #include "base/Logger.h"
 #include "base/UniqueFd.h"
 #include "config/Config.h"
-#include "fluxgate/ManagementServer.h"
+#include "management/ManagementServer.h"
 #include "metrics/Metrics.h"
 #include "net/Net.h"
 #include "worker/Worker.h"

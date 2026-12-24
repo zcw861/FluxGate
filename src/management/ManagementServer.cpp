@@ -1,5 +1,5 @@
 //ManagementServer.cpp 负责本机指标、存活检查和就绪检查。
-#include "fluxgate/ManagementServer.h"
+#include "management/ManagementServer.h"
 
 #include <algorithm>
 #include <array>
