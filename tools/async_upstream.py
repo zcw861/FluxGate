@@ -9,13 +9,14 @@ import argparse
 import asyncio
 import json
 import signal
-from typing import Dict
+from typing import Dict, Optional
 
 
 async def handle_client(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
     node_name: str,
+    payloads: Optional[Dict[str, bytes]] = None,
 ) -> None:
     """在一条连接中循环读取 HTTP 请求并按 Connection 语义决定是否复用。"""
     try:
@@ -41,12 +42,18 @@ async def handle_client(
 
             connection = headers.get(b"connection", b"")
             should_close = connection == b"close" or (version != "HTTP/1.1" and connection != b"keep-alive")
-            body = json.dumps({"backend": node_name, "path": path}, separators=(",", ":")).encode("utf-8")
+            # 固定响应仅用于显式开启的大包夹具，普通请求继续逐条校验路径和后端。
+            if payloads and path in payloads:
+                body = payloads[path]
+                content_type = b"application/octet-stream"
+            else:
+                body = json.dumps({"backend": node_name, "path": path}, separators=(",", ":")).encode("utf-8")
+                content_type = b"application/json"
             connection_header = b"close" if should_close else b"keep-alive"
 
             response = (
                 b"HTTP/1.1 200 OK\r\n"
-                b"Content-Type: application/json\r\n"
+                b"Content-Type: " + content_type + b"\r\n"
                 + f"Content-Length: {len(body)}\r\n".encode("ascii")
                 + b"Connection: " + connection_header + b"\r\n"
                 + b"\r\n"
@@ -67,10 +74,10 @@ async def handle_client(
             pass
 
 
-async def run_server(host: str, port: int, node_name: str) -> None:
+async def run_server(host: str, port: int, node_name: str, *, payloads=None) -> None:
     """启动 asyncio TCP 服务，并在 SIGINT/SIGTERM 到来时停止接受新连接。"""
     server = await asyncio.start_server(
-        lambda reader, writer: handle_client(reader, writer, node_name),
+        lambda reader, writer: handle_client(reader, writer, node_name, payloads),
         host,
         port,
         backlog=4096,
@@ -99,8 +106,13 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--name", required=True)
+    parser.add_argument("--payloads", action="store_true", help="enable the fixed 256 KiB test response")
     args = parser.parse_args()
-    asyncio.run(run_server(args.host, args.port, args.name))
+    payloads = None
+    if args.payloads:
+        from soak_payload import PAYLOAD, PAYLOAD_PATH
+        payloads = {PAYLOAD_PATH: PAYLOAD}
+    asyncio.run(run_server(args.host, args.port, args.name, payloads=payloads))
 
 
 if __name__ == "__main__":

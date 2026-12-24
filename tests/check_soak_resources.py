@@ -7,6 +7,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from baseline import open_fd_count
 from soak_metrics import check_totals, reclaimed, sessions
+from soak_payload import BLOCK, PAYLOAD, read_payload
 from soak_resources import client_source, resource_plan
 from soak_pacing import due_batch, paced_requests
 from unittest.mock import patch, AsyncMock
@@ -136,6 +137,20 @@ class Pacing(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls.await_count, 4)
         self.assertEqual(report["short_deficit"], 6)
         self.assertFalse(report["short_target_met"])
+
+    async def test_fixed_response_bytes_and_truncation(self):
+        import asyncio
+        header = f"HTTP/1.1 200 OK\r\nContent-Length: {len(PAYLOAD)}\r\n\r\n".encode()
+        for body, error in ((PAYLOAD, None), (PAYLOAD[:-1], asyncio.IncompleteReadError),
+                            (b"x" * len(BLOCK) + PAYLOAD[len(BLOCK):], AssertionError)):
+            reader = asyncio.StreamReader()
+            reader.feed_data(header + body)
+            reader.feed_eof()
+            if error:
+                with self.assertRaises(error):
+                    await read_payload(reader, False)
+            else:
+                await read_payload(reader, False)
 
     async def test_disabled(self):
         result = await paced_requests(AsyncMock(), started=0, duration=5, rate=0, burst=1)

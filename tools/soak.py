@@ -25,6 +25,7 @@ from merge_soak import summarize
 from soak_resources import client_source, inspect_resources
 from soak_pacing import paced_requests
 from soak_metrics import check_totals, reclaimed, sessions
+from soak_payload import payload_load
 
 
 def log_event(output, event, **fields):
@@ -200,6 +201,7 @@ async def run(args, output):
             backend = resources.enter_context(managed_process([
                 "taskset", "-c", args.backend_cpus, sys.executable, str(ROOT / "tools/async_upstream.py"),
                 "--port", str(backend_port), "--name", f"node-{index}",
+                *(["--payloads"] if args.large_sessions or args.slow_sessions else []),
             ], args.output / f"backend-{index}.log"))
             wait_tcp(backend, backend_port)
             backends.append(backend)
@@ -220,17 +222,25 @@ async def run(args, output):
                       setup_seconds=setup_seconds, target_seconds=args.duration, connections=len(clients),
                       gateway_pid=gateway.pid, backend_pids=[backend.pid for backend in backends],
                       data_port=port, management_port=admin, initial_gateway_fds=baseline_fds)
+            # 大包与慢读从总连接数中划分，保留全部连接在clients里供统一关闭。
+            regular = args.connections - args.large_sessions - args.slow_sessions
+            boundary = regular + args.large_sessions
+            normal = clients[:regular] if regular < args.connections else clients
+            large, slow = clients[regular:boundary], clients[boundary:]
             # 所有连接和初始记录均已准备好，心跳、短连接和资源采样共用一个起点。
             started = time.monotonic()
             deadline = started + args.duration
             async with asyncio.TaskGroup() as tasks:
-                heartbeat = tasks.create_task(heartbeats(clients, started=started, deadline=deadline,
+                large_load = tasks.create_task(payload_load(large, started=started, duration=args.duration, slow=False))
+                slow_load = tasks.create_task(payload_load(slow, started=started, duration=args.duration, slow=True))
+                heartbeat = tasks.create_task(heartbeats(normal, started=started, deadline=deadline,
                                                          period=args.heartbeat_interval, histogram=live))
                 pacing = tasks.create_task(churn(port, started=started, duration=args.duration,
                                                  rate=args.short_per_second, burst=args.short_burst, histogram=short,
                                                  client_addresses=args.client_addresses, count=args.connections))
                 await observe(args, started, deadline, gateway, backends, admin, live, short, output)
             elapsed = time.monotonic() - started
+            del normal, large, slow
         finally:
             closing = time.monotonic()
             await close_sessions(clients)
@@ -244,6 +254,7 @@ async def run(args, output):
     result = {"revision": args.revision, "duration_seconds": round(elapsed, 3), "connections": args.connections,
               "effective_gateway": effective, "gateway": args.gateway, "preflight": args.preflight,
               **pacing.result(), "short_burst": args.short_burst, "heartbeat_lag": heartbeat.result(),
+              "heartbeat_sessions": regular, "large": large_load.result(), "slow": slow_load.result(),
               "long": summarize(live), "short": summarize(short), "initial_gateway_fds": baseline_fds,
               "setup_seconds": setup_seconds, "reclaim_seconds": reclaim_seconds,
               "baseline": baseline, "reclaimed": released,
@@ -266,6 +277,8 @@ def main():
     add_gateway_arguments(parser, default_limit=None)
     parser.add_argument("--connections", type=int, default=10000)
     parser.add_argument("--duration", type=int, default=86400)
+    parser.add_argument("--large-sessions", type=int, default=0, help="held sessions reading 256 KiB once per second")
+    parser.add_argument("--slow-sessions", type=int, default=0, help="held sessions reading the same body 4 KiB at a time")
     parser.add_argument("--heartbeat-interval", type=int, default=10)
     parser.add_argument("--sample-interval", type=int, default=60)
     parser.add_argument("--short-per-second", type=int, default=20)
@@ -275,6 +288,8 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.connections <= 100000 or args.duration < 1 or args.sample_interval < 1:
         parser.error("use 1–100000 connections and positive duration/sample interval")
+    if min(args.large_sessions, args.slow_sessions) < 0 or args.large_sessions + args.slow_sessions >= args.connections:
+        parser.error("use nonnegative payload counts and keep at least one regular session")
     if not 1 <= args.client_addresses <= 16 or not 2 <= args.backend_count <= 16:
         parser.error("use 1–16 client addresses and 2–16 backend endpoints")
     if not 1 <= args.heartbeat_interval <= 20 or args.short_per_second < 0:
