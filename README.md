@@ -2,7 +2,7 @@
 
 FluxGate 是一个用 C++11 和 Linux epoll 实现的四层 TCP 负载均衡网关。它按加权最少连接算法为新连接选择健康后端，支持非阻塞双向转发、TCP 半关闭、慢端背压和后端在线排空。
 
-[快速开始](#快速开始) · [本机演示](#在本机观察一次转发) · [连接处理与运维](#连接处理与运维) · [短连接性能](#短连接性能)
+[快速开始](#快速开始) · [源码导航](#源码导航) · [本机演示](#在本机观察一次转发) · [连接处理与运维](#连接处理与运维) · [短连接性能](#短连接性能)
 
 ## 快速开始
 
@@ -17,6 +17,22 @@ bash tools/smoke_test.sh ./build/fluxgate
 ```
 
 `--check` 校验配置并解析地址，随后退出。要验证实际转发，可运行上面的冒烟脚本。它会启动两个临时 HTTP 后端和网关，停止其中一个后端，再验证另一个仍能响应。成功时输出 `smoke test passed`。
+
+## 源码导航
+
+从[进程入口](src/app/main.cpp)开始，按一条连接的处理顺序阅读以下模块。每个目录包含头文件、实现和对应的 `CMakeLists.txt`。
+
+| 要查看的功能 | 源码目录 |
+|---|---|
+| 读取配置、建立监听 | [config](src/config/) · [net](src/net/) |
+| 客户端接入、来源限制与派发 | [admission](src/admission/) |
+| 工作线程接管连接、处理事件 | [worker](src/worker/) |
+| 选择后端、健康检查 | [backend](src/backend/) |
+| 双向转发、会话池与缓冲区 | [session](src/session/) |
+| 指标统计、管理接口 | [metrics](src/metrics/) · [management](src/management/) |
+| 日志、告警与文件描述符管理 | [base](src/base/) |
+
+例如，修改转发逻辑后可以用 `cmake --build build --target fluxgate_session` 单独编译会话模块。运行前再构建 `fluxgate` 生成包含本次修改的程序。[按模块构建与测试](docs/构建与验证.md#按模块构建与测试)
 
 ## 在本机观察一次转发
 
