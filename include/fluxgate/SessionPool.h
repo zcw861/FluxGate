@@ -5,7 +5,7 @@
 #include <memory>
 #include <new>
 #include <utility>
-#include "fluxgate/NonCopyable.h"
+#include "base/NonCopyable.h"
 #include "fluxgate/ProxySession.h"
 
 namespace fluxgate {

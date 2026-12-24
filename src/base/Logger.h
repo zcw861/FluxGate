@@ -5,7 +5,7 @@
 #include <cstdarg>
 #include <mutex>
 #include <string>
-#include "fluxgate/NonCopyable.h"
+#include "base/NonCopyable.h"
 
 namespace fluxgate {
 

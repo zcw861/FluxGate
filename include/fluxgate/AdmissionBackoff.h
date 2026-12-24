@@ -3,7 +3,7 @@
 
 #include <atomic>
 #include <chrono>
-#include "fluxgate/NonCopyable.h"
+#include "base/NonCopyable.h"
 
 namespace fluxgate {
 

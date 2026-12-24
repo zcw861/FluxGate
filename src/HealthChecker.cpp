@@ -14,8 +14,8 @@
 #include <unistd.h>
 #include <utility>
 #include <vector>
-#include "fluxgate/Logger.h"
-#include "fluxgate/Net.h"
+#include "base/Logger.h"
+#include "net/Net.h"
 
 namespace fluxgate {
 namespace {

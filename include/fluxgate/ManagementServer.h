@@ -8,8 +8,8 @@
 #include <string>
 #include <thread>
 #include <vector>
-#include "fluxgate/NonCopyable.h"
-#include "fluxgate/UniqueFd.h"
+#include "base/NonCopyable.h"
+#include "base/UniqueFd.h"
 
 namespace fluxgate {
 

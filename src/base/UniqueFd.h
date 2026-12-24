@@ -2,7 +2,7 @@
 #define FLUXGATE_UNIQUEFD_H
 
 #include <unistd.h>
-#include "fluxgate/NonCopyable.h"
+#include "base/NonCopyable.h"
 
 namespace fluxgate {
 

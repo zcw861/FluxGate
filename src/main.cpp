@@ -22,19 +22,19 @@
 #include <unistd.h>
 #include <utility>
 #include <vector>
+#include "base/Logger.h"
+#include "base/UniqueFd.h"
+#include "config/Config.h"
 #include "fluxgate/AdmissionBackoff.h"
 #include "fluxgate/BackendPool.h"
-#include "fluxgate/Config.h"
-#include "fluxgate/ConnectionBudget.h"
 #include "fluxgate/ClientAcceptor.h"
 #include "fluxgate/ClientDispatcher.h"
+#include "fluxgate/ConnectionBudget.h"
 #include "fluxgate/HealthChecker.h"
-#include "fluxgate/Logger.h"
 #include "fluxgate/ManagementServer.h"
-#include "fluxgate/Metrics.h"
-#include "fluxgate/Net.h"
-#include "fluxgate/UniqueFd.h"
 #include "fluxgate/Worker.h"
+#include "metrics/Metrics.h"
+#include "net/Net.h"
 
 namespace {
 

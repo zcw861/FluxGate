@@ -11,10 +11,10 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 #include <utility>
+#include "base/Logger.h"
 #include "fluxgate/AdmissionBatch.h"
 #include "fluxgate/ClientAcceptor.h"
-#include "fluxgate/Logger.h"
-#include "fluxgate/Net.h"
+#include "net/Net.h"
 
 namespace fluxgate {
 namespace {

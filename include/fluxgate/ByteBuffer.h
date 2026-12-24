@@ -8,7 +8,7 @@
 #include <new>
 #include <utility>
 #include "fluxgate/BufferBudget.h"
-#include "fluxgate/SessionMemory.h"
+#include "metrics/SessionMemory.h"
 
 namespace fluxgate {
 

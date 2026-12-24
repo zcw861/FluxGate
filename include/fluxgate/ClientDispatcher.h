@@ -7,8 +7,8 @@
 #include <memory>
 #include <vector>
 #include "fluxgate/DispatchHistory.h"
-#include "fluxgate/Metrics.h"
 #include "fluxgate/ProxySession.h"
+#include "metrics/Metrics.h"
 
 namespace fluxgate {
 

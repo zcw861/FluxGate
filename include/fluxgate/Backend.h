@@ -7,8 +7,8 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
-#include "fluxgate/Config.h"
-#include "fluxgate/Net.h"
+#include "config/Config.h"
+#include "net/Net.h"
 
 namespace fluxgate {
 

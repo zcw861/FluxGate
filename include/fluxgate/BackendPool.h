@@ -4,9 +4,9 @@
 #include <memory>
 #include <mutex>
 #include <vector>
+#include "base/NonCopyable.h"
+#include "config/Config.h"
 #include "fluxgate/Backend.h"
-#include "fluxgate/Config.h"
-#include "fluxgate/NonCopyable.h"
 
 namespace fluxgate {
 

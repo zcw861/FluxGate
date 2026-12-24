@@ -8,8 +8,8 @@
 #include <iosfwd>
 #include <memory>
 #include <string>
-#include "fluxgate/Latency.h"
-#include "fluxgate/SessionMemory.h"
+#include "metrics/Latency.h"
+#include "metrics/SessionMemory.h"
 
 namespace fluxgate {
 

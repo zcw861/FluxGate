@@ -2,8 +2,8 @@
 #define FLUXGATE_CLIENTACCEPTOR_H
 
 #include <mutex>
+#include "config/Config.h"
 #include "fluxgate/AdmissionBackoff.h"
-#include "fluxgate/Config.h"
 #include "fluxgate/ProxySession.h"
 #include "fluxgate/SourceTable.h"
 

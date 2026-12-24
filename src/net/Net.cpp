@@ -1,5 +1,5 @@
 //Net.cpp：封装地址解析、Socket 属性、监听创建与非阻塞连接。
-#include "fluxgate/Net.h"
+#include "net/Net.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <system_error>
 #include <unistd.h>
-#include "fluxgate/UniqueFd.h"
+#include "base/UniqueFd.h"
 
 namespace fluxgate {
 namespace {

@@ -7,8 +7,8 @@
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <utility>
-#include "fluxgate/Logger.h"
-#include "fluxgate/Net.h"
+#include "base/Logger.h"
+#include "net/Net.h"
 
 namespace fluxgate {
 namespace {

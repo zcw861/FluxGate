@@ -1,5 +1,5 @@
 //Config.cpp：实现严格的 INI 配置解析、默认值和参数范围校验。
-#include "fluxgate/Config.h"
+#include "config/Config.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -16,7 +16,7 @@
 #include <thread>
 #include <tuple>
 #include <unistd.h>
-#include "fluxgate/UniqueFd.h"
+#include "base/UniqueFd.h"
 
 namespace fluxgate {
 namespace {

@@ -23,31 +23,33 @@ include(CompilerWarnings)
 # std::thread 在 Linux 上需要 pthread；使用导入目标保证编译和链接参数正确。
 find_package(Threads REQUIRED)
 
-# 核心逻辑构建为静态库，使主程序和测试程序复用同一套实现。
+# 每个模块编译一次，统一归档到fluxgate_core，主程序与测试共用实现。
+add_library(fluxgate_options INTERFACE)
+target_include_directories(fluxgate_options INTERFACE
+    "${PROJECT_SOURCE_DIR}/src"
+    "${PROJECT_SOURCE_DIR}/include"
+)
+target_link_libraries(fluxgate_options INTERFACE Threads::Threads)
+
+# 检测选项必须同时应用到模块源文件和最终链接步骤。
+if(FLUXGATE_ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(fluxgate_options INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(fluxgate_options INTERFACE -fsanitize=address,undefined)
+endif()
+
 add_library(fluxgate_core
     src/Backend.cpp
     src/BackendPool.cpp
     src/ClientAcceptor.cpp
-    src/Config.cpp
     src/HealthChecker.cpp
-    src/Logger.cpp
     src/ManagementServer.cpp
-    src/Metrics.cpp
-    src/Net.cpp
     src/ProxySession.cpp
     src/Worker.cpp
 )
 
-# PUBLIC 表示使用核心库的目标也能自动获得 include/ 路径和线程依赖。
-target_include_directories(fluxgate_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(fluxgate_core PUBLIC Threads::Threads)
+target_link_libraries(fluxgate_core PUBLIC fluxgate_options)
 fluxgate_set_warnings(fluxgate_core)
-
-# Sanitizer 参数必须同时加入编译和链接阶段，否则运行库不会被正确链接。
-if(FLUXGATE_ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(fluxgate_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
-    target_link_options(fluxgate_core PUBLIC -fsanitize=address,undefined)
-endif()
+add_subdirectory(src)
 
 # 主程序只保留进程生命周期和 Acceptor，网络核心来自 fluxgate_core。
 add_executable(fluxgate src/main.cpp)

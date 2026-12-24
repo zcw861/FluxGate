@@ -7,12 +7,12 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include "base/NonCopyable.h"
+#include "base/UniqueFd.h"
 #include "fluxgate/BackendPool.h"
 #include "fluxgate/ByteBuffer.h"
 #include "fluxgate/ConnectionBudget.h"
-#include "fluxgate/Metrics.h"
-#include "fluxgate/NonCopyable.h"
-#include "fluxgate/UniqueFd.h"
+#include "metrics/Metrics.h"
 
 namespace fluxgate {
 

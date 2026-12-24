@@ -4,7 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <memory>
-#include "fluxgate/NonCopyable.h"
+#include "base/NonCopyable.h"
 
 namespace fluxgate {
 
