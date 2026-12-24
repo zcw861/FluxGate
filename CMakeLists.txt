@@ -1,5 +1,5 @@
 # FluxGate 顶层构建脚本：定义版本、C++ 标准、核心库、主程序、测试和安装规则。
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 4.4)
 project(FluxGate VERSION 1.2.0 LANGUAGES CXX)
 
 # 是否构建 CTest 单元测试。发布环境只需要二进制时可设置为 OFF。
@@ -8,7 +8,7 @@ option(FLUXGATE_BUILD_TESTS "Build FluxGate unit tests" ON)
 # Debug 排错开关：同时启用 AddressSanitizer 与 UndefinedBehaviorSanitizer。
 option(FLUXGATE_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 
-# 项目严格使用标准 C++11，不依赖 GNU 扩展，保证构建约束与简历描述一致。
+# 网关和测试共用标准C++11，不启用GNU扩展。
 set(CMAKE_CXX_STANDARD 11)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -58,26 +58,8 @@ fluxgate_set_warnings(fluxgate)
 install(TARGETS fluxgate RUNTIME DESTINATION bin)
 install(FILES config/fluxgate.conf DESTINATION etc/fluxgate)
 
-# 单元测试默认开启，并注册到 CTest。
+# 顶层启用CTest，保证在构建根目录可以发现所有子目录的测试。
 if(FLUXGATE_BUILD_TESTS)
     enable_testing()
-    add_executable(fluxgate_tests tests/fluxgate_tests.cpp)
-    target_link_libraries(fluxgate_tests PRIVATE fluxgate_core)
-    target_link_options(fluxgate_tests PRIVATE "LINKER:--wrap=write" "LINKER:--wrap=listen"
-                        "LINKER:--wrap=epoll_ctl")
-
-    # 测试通过该宏定位源码目录中的 tests/test.conf。
-    target_compile_definitions(fluxgate_tests PRIVATE FLUXGATE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-    fluxgate_set_warnings(fluxgate_tests)
-    add_test(NAME fluxgate_tests COMMAND fluxgate_tests)
-
-    find_package(Python3 QUIET COMPONENTS Interpreter)
-    if(Python3_Interpreter_FOUND)
-        add_test(NAME fluxgate_capacity_timing
-            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/capacity_timing.py")
-        add_test(NAME fluxgate_lifecycle
-            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/connection_lifecycle.py"
-                    "$<TARGET_FILE:fluxgate>")
-        set_tests_properties(fluxgate_lifecycle PROPERTIES TIMEOUT 45)
-    endif()
+    add_subdirectory(tests)
 endif()

@@ -27,6 +27,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - &setup-cmake
+        name: Set up CMake 4.4.2
+        run: |
+          python3 -m venv "$RUNNER_TEMP/cmake"
+          "$RUNNER_TEMP/cmake/bin/python" -m pip install --only-binary=:all: cmake==4.4.2
+          echo "$RUNNER_TEMP/cmake/bin" >> "$GITHUB_PATH"
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build --parallel 2
       - run: ctest --test-dir build --output-on-failure
@@ -44,6 +50,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - *setup-cmake
       - run: cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DFLUXGATE_ENABLE_SANITIZERS=ON
       - run: cmake --build build-asan --parallel 2
       - run: ctest --test-dir build-asan --output-on-failure
@@ -65,6 +72,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - *setup-cmake
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends apache2-utils nginx
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build --parallel 2

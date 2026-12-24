@@ -6,12 +6,12 @@ FluxGate 是一个用 C++11 和 Linux epoll 实现的四层 TCP 负载均衡网�
 
 ## 快速开始
 
-在 Linux 或 WSL 2 的仓库根目录运行以下命令。构建需要 CMake 3.16 及以上版本和支持 C++11 的编译器，完整测试还需要 Bash、Python 3 和 curl。
+在 Linux 或 WSL 2 的仓库根目录运行以下命令。需要 **CMake 4.4 或更高版本** 和支持 C++11 的编译器，完整测试还需要 Bash、Python 3 和 curl。先在构建终端运行 `cmake --version`。版本较低时可按[构建环境](docs/构建与验证.md#当前构建环境)单独安装 CMake 4.4.2。
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel 2
-(cd build && ctest --output-on-failure)
+ctest --test-dir build --output-on-failure
 ./build/fluxgate -c config/fluxgate.conf --check
 bash tools/smoke_test.sh ./build/fluxgate
 ```

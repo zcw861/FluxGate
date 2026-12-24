@@ -1,0 +1,24 @@
+# 保留原有build/fluxgate_tests位置，测试配置以仓库根目录为基准。
+add_executable(fluxgate_tests fluxgate_tests.cpp)
+set_target_properties(fluxgate_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+target_link_libraries(fluxgate_tests PRIVATE fluxgate_core)
+target_compile_definitions(fluxgate_tests PRIVATE FLUXGATE_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+fluxgate_set_warnings(fluxgate_tests)
+
+# 故障注入只影响单元测试，生产程序仍直接调用系统接口。
+target_link_options(fluxgate_tests PRIVATE
+    "LINKER:--wrap=write"
+    "LINKER:--wrap=listen"
+    "LINKER:--wrap=epoll_ctl"
+)
+add_test(NAME fluxgate_tests COMMAND fluxgate_tests)
+
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME fluxgate_capacity_timing
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/capacity_timing.py")
+    add_test(NAME fluxgate_lifecycle
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/connection_lifecycle.py"
+                "$<TARGET_FILE:fluxgate>")
+    set_tests_properties(fluxgate_lifecycle PROPERTIES TIMEOUT 45)
+endif()
