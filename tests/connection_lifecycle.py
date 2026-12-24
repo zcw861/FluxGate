@@ -308,8 +308,8 @@ def test_pending_capacity_recovery(binary):
         print(f"Worker pending queue rejected {rejected.group(1)} clients with global budget remaining", flush=True)
 
 
-def test_fd_exhaustion_backoff(binary):
-    with gateway(binary) as (process, backend, port, log):
+def test_fd_exhaustion_backoff(binary, reuse_port=0):
+    with gateway(binary, reuse_port=reuse_port) as (process, backend, port, log):
         with connection(backend, port) as (survivor, upstream):
             # Keep the standard descriptors occupied and disallow opening any new fd.
             previous = resource.prlimit(process.pid, resource.RLIMIT_NOFILE)
@@ -649,10 +649,11 @@ def test_graceful_shutdown(binary):
         print(f"SIGTERM drained {len(REQUEST)} and {len(RESPONSE)} bytes in {elapsed:.3f} s", flush=True)
 
 
-def test_shutdown_deadline(binary):
-    connection_count = 17  # One more than the maximum dispatch batch, so both workers have sessions.
+def test_shutdown_deadline(binary, reuse_port=0):
+    # 单监听17条足以跨派发批次，多监听由内核分配，验证全部会话均在截止时间回收。
+    connection_count = 64 if reuse_port else 17
     for timeout_ms in (300, 0):
-        with gateway(binary, shutdown_timeout_ms=timeout_ms) as (process, backend, port, log):
+        with gateway(binary, shutdown_timeout_ms=timeout_ms, reuse_port=reuse_port) as (process, backend, port, log):
             with ExitStack() as sockets:
                 peers = []
                 for _ in range(connection_count):
@@ -670,7 +671,8 @@ def test_shutdown_deadline(binary):
                 elapsed = time.monotonic() - started
             output = log.read_text(encoding="utf-8")
             forced_sessions = list(map(int, re.findall(r"drain deadline reached forced_sessions=(\d+)", output)))
-            assert len(forced_sessions) == 2 and min(forced_sessions) > 0, output
+            if not reuse_port:
+                assert len(forced_sessions) == 2 and min(forced_sessions) > 0, output
             assert sum(forced_sessions) == connection_count, output
             assert f"final metrics accepted={connection_count} active=0 rejected=0" in output, output
             seconds = timeout_ms / 1000
@@ -881,8 +883,57 @@ def test_warning_recovery(binary):
         assert "reason=no_healthy_backend state=stopped total=2 suppressed=1" in log.read_text(encoding="utf-8")
 
 
+def test_reuse_port(binary):
+    admin = management_port()
+    # 同一来源使用不同临时端口。保持租约不释放，核对跨监听共享的上限。
+    with gateway(binary, workers=4, reuse_port=1, management_port=admin, latency_sample_interval=1,
+                 source_max_connections=64, source_table_capacity=1, shutdown_timeout_ms=2000,
+                 log_level="info") as (process, backend, port, log):
+        with ExitStack() as held:
+            peers = [held.enter_context(connection(backend, port)) for _ in range(64)]
+            for client, upstream in peers:
+                client.sendall(b"x")
+                assert upstream.recv(1) == b"x"
+            status, _, body = management_get(admin, "/metrics")
+            assert status == 200
+            data = dict(line.rsplit(" ", 1) for line in body.splitlines() if line.startswith("fluxgate_"))
+            admitted = [int(data[f'fluxgate_worker_admitted_total{{worker="{i}"}}']) for i in range(4)]
+            assert min(admitted) > 0 and sum(admitted) == 64, admitted
+            assert data["fluxgate_queue_wait_seconds_count"] == "0"
+            assert data["fluxgate_backend_select_seconds_count"] == "64"
+            with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as extra:
+                assert extra.recv(1) == b"", "source quota was split across listeners"
+            assert limit_count(admin, "source_limit") == 1
+
+            config = log.with_name("gateway.conf")
+            original = config.read_text(encoding="utf-8")
+            config.write_text(original.replace("reuse_port = 1", "reuse_port = 0") + "draining=true\n",
+                              encoding="utf-8")
+            process.send_signal(signal.SIGHUP)
+            wait_until(lambda: "reload cannot change server" in log.read_text(encoding="utf-8"),
+                       "listener mode changed on reload")
+            assert "fluxgate_routing_generation 1\n" in management_get(admin, "/metrics")[2]
+
+            started = time.monotonic()
+            process.terminate()
+            wait_until(lambda: "shutdown requested" in log.read_text(encoding="utf-8"), "missing drain start")
+            try:
+                with socket.create_connection((ADDRESS, port), timeout=0.5):
+                    raise AssertionError("listener remained open during drain")
+            except ConnectionRefusedError:
+                pass
+            # 每个Worker都要能在停听后继续转发已有连接。
+            for client, upstream in peers:
+                upstream.sendall(b"x")
+                assert client.recv(1) == b"x"
+        assert process.wait(timeout=2) == 0 and time.monotonic() - started < 2
+        output = log.read_text(encoding="utf-8")
+        assert "drain deadline reached" not in output and "connections_in_use=0 " in output, output
+
+
 def test_admission_settings(binary):
-    invalid = ("session_cache_per_worker=4097", "admission_rate=-1", "admission_burst=2", "admission_observe_only=2",
+    invalid = ("reuse_port=2", "reuse_port=1\nqueue_timeout_ms=10", "reuse_port=1\ndispatch_wait_us=5",
+               "session_cache_per_worker=4097", "admission_rate=-1", "admission_burst=2", "admission_observe_only=2",
                "source_burst=1", "source_rate=1\nsource_burst=3\nsource_idle_seconds=2",
                "source_max_connections=1000001", "source_table_capacity=0", "source_idle_seconds=0",
                "max_connecting=-1", "queue_timeout_ms=60001", "warning_interval_ms=-1",
@@ -1425,7 +1476,7 @@ def test_backend_drain_reload(binary):
 if __name__ == "__main__":
     for test in (test_client_half_close, test_backend_half_close, test_deferred_client_first, test_simultaneous_half_close,
                  test_startup_fd_table, test_fd_reuse, test_connection_budget_recovery, test_pending_capacity_recovery,
-                 test_fd_exhaustion_backoff,
+                 test_fd_exhaustion_backoff, test_reuse_port,
                  test_worker_dispatch_under_idle_skew,
                  test_connect_timeout, test_connect_retry, test_passive_ejection_and_recovery, test_http_health_probe,
                  test_idle_timeout, test_parallel_health_probe,
@@ -1452,3 +1503,6 @@ if __name__ == "__main__":
                  test_management_backend_unavailable, test_management_waits_for_first_probe, test_backend_drain_reload):
         test(sys.argv[1])
         print(f"{test.__name__} passed", flush=True)
+    for test in (test_fd_exhaustion_backoff, test_shutdown_deadline):
+        test(sys.argv[1], reuse_port=1)
+        print(f"{test.__name__} with reuse_port passed", flush=True)

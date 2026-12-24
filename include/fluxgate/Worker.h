@@ -35,7 +35,7 @@ class Worker : private NonCopyable {
 public:
     Worker(std::size_t index, const AppConfig& config, BackendPool& backendPool, Metrics& metrics,
            AdmissionBackoff& backoff, ConnectionBudget& connectingBudget, BufferBudget& bufferBudget,
-           UniqueFd listener = {}, ClientAcceptor* acceptor = nullptr);
+           UniqueFd listener = UniqueFd(), ClientAcceptor* acceptor = nullptr);
     ~Worker();
 
     void start(); //启动事件循环线程。
