@@ -38,10 +38,7 @@ if(FLUXGATE_ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_library(fluxgate_core
-    src/Backend.cpp
-    src/BackendPool.cpp
     src/ClientAcceptor.cpp
-    src/HealthChecker.cpp
     src/ManagementServer.cpp
     src/ProxySession.cpp
     src/Worker.cpp

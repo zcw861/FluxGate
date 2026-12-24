@@ -19,14 +19,14 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include "backend/BackendPool.h"
+#include "backend/HealthChecker.h"
 #include "config/Config.h"
 #include "fluxgate/AdmissionBatch.h"
-#include "fluxgate/BackendPool.h"
 #include "fluxgate/ByteBuffer.h"
 #include "fluxgate/ClientAcceptor.h"
 #include "fluxgate/ClientDispatcher.h"
 #include "fluxgate/DispatchHistory.h"
-#include "fluxgate/HealthChecker.h"
 #include "fluxgate/ProxySession.h"
 #include "fluxgate/SourceTable.h"
 #include "fluxgate/SpscQueue.h"

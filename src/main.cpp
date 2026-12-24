@@ -22,15 +22,15 @@
 #include <unistd.h>
 #include <utility>
 #include <vector>
+#include "backend/BackendPool.h"
+#include "backend/HealthChecker.h"
 #include "base/Logger.h"
 #include "base/UniqueFd.h"
 #include "config/Config.h"
 #include "fluxgate/AdmissionBackoff.h"
-#include "fluxgate/BackendPool.h"
 #include "fluxgate/ClientAcceptor.h"
 #include "fluxgate/ClientDispatcher.h"
 #include "fluxgate/ConnectionBudget.h"
-#include "fluxgate/HealthChecker.h"
 #include "fluxgate/ManagementServer.h"
 #include "fluxgate/Worker.h"
 #include "metrics/Metrics.h"
