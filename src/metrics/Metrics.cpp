@@ -230,6 +230,9 @@ void Metrics::writePrometheus(std::ostream& stream) const {
         }
     };
     workerCounter("fluxgate_worker_admitted_total", &ForwardingCounters::admitted);
+    workerCounter("fluxgate_worker_listener_batches_total", &ForwardingCounters::listenerBatches);
+    workerCounter("fluxgate_worker_listener_attempts_total", &ForwardingCounters::listenerAttempts);
+    workerCounter("fluxgate_worker_listener_full_batches_total", &ForwardingCounters::listenerFullBatches);
     workerCounter("fluxgate_worker_batch_yields_total", &ForwardingCounters::batchYields);
     workerCounter("fluxgate_worker_wakeups_total", &ForwardingCounters::wakeups);
     workerCounter("fluxgate_worker_wake_signals_total", &ForwardingCounters::wakeSignals);
@@ -255,6 +258,9 @@ void Metrics::writePrometheus(std::ostream& stream) const {
     writeStage("fluxgate_backend_select_seconds", &ForwardingCounters::backendSelect);
     writeStage("fluxgate_upstream_connect_seconds", &ForwardingCounters::upstreamConnect);
     writeStage("fluxgate_first_response_seconds", &ForwardingCounters::firstResponse);
+    writeStage("fluxgate_ready_io_seconds", &ForwardingCounters::readyIo);
+    writeStage("fluxgate_listener_delay_seconds", &ForwardingCounters::listenerDelay);
+    writeStage("fluxgate_listener_work_seconds", &ForwardingCounters::listenerWork);
     stream << "# TYPE fluxgate_worker_loop_seconds histogram\n";
     for (std::size_t i = 0; i < workerCount_; ++i) {
         writeHistogram(stream, "fluxgate_worker_loop_seconds", forwardingCounters_[i].loopWork.snapshot(),

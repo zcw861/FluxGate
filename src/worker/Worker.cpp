@@ -188,7 +188,11 @@ void Worker::run() {
     bool deadlineReached = false;
     //循环采样与接入抽样独立，避免繁忙连接多的Worker缺少事件处理样本。
     LatencySampler loopSamples(config_.latencySampleInterval);
-    LatencySampler admissionSamples(listener_.valid() ? config_.latencySampleInterval : 0);
+    const auto directInterval = listener_.valid() ? config_.latencySampleInterval : 0;
+    LatencySampler admissionSamples(directInterval);
+    //按实际监听批次独立抽样，避免繁忙的已有连接占用全部接入样本。
+    LatencySampler listenerSamples(directInterval);
+    LatencySampler ioSamples(directInterval);
 
     while (running_.load()) {
         const auto deadline = drainDeadline();
@@ -219,6 +223,9 @@ void Worker::run() {
             expireSessions(now);
         }
 
+        //通常复用epoll返回后的时刻。超时清理单独排除在读写用时之外。
+        const bool sampleIo = directInterval && count > 0 && ioSamples.next();
+        const auto ioStart = sampleIo && deadlineDue ? Clock::now() : now;
         bool listenerReady = false;
         auto ready = static_cast<std::size_t>(count);
         for (int i = 0; i < count; ++i) {
@@ -302,9 +309,21 @@ void Worker::run() {
         const auto admissionLimit = config_.adaptiveBatch
             ? admissionBatch(config_.maxEvents, ready, ready ? 0 : queue_.sizeEstimate())
             : fixedLimit;
+        //从epoll返回开始计时，无法观测内核此前的等待。读写和接入共享分界时刻。
+        const bool sampleBatch = listenerReady && listenerSamples.next();
+        const bool recordIo = sampleIo && ready > 0;
+        const auto batchStart = sampleBatch || recordIo ? Clock::now() : now;
         const auto admitted = listener_.valid()
             ? (listenerReady ? acceptClients(admissionLimit, admissionSamples) : 0)
             : drainQueue(admissionLimit);
+        if (sampleBatch) {
+            const auto finished = Clock::now();
+            forwardingCounters_.listenerDelay.observe(batchStart - now);
+            forwardingCounters_.listenerWork.observe(finished - batchStart);
+        }
+        if (recordIo) {
+            forwardingCounters_.readyIo.observe(batchStart - ioStart);
+        }
         //队列用满额度时主动再轮询。直接接入由水平触发的内核队列负责再次通知。
         moreAdmissions = !listener_.valid() && admitted == admissionLimit;
         if (metrics_.latencyEnabled() && admitted) {
@@ -341,12 +360,15 @@ void Worker::run() {
 
 std::size_t Worker::acceptClients(std::size_t limit, LatencySampler& samples) {
     std::size_t admitted = 0;
-    for (std::size_t attempted = 0; attempted < limit && accepting() && !backoff_.active(); ++attempted) {
+    std::size_t attempted = 0;
+    while (attempted < limit && accepting() && !backoff_.active()) {
         ClientConnection client;
         const auto result = acceptor_->acceptOne(listener_.get(), client);
         if (result == AcceptResult::Stop) {
             break;
         }
+        //沿用原有批次额度，跳过或被策略拒绝也占一次。读空队列和资源退避不占用。
+        ++attempted;
         if (result == AcceptResult::Skip) {
             continue;
         }
@@ -361,6 +383,18 @@ std::size_t Worker::acceptClients(std::size_t limit, LatencySampler& samples) {
         }
         createSession(std::move(client));
         ++admitted;
+    }
+    if (metrics_.latencyEnabled()) {
+        //本线程是分片的唯一写者，管理端只读。每批一次发布，无需逐连接做原子加。
+        auto& counters = forwardingCounters_;
+        counters.listenerBatches.store(counters.listenerBatches.load(std::memory_order_relaxed) + 1,
+                                       std::memory_order_relaxed);
+        counters.listenerAttempts.store(counters.listenerAttempts.load(std::memory_order_relaxed) + attempted,
+                                        std::memory_order_relaxed);
+        if (attempted == limit) {
+            counters.listenerFullBatches.store(counters.listenerFullBatches.load(std::memory_order_relaxed) + 1,
+                                               std::memory_order_relaxed);
+        }
     }
     return admitted;
 }

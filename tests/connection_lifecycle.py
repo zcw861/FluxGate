@@ -913,11 +913,27 @@ def test_reuse_port(binary):
             data = dict(line.rsplit(" ", 1) for line in body.splitlines() if line.startswith("fluxgate_"))
             admitted = [int(data[f'fluxgate_worker_admitted_total{{worker="{i}"}}']) for i in range(4)]
             assert min(admitted) > 0 and sum(admitted) == 64, admitted
+
+            def listener_total(values, counter):
+                return sum(int(values[f'fluxgate_worker_listener_{counter}_total{{worker="{i}"}}'])
+                           for i in range(4))
+
+            batches = listener_total(data, "batches")
+            assert batches >= 4 and listener_total(data, "attempts") == 64
+            assert listener_total(data, "full_batches") <= batches
+            assert int(data["fluxgate_listener_delay_seconds_count"]) == batches
+            assert int(data["fluxgate_listener_work_seconds_count"]) == batches
+            assert int(data["fluxgate_ready_io_seconds_count"]) > 0
             assert data["fluxgate_queue_wait_seconds_count"] == "0"
             assert data["fluxgate_backend_select_seconds_count"] == "64"
             with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as extra:
                 assert extra.recv(1) == b"", "source quota was split across listeners"
             assert limit_count(admin, "source_limit") == 1
+            # 来源限额拒绝也消耗一次批次额度，但不能增加实际接管数。
+            updated = dict(line.rsplit(" ", 1) for line in management_get(admin, "/metrics")[2].splitlines()
+                           if line.startswith("fluxgate_"))
+            assert listener_total(updated, "attempts") == 65
+            assert sum(int(updated[f'fluxgate_worker_admitted_total{{worker="{i}"}}']) for i in range(4)) == 64
 
             config = log.with_name("gateway.conf")
             original = config.read_text(encoding="utf-8")
@@ -1234,7 +1250,7 @@ def test_latency_metrics(binary):
         assert data["fluxgate_latency_sample_interval"] == "1"
         assert data["fluxgate_dispatch_shifts_total"] == "0"
         for name, count in (("queue_wait", 18), ("backend_select", 18), ("upstream_connect", 18),
-                            ("first_response", 17)):
+                            ("first_response", 17), ("listener_delay", 0), ("listener_work", 0), ("ready_io", 0)):
             key = f"fluxgate_{name}_seconds"
             buckets = [int(value) for label, value in data.items() if label.startswith(key + "_bucket{")]
             assert len(buckets) == 21 and buckets == sorted(buckets)
@@ -1247,6 +1263,8 @@ def test_latency_metrics(binary):
             assert 0 < int(data["fluxgate_worker_wakeups_total" + label]) <= int(
                 data["fluxgate_worker_wake_signals_total" + label])
             assert data["fluxgate_worker_batch_yields_total" + label] == "0"
+            for kind in ("batches", "attempts", "full_batches"):
+                assert data[f"fluxgate_worker_listener_{kind}_total" + label] == "0"
             assert int(data["fluxgate_worker_loop_seconds_count" + label]) > 0
 
 
@@ -1281,6 +1299,8 @@ def test_management(binary):
             assert status == 200 and "version=0.0.4" in content_type
             assert "fluxgate_queue_wait_seconds" not in metrics, "sampling should be opt-in"
             assert "fluxgate_worker_admitted_total" not in metrics, "scheduling counters require observation"
+            for prefix in ("fluxgate_worker_listener_", "fluxgate_listener_", "fluxgate_ready_io_"):
+                assert prefix not in metrics, "direct listener observations require sampling"
             for sample in (
                 "fluxgate_connection_limit 1",
                 "fluxgate_connections_in_use 1",

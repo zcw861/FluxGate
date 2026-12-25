@@ -58,6 +58,13 @@ struct ForwardingCounters {
     LatencyHistogram upstreamConnect;
     LatencyHistogram firstResponse;
     LatencyHistogram loopWork;
+    //多监听下的事件处理与接入。记录线程实际看到就绪事件之后的用时。
+    LatencyHistogram readyIo;
+    LatencyHistogram listenerDelay;
+    LatencyHistogram listenerWork;
+    std::atomic<std::uint64_t> listenerBatches{0};
+    std::atomic<std::uint64_t> listenerAttempts{0};
+    std::atomic<std::uint64_t> listenerFullBatches{0};
     //与循环采样共用开关，开启后按整批计数，不按采样间隔缩放。
     std::atomic<std::uint64_t> admitted{0};
     std::atomic<std::uint64_t> batchYields{0};

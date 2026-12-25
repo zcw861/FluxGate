@@ -543,12 +543,13 @@ void testSharedSourceAdmission() {
     require(budget.unused(), "admission leaked global permits");
 }
 
-//退避先于线程启动，监听已积压一个连接。定时到期后必须自行恢复，不依赖新的连接唤醒。
-void testDirectWorkerBackoff() {
+//退避先于线程启动。在监听队列中预先放入一条或超过一批的连接。
+//到期后必须自行恢复，不依赖新的连接唤醒，读空队列不计入批次额度。
+void testDirectWorkerBackoff(std::size_t count) {
     using namespace fluxgate;
     AppConfig config;
     config.latencySampleInterval = 1;
-    auto listeners = createWorkerListeners(resolveTcpEndpoint("127.0.0.1", 0), 1, 16, 0);
+    auto listeners = createWorkerListeners(resolveTcpEndpoint("127.0.0.1", 0), 1, 32, 0);
     sockaddr_in address{};
     socklen_t length = sizeof(address);
     require(::getsockname(listeners[0].get(), reinterpret_cast<sockaddr*>(&address), &length) == 0,
@@ -561,17 +562,26 @@ void testDirectWorkerBackoff() {
     AdmissionBackoff backoff;
     ClientAcceptor acceptor(config, metrics, budget, backoff, true);
     Worker worker(0, config, pool, metrics, backoff, dialing, buffers, std::move(listeners[0]), &acceptor);
-    UniqueFd peer(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
-    require(::connect(peer.get(), reinterpret_cast<sockaddr*>(&address), length) == 0, "direct connect failed");
+    std::vector<UniqueFd> peers;
+    for (std::size_t index = 0; index < count; ++index) {
+        peers.emplace_back(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+        require(::connect(peers.back().get(), reinterpret_cast<sockaddr*>(&address), length) == 0,
+                "direct connect failed");
+    }
     backoff.pause();
     worker.start();
-    pollfd ready{peer.get(), POLLIN, 0};
+    pollfd ready{peers.back().get(), POLLIN, 0};
     require(::poll(&ready, 1, 2000) == 1 && !backoff.active(), "worker ignored or failed to leave backoff");
     worker.drainUntil(std::chrono::steady_clock::now() + std::chrono::seconds(1));
     worker.join();
     const auto& counters = metrics.forwardingCounters(0);
-    require(budget.unused() && counters.admitted == 1 && counters.queueWait.snapshot().cumulative.back() == 0 &&
-                counters.backendSelect.snapshot().cumulative.back() == 1, "direct admission accounting failed");
+    require(budget.unused() && counters.admitted == count && counters.queueWait.snapshot().cumulative.back() == 0 &&
+                counters.backendSelect.snapshot().cumulative.back() == count, "direct admission accounting failed");
+    require(counters.listenerBatches >= (count + 15) / 16 && counters.listenerAttempts == count &&
+                counters.listenerFullBatches == count / 16 &&
+                counters.listenerDelay.snapshot().cumulative.back() == counters.listenerBatches &&
+                counters.listenerWork.snapshot().cumulative.back() == counters.listenerBatches,
+            "backoff or empty accept consumed a direct admission slot");
 }
 
 void testListenerRegistrationRecovery() {
@@ -1285,7 +1295,8 @@ int main() {
         testDispatchNotifications();
         testWorkerListeners();
         testSharedSourceAdmission();
-        testDirectWorkerBackoff();
+        testDirectWorkerBackoff(1);
+        testDirectWorkerBackoff(17);
         testListenerRegistrationRecovery();
         testWorkerAdmissionOwnership(false);
         testWorkerAdmissionOwnership(true);
