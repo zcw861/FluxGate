@@ -584,6 +584,45 @@ void testDirectWorkerBackoff(std::size_t count) {
             "backoff or empty accept consumed a direct admission slot");
 }
 
+//直接控制读钟时刻，在读取截止值和清除之间模拟另一线程的写入，不依赖睡眠或调度顺序。
+void testBackoffExpiry() {
+    using namespace std::chrono;
+    using Time = fluxgate::AdmissionBackoff::Clock::time_point;
+    fluxgate::AdmissionBackoff backoff;
+    const auto start = Time{};
+    const auto first = start + milliseconds(100);
+    const auto extended = first + milliseconds(50);
+    unsigned reads = 0;
+    const auto readEnd = [&] { ++reads; return extended; };
+    require(backoff.deadline(readEnd) == Time::min() && !reads, "idle backoff read the clock");
+    require(backoff.pause(start), "first backoff did not report exhaustion");
+    require(backoff.deadline([&] { return start + milliseconds(49); }) == first, "backoff ended early");
+
+    bool renewed = false;
+    bool duplicateWarning = false;
+    const auto retry = backoff.deadline([&] {
+        if (!renewed) {
+            renewed = true;
+            duplicateWarning = backoff.pause(start + milliseconds(50));
+        }
+        return first;
+    });
+    require(renewed && !duplicateWarning && retry == extended, "stale expiry erased a concurrent extension");
+    require(backoff.deadline([&] { return extended - milliseconds(1); }) == extended,
+            "extended deadline ended early");
+    require(backoff.deadline(readEnd) == Time::min() && reads == 1, "exact deadline did not expire");
+    require(backoff.deadline(readEnd) == Time::min() && reads == 1, "recovered path still reads the clock");
+
+    require(backoff.pause(extended), "fresh failure did not start a new backoff");
+    const auto cleared = backoff.deadline([&] {
+        const auto now = extended + milliseconds(100);
+        backoff.deadline([&] { return now; });
+        return now;
+    });
+    require(cleared == Time::min() && backoff.deadline(readEnd) == Time::min() && reads == 1,
+            "concurrent expiry failed to restore idle state");
+}
+
 void testListenerRegistrationRecovery() {
     using namespace fluxgate;
     const auto endpoint = resolveTcpEndpoint("127.0.0.1", 0);
@@ -1300,6 +1339,7 @@ int main() {
         testDispatchNotifications();
         testWorkerListeners();
         testSharedSourceAdmission();
+        testBackoffExpiry();
         testDirectWorkerBackoff(1);
         testDirectWorkerBackoff(17);
         testListenerRegistrationRecovery();

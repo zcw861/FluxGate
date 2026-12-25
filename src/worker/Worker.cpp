@@ -155,7 +155,7 @@ bool Worker::updateListener(Clock::time_point& waitUntil) {
     bool enabled = accepting();
     if (enabled) {
         const auto retry = backoff_.deadline();
-        if (retry != Clock::time_point::min() && Clock::now() < retry) {
+        if (retry != Clock::time_point::min()) {
             waitUntil = std::min(waitUntil, retry);
             enabled = false;
         }

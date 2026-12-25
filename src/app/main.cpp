@@ -408,7 +408,9 @@ int main(int argc, char* argv[]) {
 
         for (;;) {
             //多监听时listenFd为-1，poll只等信号和重载任务，退避由各Worker处理。
-            const int retryInMs = direct ? 0 : fluxgate::pollTimeoutUntil(backoff.deadline(), 100);
+            const auto idle = std::chrono::steady_clock::time_point::min();
+            const auto retry = direct ? idle : backoff.deadline();
+            const int retryInMs = retry == idle ? 0 : fluxgate::pollTimeoutUntil(retry, 100);
             descriptors[1].fd = retryInMs > 0 ? -1 : listenFd.get();
             int pollTimeout = retryInMs > 0 ? retryInMs : -1;
             if (reload.pending()) {
