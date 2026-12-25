@@ -10,6 +10,39 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import merge_soak
 import soak_trace
+import gateway_trace
+
+
+class GatewayTraceTest(unittest.TestCase):
+    def test_port_reuse_and_write_before_accept(self):
+        rows = {(2, 41001): [(1, 2, 3), (14, 19, 27)], (29001, 40000): [(16, 26, 21)]}
+        result = gateway_trace.match(rows, 1, 5, 29001, 41001, 40000, (10, 12, 23, 24, 29))
+        self.assertEqual(result["begin_to_accept"], 4)
+        self.assertEqual(result["client_write_to_gateway_read"], 7)
+        self.assertEqual(sum(result.values()) - result["begin_to_accept"], 29 - 12)
+        for bad in ([], [(14, 0, 27)], [(14, 19, 27), (15, 20, 28)]):
+            rows[2, 41001] = bad
+            with self.assertRaises(ValueError):
+                gateway_trace.match(rows, 1, 5, 29001, 41001, 40000, (10, 12, 23, 24, 29))
+
+    def test_only_count_collection_during_forward_to_read(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "0").mkdir()
+            key = "/short/0/0"
+            client = {"requests": [[0, "node-1", 1, 10, 90_000_001]], "ports": {key: 50000}}
+            (root / "0/trace.json").write_text(json.dumps(client))
+            (root / "gateway-42.csv").write_text(
+                "1,50000,5,15,86000000\n29001,40000,7,85000000,20000000\n")
+            for stop, count in ((20_000_000, 0), (20_000_001, 1)):
+                backend = {"requests": [[0, 0, 80_000_000, 81_000_000]], "ports": {key: 40000},
+                           "gc_ns": [[18_000_000, stop, 1, 2]]}
+                (root / "backend-0.json").write_text(json.dumps(backend))
+                summary = gateway_trace.report(root, 1, 1, 1)
+                self.assertEqual(summary["gateway"]["forward_to_backend_read"]["p99_ms"], 60)
+                self.assertEqual(summary["gateway_slow"], {
+                    "over_80ms": 1, "forward_to_backend_over_half": 1, "forward_to_backend_overlaps_gc": count})
+                (root / "gateway-times-ns.json").unlink()
 
 
 class TraceTest(unittest.TestCase):

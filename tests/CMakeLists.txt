@@ -13,6 +13,16 @@ target_link_options(fluxgate_tests PRIVATE
 )
 add_test(NAME fluxgate_tests COMMAND fluxgate_tests)
 
+# 只在显式构建测试程序时链接计时封装，正式网关、默认构建和安装均不引入这些符号。
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(fluxgate_trace EXCLUDE_FROM_ALL trace_gateway.cpp "${PROJECT_SOURCE_DIR}/src/app/main.cpp")
+    set_target_properties(fluxgate_trace PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+    target_link_libraries(fluxgate_trace PRIVATE fluxgate_core)
+    target_link_options(fluxgate_trace PRIVATE
+        "LINKER:--wrap=accept4" "LINKER:--wrap=connect" "LINKER:--wrap=recv" "LINKER:--wrap=send")
+    fluxgate_set_warnings(fluxgate_trace)
+endif()
+
 find_package(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
     add_test(NAME fluxgate_capacity_timing

@@ -174,7 +174,13 @@ def exercise(args):
 
         wait_until(lambda: all("listening on" in (out / f"backend-{i}.log").read_text()
                                for i in range(endpoints)), "test backends not ready")
-        gateway = launch("gateway", args.gateway_cpus, [args.binary, "-c", config], "gateway.log")
+        gateway_cmd = [args.binary, "-c", config]
+        if args.trace_gateway:
+            # 先放行最后一小段预热。汇总时再用发压端精确起点过滤，避免漏掉首批连接。
+            since = time.monotonic_ns() + (args.setup_window - 1) * 1_000_000_000
+            gateway_cmd = ["env", f"FLUXGATE_TEST_TRACE={out}", f"FLUXGATE_TEST_START_NS={since}",
+                           *gateway_cmd]
+        gateway = launch("gateway", args.gateway_cpus, gateway_cmd, "gateway.log")
         wait_tcp(gateway, ADMIN)
         baseline = sample(gateway)
         save(out / "baseline.json", baseline)
@@ -261,7 +267,11 @@ def exercise(args):
             for server in backends:
                 if server.wait(timeout=12):
                     raise AssertionError("tracing backend stopped abnormally")
-            save(out / "trace-summary.json", report(out, SHARDS, endpoints, expected // SHARDS))
+            timing = report(out, SHARDS, endpoints, expected // SHARDS)
+            if args.trace_gateway:
+                import gateway_trace
+                timing.update(gateway_trace.report(out, SHARDS, endpoints, expected))
+            save(out / "trace-summary.json", timing)
         save(out / "networks-after.json", {name: network_info(prefix) for name, prefix in networks.items()})
         save(out / "summary.json", result | {"final": final})
         print(json.dumps(result), flush=True)
@@ -279,11 +289,17 @@ def main():
     parser.add_argument("--sample", type=int, default=0)
     parser.add_argument("--collect-after-warmup", action="store_true",
                         help="run one extra collection on test backends before the measurement window")
+    parser.add_argument("--trace-gateway", action="store_true",
+                        help="also correlate gateway calls using the Linux fluxgate_trace test binary")
     parser.add_argument("--trace-short", action="store_true", help="correlate load and test backend timings")
     parser.add_argument("--gateway-cpus", default="0-5")
     parser.add_argument("--load-cpus", default="6-9")
     parser.add_argument("--backend-cpus", default="10-11")
     args = parser.parse_args()
+    if args.trace_gateway:
+        if args.binary.name != "fluxgate_trace":
+            parser.error("--trace-gateway requires the fluxgate_trace test binary")
+        args.trace_short = True
     if not (2 <= args.duration <= 20 and 2 <= args.setup_window <= 25 and 2 <= args.backends <= 16):
         parser.error("duration 2–20, setup window 2–25, backends 2–16")
     args.binary = args.binary.resolve(strict=True)

@@ -12,6 +12,7 @@ class Recorder:
     def __init__(self, path):
         self.path = Path(path)
         self.requests = []
+        self.ports = {}
         self.pauses = []
         self.started = None
 
@@ -33,7 +34,7 @@ class Recorder:
     def __exit__(self, *args):
         gc.callbacks.remove(self.collect)
         with self.path.open("x", encoding="utf-8") as output:
-            json.dump({"requests": self.requests, "gc_ns": self.pauses}, output)
+            json.dump({"requests": self.requests, "gc_ns": self.pauses, "ports": self.ports}, output)
 
 
 def distribution(values):

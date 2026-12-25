@@ -142,6 +142,7 @@ async def churn(port, *, started, duration, rate, burst, histogram, client_addre
                     sent = time.monotonic_ns()
                     owner = await exchange(reader, writer, path, histogram, keepalive=False, started=began)
                     trace.requests.append((sequence, owner, round(began * 1e9), sent, time.monotonic_ns()))
+                    trace.ports[path] = writer.get_extra_info("sockname")[1]
                 scheduled[max(0, math.ceil((time.monotonic() - due) * 1000))] += 1
             finally:
                 writer.close()

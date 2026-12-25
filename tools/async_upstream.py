@@ -70,6 +70,7 @@ async def handle_client(
                 shard, _, seq = path[7:].partition("/")
                 if (shard.isdecimal() and seq.isdecimal() and len(shard) <= 6 and len(seq) <= 6
                         and len(trace.requests) < 10000):
+                    trace.ports[path] = writer.get_extra_info("peername")[1]
                     trace.requests.append((int(shard), int(seq), received, time.monotonic_ns()))
             writer.write(response)
             await writer.drain()
