@@ -89,6 +89,37 @@ def cgroup_limits():
     return limits
 
 
+def collect_after_warmup(backends, output, start):
+    # 每个发压端完成预热响应校验后才会记录ready。发给本轮自己的后端，避免影响其他进程。
+    for i in range(SHARDS):
+        events = output / str(i) / "events.jsonl"
+        if not events.exists() or not any(json.loads(line).get("event") == "ready"
+                                          for line in events.read_text().splitlines(keepends=True)
+                                          if line.endswith("\n")):
+            return False
+    requested = time.monotonic()
+    if requested >= start:
+        raise AssertionError("warmup completed too late for collection")
+    for backend in backends:
+        backend.send_signal(signal.SIGUSR1)
+
+    def results():
+        records = []
+        for index in range(len(backends)):
+            for line in (output / f"backend-{index}.log").read_text().splitlines(keepends=True):
+                if line.startswith("warmup_gc ") and line.endswith("\n"):
+                    _, begin, end = line.split()
+                    if not requested <= float(begin) <= float(end) < start:
+                        raise AssertionError("backend collection crossed the measurement boundary")
+                    records.append({"backend": index, "begin": float(begin), "end": float(end)})
+                    break
+        return records if len(records) == len(backends) else None
+
+    rows = wait_until(results, "incomplete backend collection", timeout=start - requested)
+    save(output / "warmup-gc.json", {"requested": requested, "start": start, "records": rows})
+    return True
+
+
 def exercise(args):
     out = args.output
     connections = args.connections
@@ -136,6 +167,7 @@ def exercise(args):
             server = launch("upstream", args.backend_cpus,
                             [sys.executable, "-B", ROOT / "tools/async_upstream.py", "--host", BACKEND,
                              "--port", port, "--name", f"node-{i + 1}", "--payloads", "--idle-timeout", 60,
+                             *(["--warmup-gc"] if args.collect_after_warmup else []),
                              *(["--trace-output", out / f"backend-{i}.json"] if args.trace_short else [])],
                             f"backend-{i}.log")
             backends.append(server)
@@ -164,6 +196,7 @@ def exercise(args):
 
         with (out / "samples.jsonl").open("x", encoding="utf-8", buffering=1) as raw:
             last_steady = 0.0
+            gc_pending = args.collect_after_warmup
             while any(client.poll() is None for client in clients):
                 failed = [i for i, c in enumerate(clients) if c.poll() not in (None, 0)]
                 if failed:
@@ -187,10 +220,14 @@ def exercise(args):
                     if row["forwarding"] < connections or any(row[k] for k in (
                             "rejected", "connect_failures", "resize_denied", "backoff", "accept_exhaustion")):
                         raise AssertionError(f"lost sessions at {elapsed:.3f}s")
+                if gc_pending and row["forwarding"] == connections:
+                    gc_pending = not collect_after_warmup(backends, out, start)
+                if gc_pending and time.monotonic() >= start:
+                    raise AssertionError("missed pre-measurement collection")
                 if time.monotonic() < start - 0.2:
                     save(out / "before.json", values)
                 time.sleep(0.75)
-        if not last_steady or duration - 0.25 - last_steady > 1.5 or any(c.returncode for c in clients):
+        if gc_pending or not last_steady or duration - 0.25 - last_steady > 1.5 or any(c.returncode for c in clients):
             raise AssertionError("incomplete sampling or failed client")
         result = merge([out / str(i) / "events.jsonl" for i in range(SHARDS)])
         expected = duration * (burst or 40)
@@ -240,6 +277,8 @@ def main():
     parser.add_argument("--setup-window", type=int, default=24)
     parser.add_argument("--burst", type=int, choices=(0, 256), default=0)
     parser.add_argument("--sample", type=int, default=0)
+    parser.add_argument("--collect-after-warmup", action="store_true",
+                        help="run one extra collection on test backends before the measurement window")
     parser.add_argument("--trace-short", action="store_true", help="correlate load and test backend timings")
     parser.add_argument("--gateway-cpus", default="0-5")
     parser.add_argument("--load-cpus", default="6-9")

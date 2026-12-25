@@ -86,7 +86,8 @@ async def handle_client(
             pass
 
 
-async def run_server(host: str, port: int, node_name: str, *, payloads=None, idle_timeout=30, trace=None) -> None:
+async def run_server(host: str, port: int, node_name: str, *, payloads=None, idle_timeout=30, trace=None,
+                     warmup_gc=False) -> None:
     """启动 asyncio TCP 服务，并在 SIGINT/SIGTERM 到来时停止接受新连接。"""
     server = await asyncio.start_server(
         lambda reader, writer: handle_client(reader, writer, node_name, payloads, idle_timeout, trace),
@@ -103,6 +104,19 @@ async def run_server(host: str, port: int, node_name: str, *, payloads=None, idl
         except NotImplementedError:
             # 某些非 Unix 事件循环不支持信号处理；FluxGate 本身仍限定 Linux。
             pass
+
+    if warmup_gc:
+        import gc
+
+        def collect_once():
+            # 仅用于隔离对照。回调由本进程事件循环执行，正式窗口仍使用正常的自动回收。
+            loop.add_signal_handler(signal.SIGUSR1, lambda: None)
+            start = time.monotonic()
+            gc.collect()
+            end = time.monotonic()
+            print(f"warmup_gc {start} {end}", flush=True)
+
+        loop.add_signal_handler(signal.SIGUSR1, collect_once)
 
     sockets = server.sockets or []
     addresses = ", ".join(str(sock.getsockname()) for sock in sockets)
@@ -121,6 +135,7 @@ def main() -> None:
     parser.add_argument("--payloads", action="store_true", help="enable the fixed 256 KiB test response")
     parser.add_argument("--idle-timeout", type=int, default=30, help="seconds to wait for the next request")
     parser.add_argument("--trace-output", help="record short requests from the isolated test driver")
+    parser.add_argument("--warmup-gc", action="store_true", help="allow the isolated driver to collect once")
     args = parser.parse_args()
     if args.idle_timeout <= 0:
         parser.error("idle-timeout must be positive")
@@ -134,7 +149,7 @@ def main() -> None:
         recorder = Recorder(args.trace_output)
     with recorder as trace:
         asyncio.run(run_server(args.host, args.port, args.name, payloads=payloads,
-                               idle_timeout=args.idle_timeout, trace=trace))
+                               idle_timeout=args.idle_timeout, trace=trace, warmup_gc=args.warmup_gc))
 
 
 if __name__ == "__main__":
