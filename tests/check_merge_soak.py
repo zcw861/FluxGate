@@ -12,6 +12,12 @@ import merge_soak
 
 
 class MergeSoakTest(unittest.TestCase):
+    def test_heartbeat_window(self):
+        # 15秒整轮的边界属于下一轮，16秒时需要再调度84个会话。
+        self.assertEqual(merge_soak.heartbeat_count(15, 1249, 15), 1249)
+        self.assertEqual(merge_soak.heartbeat_count(16, 1249, 15), 1333)
+        self.assertEqual(merge_soak.heartbeat_count(1, 0, 15), 0)
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

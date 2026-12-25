@@ -11,6 +11,11 @@ from pathlib import Path
 PAYLOAD_BYTES = 256 * 1024
 
 
+def heartbeat_count(duration, connections, interval):
+    """按整数秒计算左闭右开区间内的心跳数，避免浮点时刻相减多排最后一次。"""
+    return (duration * connections + interval - 1) // interval
+
+
 def summarize(histogram):
     """按请求数定位第99百分位，桶名是向上取整后的毫秒上界。"""
     count = sum(histogram.values())
@@ -151,7 +156,7 @@ def merge(paths):
                     interval = record["heartbeat_interval"]
                     if type(interval) is not int or interval <= 0:
                         raise ValueError("心跳间隔须为正整数秒")
-                    expected = (duration * regular + interval - 1) // interval
+                    expected = heartbeat_count(duration, regular, interval)
                     if sum(histogram.values()) != expected:
                         raise ValueError("心跳完成数与计划不匹配")
                 if kind == "short" and ("target_short_requests" in record or "short_per_second" in record):

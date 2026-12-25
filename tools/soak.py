@@ -21,7 +21,7 @@ from acceptance import (LOOPBACK, ROOT, add_gateway_arguments, check_gateway, fi
                         gateway_config, gateway_metrics, gateway_options, http_exchange,
                         managed_process, reserve_ports, wait_tcp)
 from baseline import process_sample
-from merge_soak import summarize
+from merge_soak import heartbeat_count, summarize
 from soak_resources import client_source, inspect_resources
 from soak_pacing import paced_requests
 from soak_metrics import check_totals, reclaimed, sessions
@@ -81,11 +81,11 @@ async def open_sessions(port, count, clients, client_addresses, *, host=LOOPBACK
             tasks.create_task(connect())
 
 
-async def heartbeats(clients, *, started, deadline, period, histogram):
+async def heartbeats(clients, *, started, duration, period, histogram):
     lag = Counter()
     # 一条时间线均匀安排所有会话。单个事件循环会在两次await之间独占取号和计数。
     count = len(clients)
-    ticks = iter(range(math.ceil((deadline - started) * count / period)))
+    ticks = iter(range(heartbeat_count(duration, count, period)))
     busy = set()
     available = 1
 
@@ -247,7 +247,7 @@ async def run(args, output):
             async with asyncio.TaskGroup() as tasks:
                 large_load = tasks.create_task(payload_load(large, started=started, duration=args.duration, slow=False))
                 slow_load = tasks.create_task(payload_load(slow, started=started, duration=args.duration, slow=True))
-                heartbeat = tasks.create_task(heartbeats(normal, started=started, deadline=deadline,
+                heartbeat = tasks.create_task(heartbeats(normal, started=started, duration=args.duration,
                                                          period=args.heartbeat_interval, histogram=live))
                 pacing = tasks.create_task(driver(started, short) if driver else
                                            churn(port, started=started, histogram=short, **settings))

@@ -63,7 +63,7 @@ async def run(args, output):
                                                         slow=False, histogram=large))
             slow_load = tasks.create_task(payload_load(slow_clients, started=started, duration=args.duration,
                                                        slow=True, histogram=slow))
-            heartbeat = tasks.create_task(heartbeats(normal, started=started, deadline=deadline,
+            heartbeat = tasks.create_task(heartbeats(normal, started=started, duration=args.duration,
                                                      period=args.heartbeat_interval, histogram=live))
             pacing = tasks.create_task(churn(args.port, started=started, duration=args.duration,
                                              rate=args.short_per_second, burst=args.short_burst,
