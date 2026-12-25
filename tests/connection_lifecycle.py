@@ -410,6 +410,8 @@ def test_connect_retry(binary):
             assert "fluxgate_backend_select_seconds_count 1" in samples()
             assert "fluxgate_upstream_connect_seconds_count 1" in samples()
             assert "fluxgate_first_response_seconds_count 1" in samples()
+            assert "fluxgate_first_upstream_write_seconds_count 1" in samples()
+            assert "fluxgate_forward_to_response_seconds_count 1" in samples()
             assert 'fluxgate_sessions{state="connecting"} 0' in samples()
 
             primary.listen()
@@ -908,6 +910,9 @@ def test_reuse_port(binary):
             for client, upstream in peers:
                 client.sendall(b"x")
                 assert upstream.recv(1) == b"x"
+            # 后端收到最后一个字节时，工作线程可能还未发布本次成功发送的计数。
+            wait_until(lambda: "fluxgate_first_upstream_write_seconds_count 64\n" in
+                       management_get(admin, "/metrics")[2], "missing first upstream writes")
             status, _, body = management_get(admin, "/metrics")
             assert status == 200
             data = dict(line.rsplit(" ", 1) for line in body.splitlines() if line.startswith("fluxgate_"))
@@ -926,13 +931,19 @@ def test_reuse_port(binary):
             assert int(data["fluxgate_ready_io_seconds_count"]) > 0
             assert data["fluxgate_queue_wait_seconds_count"] == "0"
             assert data["fluxgate_backend_select_seconds_count"] == "64"
+            assert data["fluxgate_first_upstream_write_seconds_count"] == "64"
+            assert data["fluxgate_forward_to_response_seconds_count"] == "0"
             with socket.create_connection((ADDRESS, port), timeout=IO_TIMEOUT) as extra:
                 assert extra.recv(1) == b"", "source quota was split across listeners"
             assert limit_count(admin, "source_limit") == 1
             # 来源限额拒绝也消耗一次批次额度，但不能增加实际接管数。
-            updated = dict(line.rsplit(" ", 1) for line in management_get(admin, "/metrics")[2].splitlines()
-                           if line.startswith("fluxgate_"))
-            assert listener_total(updated, "attempts") == 65
+            def rejected_batch():
+                updated = dict(line.rsplit(" ", 1) for line in management_get(admin, "/metrics")[2].splitlines()
+                               if line.startswith("fluxgate_"))
+                return updated if listener_total(updated, "attempts") == 65 else None
+
+            # 拒绝关闭套接字早于批尾发布，等待工作线程完成本批再读接管数。
+            updated = wait_until(rejected_batch, "rejected admission was not counted")
             assert sum(int(updated[f'fluxgate_worker_admitted_total{{worker="{i}"}}']) for i in range(4)) == 64
 
             config = log.with_name("gateway.conf")
@@ -1237,10 +1248,19 @@ def test_latency_metrics(binary):
         #超过一批连续派发，覆盖两个Worker。最后一条连接没有上游业务响应。
         for i in range(18):
             with connection(backend, port) as (client, upstream):
+                # 16条请求后应答、1条后端先发、1条只发请求。多次写入只取首次成功。
+                if i != 16:
+                    for request in (b"a", b"b"):
+                        client.sendall(request)
+                        assert upstream.recv(1) == request
                 if i < 17:
                     for payload in (b"x", b"y"):
                         upstream.sendall(payload)
                         assert client.recv(1) == payload
+                if i == 16:
+                    # 欢迎消息之后的请求不属于首次写回前的转发样本。
+                    client.sendall(b"z")
+                    assert upstream.recv(1) == b"z"
                 client.shutdown(socket.SHUT_WR)
                 assert upstream.recv(1) == b""
                 upstream.shutdown(socket.SHUT_WR)
@@ -1250,7 +1270,8 @@ def test_latency_metrics(binary):
         assert data["fluxgate_latency_sample_interval"] == "1"
         assert data["fluxgate_dispatch_shifts_total"] == "0"
         for name, count in (("queue_wait", 18), ("backend_select", 18), ("upstream_connect", 18),
-                            ("first_response", 17), ("listener_delay", 0), ("listener_work", 0), ("ready_io", 0)):
+                            ("first_response", 17), ("first_upstream_write", 17), ("forward_to_response", 16),
+                            ("listener_delay", 0), ("listener_work", 0), ("ready_io", 0)):
             key = f"fluxgate_{name}_seconds"
             buckets = [int(value) for label, value in data.items() if label.startswith(key + "_bucket{")]
             assert len(buckets) == 21 and buckets == sorted(buckets)
@@ -1299,7 +1320,8 @@ def test_management(binary):
             assert status == 200 and "version=0.0.4" in content_type
             assert "fluxgate_queue_wait_seconds" not in metrics, "sampling should be opt-in"
             assert "fluxgate_worker_admitted_total" not in metrics, "scheduling counters require observation"
-            for prefix in ("fluxgate_worker_listener_", "fluxgate_listener_", "fluxgate_ready_io_"):
+            for prefix in ("fluxgate_worker_listener_", "fluxgate_listener_", "fluxgate_ready_io_",
+                           "fluxgate_first_upstream_write_", "fluxgate_forward_to_response_"):
                 assert prefix not in metrics, "direct listener observations require sampling"
             for sample in (
                 "fluxgate_connection_limit 1",

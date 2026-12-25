@@ -57,6 +57,8 @@ struct ForwardingCounters {
     LatencyHistogram backendSelect;
     LatencyHistogram upstreamConnect;
     LatencyHistogram firstResponse;
+    LatencyHistogram firstUpstreamWrite;
+    LatencyHistogram forwardToResponse;
     LatencyHistogram loopWork;
     //多监听下的事件处理与接入。记录线程实际看到就绪事件之后的用时。
     LatencyHistogram readyIo;

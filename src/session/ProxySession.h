@@ -97,6 +97,7 @@ private:
     ConnectionBudget::Permit connectingPermit_; //异步成功即归还，失败时先关闭上游再归还。
     UniqueFd upstreamFd_;              //选中后端的连接，析构时自动关闭。
     bool upstreamConnecting_;          //后端 connect 是否仍处于 EINPROGRESS 阶段。
+    bool sampledForward_ = false;     //已在首次写回前成功向后端写入过数据。
     bool retried_;                     //同一会话至多切换一次后端。
     BackendLease backend_;             //被选中节点的 RAII 活动连接计数令牌。
     BufferBudget::Reservation buffers_; //在两个ByteBuffer之后析构，覆盖所有构造失败路径。
@@ -107,7 +108,8 @@ private:
     bool clientWriteShutdown_;         //是否已对客户端执行 shutdown(SHUT_WR)。
     bool upstreamWriteShutdown_;       //是否已对后端执行 shutdown(SHUT_WR)。
     int connectError_ = 0;             //上游建连阶段的错误码。
-    std::chrono::steady_clock::time_point createdAt_;    //用于判断后端连接超时。
+    //建连时保存首次尝试起点。连接成功后不再检查建连超时，可复用该字段记录首次转发时刻。
+    std::chrono::steady_clock::time_point phaseStartedAt_;
     std::chrono::steady_clock::time_point lastActivity_; //用于清理空闲连接。
 };
 

@@ -1044,6 +1044,11 @@ void testImmediateRelay() {
     require(response.snapshot().cumulative.back() == 0, "request counted as a response");
     relay(backendPeer.get(), session.upstreamFd(), clientPeer.get());
     require(response.snapshot().cumulative.back() == 1, "first response was not counted");
+    const auto written = metrics.forwardingCounters(0).firstUpstreamWrite.snapshot();
+    const auto reply = metrics.forwardingCounters(0).forwardToResponse.snapshot();
+    require(written.cumulative.back() == 1 && reply.cumulative.back() == 1 &&
+                written.sumNs + reply.sumNs == response.snapshot().sumNs,
+            "first upstream write did not split the response interval exactly");
     auto& secondWorker = metrics.forwardingCounters(1);
     secondWorker.clientToBackend.store(1, std::memory_order_relaxed);
     secondWorker.backendToClient.store(2, std::memory_order_relaxed);

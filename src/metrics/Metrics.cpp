@@ -258,6 +258,8 @@ void Metrics::writePrometheus(std::ostream& stream) const {
     writeStage("fluxgate_backend_select_seconds", &ForwardingCounters::backendSelect);
     writeStage("fluxgate_upstream_connect_seconds", &ForwardingCounters::upstreamConnect);
     writeStage("fluxgate_first_response_seconds", &ForwardingCounters::firstResponse);
+    writeStage("fluxgate_first_upstream_write_seconds", &ForwardingCounters::firstUpstreamWrite);
+    writeStage("fluxgate_forward_to_response_seconds", &ForwardingCounters::forwardToResponse);
     writeStage("fluxgate_ready_io_seconds", &ForwardingCounters::readyIo);
     writeStage("fluxgate_listener_delay_seconds", &ForwardingCounters::listenerDelay);
     writeStage("fluxgate_listener_work_seconds", &ForwardingCounters::listenerWork);

@@ -50,8 +50,8 @@ ProxySession::ProxySession(std::uint64_t id,
       upstreamReadClosed_(false),
       clientWriteShutdown_(false),
       upstreamWriteShutdown_(false),
-      createdAt_(startedAt),
-      lastActivity_(createdAt_) {
+      phaseStartedAt_(startedAt),
+      lastActivity_(phaseStartedAt_) {
     if (!upstreamConnecting_) {
         backend_->recordConnectSuccess();
     }
@@ -82,7 +82,7 @@ void ProxySession::onConnected(LatencyHistogram& latency, std::chrono::steady_cl
     backend_->recordConnectSuccess();
     lastActivity_ = now;
     if (client_.sampled()) {
-        latency.observe(lastActivity_ - createdAt_);
+        latency.observe(lastActivity_ - phaseStartedAt_);
     }
 }
 
@@ -186,11 +186,11 @@ std::chrono::steady_clock::time_point ProxySession::deadline(std::chrono::millis
                                                            std::chrono::seconds idleTimeout) const {
     //建连期间同时受空闲和首次建连的截止时间约束，切换上游不会重置建连计时。
     const auto idleDeadline = lastActivity_ + idleTimeout;
-    return upstreamConnecting_ ? std::min(idleDeadline, createdAt_ + connectTimeout) : idleDeadline;
+    return upstreamConnecting_ ? std::min(idleDeadline, phaseStartedAt_ + connectTimeout) : idleDeadline;
 }
 
 bool ProxySession::connectTimedOut(std::chrono::milliseconds timeout, std::chrono::steady_clock::time_point now) const {
-    return upstreamConnecting_ && now >= createdAt_ + timeout;
+    return upstreamConnecting_ && now >= phaseStartedAt_ + timeout;
 }
 
 SessionResult ProxySession::finishUpstreamConnect(Metrics& metrics, LatencyHistogram& latency,
@@ -278,10 +278,21 @@ bool ProxySession::writeFrom(int fd, ByteBuffer& buffer, ForwardingCounters& for
         if (count > 0) {
             buffer.consume(static_cast<std::size_t>(count));
             touch();
-            //立即转发和EPOLLOUT续写共用此处。仅首次成功写回客户端时结束采样，EAGAIN保留起点。
-            if (client_.sampled() && fd == clientFd()) {
-                forwarding.firstResponse.observe(lastActivity_ - client_.dispatchedAt);
-                client_.latencySampled = false;
+            //立即转发和EPOLLOUT续写共用此处，只计成功发送的首个字节，复用touch的读钟。
+            if (client_.sampled()) {
+                if (fd == clientFd()) {
+                    forwarding.firstResponse.observe(lastActivity_ - client_.dispatchedAt);
+                    //通用TCP允许后端先发欢迎消息，此时没有之前的请求可配对。
+                    if (sampledForward_) {
+                        forwarding.forwardToResponse.observe(lastActivity_ - phaseStartedAt_);
+                    }
+                    client_.latencySampled = false;
+                } else if (!sampledForward_) {
+                    //只在建连已成功且首次写入上游后切换计时起点。短写与续写均不重置。
+                    forwarding.firstUpstreamWrite.observe(lastActivity_ - client_.dispatchedAt);
+                    phaseStartedAt_ = lastActivity_;
+                    sampledForward_ = true;
+                }
             }
             continue;
         }
