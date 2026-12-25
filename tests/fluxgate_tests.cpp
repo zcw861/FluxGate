@@ -41,6 +41,11 @@ thread_local int groupFds[2] = {-1, -1};
 //仅在指定监听首次注册成功后启用，运行中的Worker会依次遇到两次可恢复故障。
 std::atomic<int> retryListener{-1};
 std::atomic<int> registrationFailures{0};
+//在已有连接转发成功后，对下一条新会话的客户端或上游注册注入一次错误。
+std::atomic<int> failedSide{-1};
+std::atomic<int> registrationError{0};
+std::atomic<int> watchedListener{-1};
+std::atomic<int> detachments{0};
 }
 
 extern "C" int __real_epoll_ctl(int epfd, int op, int fd, epoll_event* event);
@@ -49,6 +54,16 @@ extern "C" int __wrap_epoll_ctl(int epfd, int op, int fd, epoll_event* event) {
     if (op == EPOLL_CTL_ADD && fd == retryListener.load() && registrationFailures.load() < 2) {
         errno = registrationFailures.fetch_add(1) == 0 ? ENOMEM : ENOSPC;
         return -1;
+    }
+    if (op == EPOLL_CTL_ADD && event && event->data.u64 > 1) {
+        auto side = static_cast<int>(event->data.u64 & 1U);
+        if (failedSide.compare_exchange_strong(side, -1)) {
+            errno = registrationError.load();
+            return -1;
+        }
+    }
+    if (op == EPOLL_CTL_DEL && fd == watchedListener.load()) {
+        ++detachments;
     }
     return __real_epoll_ctl(epfd, op, fd, event);
 }
@@ -623,7 +638,7 @@ void testBackoffExpiry() {
             "concurrent expiry failed to restore idle state");
 }
 
-void testListenerRegistrationRecovery() {
+void testRegistrationRecovery(int side = -1, int error = 0) {
     using namespace fluxgate;
     const auto endpoint = resolveTcpEndpoint("127.0.0.1", 0);
     UniqueFd backend(createListenSocket(endpoint, 16));
@@ -650,7 +665,7 @@ void testListenerRegistrationRecovery() {
     BackendPool pool({{"test", "127.0.0.1", ntohs(addressOf(backend.get()).sin_port), 1U}});
     Metrics metrics(1);
     ConnectionBudget budget(2), dialing(2);
-    BufferBudget buffers(0);
+    BufferBudget buffers(4 * config.initialBufferBytes());
     AdmissionBackoff backoff;
     ClientAcceptor acceptor(config, metrics, budget, backoff, true);
     const int listener = listeners.front().get();
@@ -659,14 +674,43 @@ void testListenerRegistrationRecovery() {
     auto first = connectClient();
     auto upstream = acceptBackend();
     require(upstream.valid(), "missing existing connection");
-    registrationFailures.store(0);
-    retryListener.store(listener);
-    backoff.pause();
-    worker.wake();
+    if (side < 0) {
+        registrationFailures.store(0);
+        retryListener.store(listener);
+        backoff.pause();
+        worker.wake();
+    } else {
+        //先核对真实收发，确保首条会话的两端均已注册，注入只会命中新会话。
+        char byte;
+        pollfd ready{upstream.get(), POLLIN, 0};
+        require(::send(first.get(), "a", 1, MSG_NOSIGNAL) == 1 &&
+                    ::poll(&ready, 1, 2000) == 1 && ::recv(upstream.get(), &byte, 1, 0) == 1 && byte == 'a',
+                "existing session did not become ready");
+        detachments = 0;
+        watchedListener = listener;
+        registrationError = error;
+        failedSide = side;
+        auto failed = connectClient();
+        auto abandoned = acceptBackend();
+        pollfd closed{failed.get(), POLLIN, 0};
+        require(abandoned.valid() && ::poll(&closed, 1, 2000) == 1 && ::recv(failed.get(), &byte, 1, 0) == 0,
+                "failed session did not release its client");
+    }
     auto next = connectClient();
     auto second = acceptBackend();
     retryListener.store(-1);
-    require(registrationFailures == 2 && second.valid(), "listener did not retry registration");
+    watchedListener = -1;
+    require(second.valid(), "missing recovered session");
+    if (side < 0) {
+        require(registrationFailures == 2, "listener did not retry registration");
+    } else {
+        const int expected = error == ENOMEM || error == ENOSPC ? 1 : 0;
+        require(failedSide == -1 && detachments == expected, "unexpected registration backoff");
+        const auto report = metrics.snapshot();
+        require(report.find("rejected_session_setup=1 ") != std::string::npos &&
+                    report.find("connect_failures=0 ") != std::string::npos,
+                "registration failure was attributed to the backend");
+    }
     require(::send(first.get(), "s", 1, MSG_NOSIGNAL) == 1, "existing client disconnected");
     pollfd data{upstream.get(), POLLIN, 0};
     char value;
@@ -674,7 +718,9 @@ void testListenerRegistrationRecovery() {
             "listener registration failure interrupted a session");
     worker.stop();
     worker.join();
-    require(budget.unused(), "registration recovery leaked permits");
+    require(budget.unused() && dialing.unused() && buffers.inUse() == 0 &&
+                pool.routing()->backends.front().backend->activeConnections() == 0,
+            "registration recovery leaked permits, buffers or upstream leases");
 }
 
 void testWorkerAdmissionOwnership(bool adaptive) {
@@ -1342,7 +1388,10 @@ int main() {
         testBackoffExpiry();
         testDirectWorkerBackoff(1);
         testDirectWorkerBackoff(17);
-        testListenerRegistrationRecovery();
+        testRegistrationRecovery();
+        testRegistrationRecovery(0, ENOMEM);
+        testRegistrationRecovery(1, ENOSPC);
+        testRegistrationRecovery(1, EINVAL);
         testWorkerAdmissionOwnership(false);
         testWorkerAdmissionOwnership(true);
         testTcpSocketFlags();

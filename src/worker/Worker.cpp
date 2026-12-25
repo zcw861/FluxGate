@@ -22,6 +22,18 @@ namespace {
 //会话编号从1开始，编码后的最小事件键为2。0留给eventfd，1留给监听。
 constexpr std::uint64_t listenerKey = 1;
 
+//内核无法再维护监听项时继续拨后端只会反复失败。只暂停新接入，其他会话照常收发。
+bool pauseOnEpollExhaustion(const std::exception& error, AdmissionBackoff& backoff, std::size_t worker) {
+    const auto* cause = dynamic_cast<const std::system_error*>(&error);
+    if (!cause || (cause->code().value() != ENOMEM && cause->code().value() != ENOSPC)) {
+        return false;
+    }
+    if (backoff.pause()) {
+        FG_LOG_WARN("worker=%zu admission deferred after epoll exhaustion: %s", worker, error.what());
+    }
+    return true;
+}
+
 //为epoll/eventfd 系统调用附加errno描述。
 std::runtime_error epollError(const std::string& action) {
     return std::runtime_error(action + ": " + std::strerror(errno));
@@ -300,8 +312,10 @@ void Worker::run() {
             try {
                 updateInterests(entry);
             } catch (const std::exception& error) {
-                FG_LOG_WARN("worker=%zu session=%llu epoll update failed: %s",
-                            index_, static_cast<unsigned long long>(session.id()), error.what());
+                if (!pauseOnEpollExhaustion(error, backoff_, index_)) {
+                    FG_LOG_WARN("worker=%zu session=%llu epoll update failed: %s",
+                                index_, static_cast<unsigned long long>(session.id()), error.what());
+                }
                 closeSession(found, SessionResult::EpollError);
             }
         }
@@ -511,12 +525,16 @@ void Worker::createSession(ClientConnection client) {
         created = inserted.first;
         updateInterests(created->second);
     } catch (const std::exception& error) {
+        //插入成功之后只有两端事件注册可能抛出异常。先发布退避，再回收已注册的一端和全部额度。
+        const bool deferred = created != sessions_.end() && pauseOnEpollExhaustion(error, backoff_, index_);
         if (created != sessions_.end()) {
             sessions_.erase(created);
         }
         metrics_.onRejected(RejectReason::SessionSetup);
-        FG_LOG_ERROR("worker=%zu cannot create session=%llu: %s",
-                     index_, static_cast<unsigned long long>(sessionId), error.what());
+        if (!deferred) {
+            FG_LOG_ERROR("worker=%zu cannot create session=%llu: %s",
+                         index_, static_cast<unsigned long long>(sessionId), error.what());
+        }
         return;
     }
 
