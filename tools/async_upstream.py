@@ -17,13 +17,14 @@ async def handle_client(
     writer: asyncio.StreamWriter,
     node_name: str,
     payloads: Optional[Dict[str, bytes]] = None,
+    idle_timeout: int = 30,
 ) -> None:
     """在一条连接中循环读取 HTTP 请求并按 Connection 语义决定是否复用。"""
     try:
         while True:
             try:
-                # 只需要解析请求行和请求头，因此读取到空行即可。
-                request = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=30.0)
+                # 联合发压时首个心跳需等待统一起点，测试端可单独延长后端读超时。
+                request = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=idle_timeout)
             except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError):
                 break
 
@@ -74,10 +75,10 @@ async def handle_client(
             pass
 
 
-async def run_server(host: str, port: int, node_name: str, *, payloads=None) -> None:
+async def run_server(host: str, port: int, node_name: str, *, payloads=None, idle_timeout=30) -> None:
     """启动 asyncio TCP 服务，并在 SIGINT/SIGTERM 到来时停止接受新连接。"""
     server = await asyncio.start_server(
-        lambda reader, writer: handle_client(reader, writer, node_name, payloads),
+        lambda reader, writer: handle_client(reader, writer, node_name, payloads, idle_timeout),
         host,
         port,
         backlog=4096,
@@ -107,12 +108,15 @@ def main() -> None:
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--name", required=True)
     parser.add_argument("--payloads", action="store_true", help="enable the fixed 256 KiB test response")
+    parser.add_argument("--idle-timeout", type=int, default=30, help="seconds to wait for the next request")
     args = parser.parse_args()
+    if args.idle_timeout <= 0:
+        parser.error("idle-timeout must be positive")
     payloads = None
     if args.payloads:
         from soak_payload import PAYLOAD, PAYLOAD_PATH
         payloads = {PAYLOAD_PATH: PAYLOAD}
-    asyncio.run(run_server(args.host, args.port, args.name, payloads=payloads))
+    asyncio.run(run_server(args.host, args.port, args.name, payloads=payloads, idle_timeout=args.idle_timeout))
 
 
 if __name__ == "__main__":
