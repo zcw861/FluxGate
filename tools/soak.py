@@ -39,8 +39,9 @@ async def exchange(reader, writer, path, histogram, *, keepalive=True, started=N
     if started is None:
         started = time.monotonic()
     async with asyncio.timeout(5):
-        await http_exchange(reader, writer, path, keepalive=keepalive)
+        owner = await http_exchange(reader, writer, path, keepalive=keepalive)
     histogram[math.ceil((time.monotonic() - started) * 1000)] += 1
+    return owner
 
 
 async def connect_client(host, port, source):
@@ -121,7 +122,8 @@ async def heartbeats(clients, *, started, duration, period, histogram):
     return {**summarize(lag), "max_ms": max(lag, default=None)}
 
 
-async def churn(port, *, started, duration, rate, burst, histogram, client_addresses=1, count=0, host=LOOPBACK):
+async def churn(port, *, started, duration, rate, burst, histogram, client_addresses=1, count=0, host=LOOPBACK,
+                trace=None, shard=0):
     sent_lag, scheduled = Counter(), Counter()
 
     async def request(sequence):
@@ -133,7 +135,13 @@ async def churn(port, *, started, duration, rate, burst, histogram, client_addre
             source = client_source(count + sequence % burst, client_addresses)
             reader, writer = await connect_client(host, port, source)
             try:
-                await exchange(reader, writer, f"/short/{sequence}", histogram, keepalive=False, started=began)
+                if trace is None:
+                    await exchange(reader, writer, f"/short/{sequence}", histogram, keepalive=False, started=began)
+                else:
+                    path = f"/short/{shard}/{sequence}"
+                    sent = time.monotonic_ns()
+                    owner = await exchange(reader, writer, path, histogram, keepalive=False, started=began)
+                    trace.requests.append((sequence, owner, round(began * 1e9), sent, time.monotonic_ns()))
                 scheduled[max(0, math.ceil((time.monotonic() - due) * 1000))] += 1
             finally:
                 writer.close()

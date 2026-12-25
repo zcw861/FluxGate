@@ -9,6 +9,8 @@ import argparse
 import asyncio
 import json
 import signal
+import time
+from contextlib import nullcontext
 from typing import Dict, Optional
 
 
@@ -18,6 +20,7 @@ async def handle_client(
     node_name: str,
     payloads: Optional[Dict[str, bytes]] = None,
     idle_timeout: int = 30,
+    trace=None,
 ) -> None:
     """在一条连接中循环读取 HTTP 请求并按 Connection 语义决定是否复用。"""
     try:
@@ -25,6 +28,8 @@ async def handle_client(
             try:
                 # 联合发压时首个心跳需等待统一起点，测试端可单独延长后端读超时。
                 request = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=idle_timeout)
+                if trace is not None:
+                    received = time.monotonic_ns()
             except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError):
                 break
 
@@ -60,6 +65,12 @@ async def handle_client(
                 + b"\r\n"
                 + body
             )
+            # 仅记录专用压测请求的数字编号，不保存业务正文。
+            if trace is not None and path.startswith("/short/"):
+                shard, _, seq = path[7:].partition("/")
+                if (shard.isdecimal() and seq.isdecimal() and len(shard) <= 6 and len(seq) <= 6
+                        and len(trace.requests) < 10000):
+                    trace.requests.append((int(shard), int(seq), received, time.monotonic_ns()))
             writer.write(response)
             await writer.drain()
             if should_close:
@@ -75,10 +86,10 @@ async def handle_client(
             pass
 
 
-async def run_server(host: str, port: int, node_name: str, *, payloads=None, idle_timeout=30) -> None:
+async def run_server(host: str, port: int, node_name: str, *, payloads=None, idle_timeout=30, trace=None) -> None:
     """启动 asyncio TCP 服务，并在 SIGINT/SIGTERM 到来时停止接受新连接。"""
     server = await asyncio.start_server(
-        lambda reader, writer: handle_client(reader, writer, node_name, payloads, idle_timeout),
+        lambda reader, writer: handle_client(reader, writer, node_name, payloads, idle_timeout, trace),
         host,
         port,
         backlog=4096,
@@ -109,6 +120,7 @@ def main() -> None:
     parser.add_argument("--name", required=True)
     parser.add_argument("--payloads", action="store_true", help="enable the fixed 256 KiB test response")
     parser.add_argument("--idle-timeout", type=int, default=30, help="seconds to wait for the next request")
+    parser.add_argument("--trace-output", help="record short requests from the isolated test driver")
     args = parser.parse_args()
     if args.idle_timeout <= 0:
         parser.error("idle-timeout must be positive")
@@ -116,7 +128,13 @@ def main() -> None:
     if args.payloads:
         from soak_payload import PAYLOAD, PAYLOAD_PATH
         payloads = {PAYLOAD_PATH: PAYLOAD}
-    asyncio.run(run_server(args.host, args.port, args.name, payloads=payloads, idle_timeout=args.idle_timeout))
+    recorder = nullcontext()
+    if args.trace_output:
+        from soak_trace import Recorder
+        recorder = Recorder(args.trace_output)
+    with recorder as trace:
+        asyncio.run(run_server(args.host, args.port, args.name, payloads=payloads,
+                               idle_timeout=args.idle_timeout, trace=trace))
 
 
 if __name__ == "__main__":

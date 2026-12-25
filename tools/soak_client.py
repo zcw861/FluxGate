@@ -4,6 +4,7 @@
 import argparse
 import asyncio
 from collections import Counter
+from contextlib import nullcontext
 import ipaddress
 import json
 import math
@@ -28,7 +29,7 @@ def lab_address(value):
     return str(address)
 
 
-async def run(args, output):
+async def run(args, output, trace=None):
     current = asyncio.current_task()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, current.cancel)
     clients = []
@@ -67,7 +68,7 @@ async def run(args, output):
                                                      period=args.heartbeat_interval, histogram=live))
             pacing = tasks.create_task(churn(args.port, started=started, duration=args.duration,
                                              rate=args.short_per_second, burst=args.short_burst,
-                                             histogram=short, host=args.host))
+                                             histogram=short, host=args.host, trace=trace, shard=args.shard))
             await asyncio.sleep(max(0, deadline - time.monotonic()))
         elapsed = time.monotonic() - started
         after = process_sample(Path("/proc/self"))
@@ -116,7 +117,10 @@ def main():
     parser.add_argument("--short-per-second", type=int, default=20)
     parser.add_argument("--short-burst", type=int, default=1)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--trace-short", action="store_true", help="use with the isolated test driver")
     args = parser.parse_args()
+    if args.trace_short and (args.start_monotonic is None or args.short_per_second * args.duration > 10000):
+        parser.error("tracing requires a shared monotonic clock and at most 10000 short requests per client")
     if not args.run_id.strip() or not 0 <= args.shard < args.shards or not 1 <= args.port <= 65535:
         parser.error("specify a run ID, valid client index and gateway port")
     if args.start_monotonic is not None:
@@ -146,7 +150,12 @@ def main():
         log_event(output, "starting", argv={**vars(args), "output": str(args.output)},
                   cpus=sorted(os.sched_getaffinity(0)), ports=plan["ports_per_pair"], fd_required=needed)
         try:
-            asyncio.run(run(args, output))
+            recorder = nullcontext()
+            if args.trace_short:
+                from soak_trace import Recorder
+                recorder = Recorder(args.output / "trace.json")
+            with recorder as trace:
+                asyncio.run(run(args, output, trace))
         except BaseException as error:
             log_event(output, "failed", error=repr(error))
             raise

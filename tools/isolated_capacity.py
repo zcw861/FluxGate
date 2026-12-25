@@ -135,7 +135,8 @@ def exercise(args):
         for i, port in enumerate(ports):
             server = launch("upstream", args.backend_cpus,
                             [sys.executable, "-B", ROOT / "tools/async_upstream.py", "--host", BACKEND,
-                             "--port", port, "--name", f"node-{i + 1}", "--payloads", "--idle-timeout", 60],
+                             "--port", port, "--name", f"node-{i + 1}", "--payloads", "--idle-timeout", 60,
+                             *(["--trace-output", out / f"backend-{i}.json"] if args.trace_short else [])],
                             f"backend-{i}.log")
             backends.append(server)
 
@@ -157,6 +158,8 @@ def exercise(args):
                    "--short-per-second", rate, "--short-burst", rate if burst else 1,
                    "--large-sessions", int(i < 4), "--slow-sessions", int(i >= 4),
                    "--connections", connections // SHARDS, "--output", out / str(i)]
+            if args.trace_short:
+                cmd.append("--trace-short")
             clients.append(launch(f"client-{i}", args.load_cpus, cmd, f"client-{i}.log"))
 
         with (out / "samples.jsonl").open("x", encoding="utf-8", buffering=1) as raw:
@@ -213,6 +216,15 @@ def exercise(args):
             raise AssertionError("gateway did not stop cleanly")
         final = final_gateway_metrics(out / "gateway.log")
         check_totals(final, connections + expected)
+        if args.trace_short:
+            from soak_trace import report
+            # 等测试后端退出并落盘，才能核对每个客户端请求和对应的后端。
+            for server in backends:
+                server.terminate()
+            for server in backends:
+                if server.wait(timeout=12):
+                    raise AssertionError("tracing backend stopped abnormally")
+            save(out / "trace-summary.json", report(out, SHARDS, endpoints, expected // SHARDS))
         save(out / "networks-after.json", {name: network_info(prefix) for name, prefix in networks.items()})
         save(out / "summary.json", result | {"final": final})
         print(json.dumps(result), flush=True)
@@ -228,6 +240,7 @@ def main():
     parser.add_argument("--setup-window", type=int, default=24)
     parser.add_argument("--burst", type=int, choices=(0, 256), default=0)
     parser.add_argument("--sample", type=int, default=0)
+    parser.add_argument("--trace-short", action="store_true", help="correlate load and test backend timings")
     parser.add_argument("--gateway-cpus", default="0-5")
     parser.add_argument("--load-cpus", default="6-9")
     parser.add_argument("--backend-cpus", default="10-11")

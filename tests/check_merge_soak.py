@@ -9,6 +9,42 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import merge_soak
+import soak_trace
+
+
+class TraceTest(unittest.TestCase):
+    def setUp(self):
+        # 两个发压端的请求序号重复，按分组和序号匹配，后端记录故意倒序。
+        self.clients = [{"requests": [(0, "b", 0, 1_000_000, end)]}
+                        for end in (81_000_000, 80_000_000)]
+        self.backends = {"b": {"requests": [(1, 0, 3_000_000, 4_000_000), (0, 0, 5_000_000, 7_000_000)],
+                               "gc_ns": [(2_000_000, 4_000_000, 1_500_000, 1)]}}
+
+    def test_stage_boundaries(self):
+        result = soak_trace.summarize(self.clients, self.backends, 1)
+        self.assertEqual(result["over_80ms"], 1)
+        self.assertEqual(result["over_80ms_with_backend_gc"], 1)
+        self.assertEqual(result["stages"]["to_backend"]["p99_ms"], 4)
+        self.assertEqual(result["stages"]["total"]["mean_ms"], 80.5)
+        self.backends["other"] = self.backends.pop("b")
+        with self.assertRaises(ValueError):
+            soak_trace.summarize(self.clients, self.backends, 1)
+
+    def test_missing_duplicate_or_reversed(self):
+        rows = self.backends["b"]["requests"]
+        for bad in (rows[:1], rows + rows, [rows[0], (0, 0, 0, 4_000_000)]):
+            self.backends["b"]["requests"] = bad
+            with self.assertRaises(ValueError):
+                soak_trace.summarize(self.clients, self.backends, 1)
+
+    def test_callback_removed_on_exception(self):
+        import gc
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = soak_trace.Recorder(Path(tmp) / "events.json")
+            with self.assertRaises(RuntimeError), rec:
+                self.assertIn(rec.collect, gc.callbacks)
+                raise RuntimeError("cancel")
+            self.assertNotIn(rec.collect, gc.callbacks)
 
 
 class MergeSoakTest(unittest.TestCase):
