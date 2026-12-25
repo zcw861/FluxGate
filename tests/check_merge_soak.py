@@ -28,6 +28,8 @@ class MergeSoakTest(unittest.TestCase):
                    long={"requests": 99, "p99_ms_upper_bound": 2},
                    short={"requests": 0, "p99_ms_upper_bound": None})
         row.update(overrides)
+        if "window_start_monotonic" in overrides:
+            del row["window_start_unix"], row["window_end_unix"]
         path.write_text('{"event":"starting"}\n' + json.dumps(row) + "\n", encoding="utf-8")
 
     def test_client_percentile_from_all_requests(self):
@@ -71,6 +73,67 @@ class MergeSoakTest(unittest.TestCase):
         self.write(self.a, 0, heartbeat_interval=3, window_end_unix=102)
         with self.assertRaises(ValueError):
             merge_soak.merge([self.a, self.b])
+
+    def mixed(self, path, index, **overrides):
+        # 两秒内4条普通连接各心跳一次，5条大包和1条慢读分别完成10与2个响应。
+        row = dict(window_start_monotonic=123.125, window_end_monotonic=125.125,
+                   window_kind="monotonic", connections=10, heartbeat_sessions=4, heartbeat_interval=2,
+                   long_histogram_ms={"1": 4}, long={"requests": 4, "p99_ms_upper_bound": 1},
+                   large_histogram_ms={"5": 10}, slow_histogram_ms={"150": 2},
+                   large=dict(sessions=5, requests=10, bytes=10 * 262144, p99_ms_upper_bound=5),
+                   slow=dict(sessions=1, requests=2, bytes=2 * 262144, p99_ms_upper_bound=150),
+                   short_per_second=3, target_short_requests=6,
+                   short_histogram_ms={"3": 6}, short=dict(requests=6, p99_ms_upper_bound=3))
+        self.write(path, index, **{**row, **overrides})
+
+    def test_monotonic_mixed_weighted_percentiles(self):
+        self.mixed(self.a, 0, connections=55,
+                   large_histogram_ms={"5": 99, "20": 1},
+                   large=dict(sessions=50, requests=100, bytes=100 * 262144, p99_ms_upper_bound=5))
+        self.mixed(self.b, 1, large_histogram_ms={"5": 9, "10": 1},
+                   large=dict(sessions=5, requests=10, bytes=10 * 262144, p99_ms_upper_bound=10))
+        result = merge_soak.merge([self.a, self.b])
+        self.assertEqual(result["window_kind"], "monotonic")
+        self.assertEqual(result["window_start_monotonic"], 123.125)
+        self.assertNotIn("window_start_unix", result)
+        self.assertEqual(result["connections"], 65)
+        self.assertEqual(result["heartbeat_sessions"], 8)
+        self.assertEqual(result["long"]["requests"], 8)
+        self.assertEqual(result["short"]["requests"], 12)
+        self.assertEqual(result["large"], dict(sessions=55, requests=110, bytes=110 * 262144,
+                                               p99_ms_upper_bound=10))
+        self.assertEqual(result["large_histogram_ms"], {5: 108, 10: 1, 20: 1})
+        self.assertEqual(result["slow"], dict(sessions=2, requests=4, bytes=4 * 262144,
+                                              p99_ms_upper_bound=150))
+
+    def test_reject_clock_mix_and_different_monotonic_start(self):
+        self.mixed(self.a, 0)
+        self.write(self.b, 1, window_start_unix=123.125, window_end_unix=125.125)
+        with self.assertRaises(ValueError):
+            merge_soak.merge([self.a, self.b])
+        for fields in [dict(window_kind="scheduled"), dict(window_start_monotonic=123.25),
+                       dict(window_start_monotonic=124.125, window_end_monotonic=126.125),
+                       dict(window_start_monotonic=float("inf"))]:
+            self.mixed(self.b, 1, **fields)
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                merge_soak.merge([self.a, self.b])
+        with self.assertRaises(ValueError):
+            merge_soak.planned_window(dict(window_start_unix=123, window_end_unix=125,
+                                           window_start_monotonic=123, window_end_monotonic=125))
+
+    def test_reject_missing_or_inconsistent_traffic(self):
+        self.mixed(self.a, 0)
+        for fields in [dict(heartbeat_sessions=5), dict(connections=11),
+                       dict(heartbeat_interval=1), dict(short_per_second=2),
+                       dict(target_short_requests=5), dict(large_histogram_ms=None),
+                       dict(slow_histogram_ms={"151": 2}),
+                       dict(large=dict(sessions=5, requests=10, bytes=1, p99_ms_upper_bound=5)),
+                       dict(slow=dict(sessions=2, requests=2, bytes=2 * 262144, p99_ms_upper_bound=150)),
+                       dict(slow_histogram_ms={"150": 1},
+                            slow=dict(sessions=1, requests=1, bytes=262144, p99_ms_upper_bound=150))]:
+            self.mixed(self.b, 1, **fields)
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                merge_soak.merge([self.a, self.b])
 
     def test_reject_partial_failed_and_duplicate_events(self):
         data = self.b.read_text(encoding="utf-8")

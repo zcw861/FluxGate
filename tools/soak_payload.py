@@ -5,12 +5,12 @@ from collections import Counter
 import math
 import time
 
-from merge_soak import summarize
+from merge_soak import PAYLOAD_BYTES, summarize
 
 
 PAYLOAD_PATH = "/fixture/payload"
 BLOCK = bytes(range(256)) * 16
-PAYLOAD = BLOCK * 64
+PAYLOAD = BLOCK * (PAYLOAD_BYTES // len(BLOCK))
 REQUEST = f"GET {PAYLOAD_PATH} HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n".encode("ascii")
 
 
@@ -27,9 +27,10 @@ async def read_payload(reader, slow):
             await asyncio.sleep(0.002)
 
 
-async def payload_load(clients, *, started, duration, slow):
+async def payload_load(clients, *, started, duration, slow, histogram=None):
     # 复用已预热的连接，每个会话每秒一次，在一秒内错开。调度落后一整秒时该轮失败。
-    latencies = Counter()
+    # 多个发压端合并时需要各毫秒桶原始数量，本机单独运行只取摘要。
+    latencies = Counter() if histogram is None else histogram
 
     async def transfer(position, reader, writer):
         for second in range(duration):
