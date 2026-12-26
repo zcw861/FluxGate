@@ -25,6 +25,8 @@ std::atomic<int> retryListener{-1};
 std::atomic<int> registrationFailures{0};
 //在已有连接转发成功后，对下一条新会话的客户端或上游注册注入一次错误。
 std::atomic<int> failedSide{-1};
+//仅在指定新会话的两个端点都注册后，令该Worker下一次内存分配失败。
+std::atomic<bool> failTimerAllocation{false};
 std::atomic<int> registrationError{0};
 std::atomic<int> watchedListener{-1};
 std::atomic<int> detachments{0};
@@ -103,6 +105,13 @@ extern "C" int __wrap_epoll_ctl(int epfd, int op, int fd, epoll_event* event) {
         if (failedSide.compare_exchange_strong(side, -1)) {
             errno = registrationError.load();
             return -1;
+        }
+        if ((event->data.u64 & 1U) && failTimerAllocation.exchange(false)) {
+            const int result = __real_epoll_ctl(epfd, op, fd, event);
+            if (result == 0) {
+                failAllocationAt = 1;
+            }
+            return result;
         }
     }
     if (op == EPOLL_CTL_DEL && fd == watchedListener.load()) {
@@ -211,6 +220,13 @@ char receiveByte(const fluxgate::UniqueFd& target) {
     return value;
 }
 
+void requireEndOfStream(const fluxgate::UniqueFd& target, const char* message) {
+    //对端发FIN时可读，仍需确认读到EOF。错误事件或意外数据都不能当成正常回收。
+    pollfd ready{target.get(), POLLIN, 0};
+    char byte{};
+    require(::poll(&ready, 1, 2000) == 1 && ::recv(target.get(), &byte, 1, MSG_DONTWAIT) == 0, message);
+}
+
 void transferByte(const fluxgate::UniqueFd& source, const fluxgate::UniqueFd& target, char expected) {
     require(::send(source.get(), &expected, 1, MSG_NOSIGNAL) == 1 && receiveByte(target) == expected,
             "session did not forward the expected byte");
@@ -283,7 +299,7 @@ void testSharedPauseWhileForwarding() {
             "shared pause leaked permits, buffers or upstream leases");
 }
 
-enum class RecoveryFault { Listener, Client, Upstream, FirstBuffer, SecondBuffer, Connect, Session, Index };
+enum class RecoveryFault { Listener, Client, Upstream, FirstBuffer, SecondBuffer, Connect, Session, Index, Timer };
 
 void testSessionRecovery(RecoveryFault fault, int error = 0) {
     using namespace fluxgate;
@@ -308,6 +324,7 @@ void testSessionRecovery(RecoveryFault fault, int error = 0) {
     allocationFailures = 0;
     const bool retryRegistration = fault == RecoveryFault::Listener;
     const bool connectError = fault == RecoveryFault::Connect;
+    const bool timer = fault == RecoveryFault::Timer;
     const int allocation = fault == RecoveryFault::Session ? 1 : (fault == RecoveryFault::Index ? 2 : 0);
     const int buffer = fault == RecoveryFault::FirstBuffer ? 1 : (fault == RecoveryFault::SecondBuffer ? 2 : 0);
     if (retryRegistration) {
@@ -326,14 +343,19 @@ void testSessionRecovery(RecoveryFault fault, int error = 0) {
         }
         bufferBytes = config.initialBufferBytes();
         failBufferAt = buffer;
+        //保留首条已连通的会话，第二条注册时触发堆扩容，失败后第一条仍须可用。
+        failTimerAllocation.store(timer);
         auto failed = connectLoopback(address);
         if (!connectError) {
-            acceptUpstream(backend.get());
+            //保留后端这一侧直到网关主动关闭，避免测试自己先关闭后端而掩盖未释放的端点。
+            auto failedUpstream = acceptUpstream(backend.get());
+            requireEndOfStream(failedUpstream, "failed session did not release its upstream");
         }
-        char byte;
-        pollfd closed{failed.get(), POLLIN, 0};
-        require(::poll(&closed, 1, 2000) == 1 && ::recv(failed.get(), &byte, 1, 0) == 0,
-                "failed session did not release its client");
+        requireEndOfStream(failed, "failed session did not release its client");
+        if (timer) {
+            //堆扩容失败不得破坏先前会话。先验证旧连接，再尝试接入下一条。
+            transferByte(upstream, first, 'b');
+        }
     }
     auto next = connectLoopback(address);
     auto second = acceptUpstream(backend.get());
@@ -352,9 +374,9 @@ void testSessionRecovery(RecoveryFault fault, int error = 0) {
                     pool.routing()->backends.front().backend->failedConnections() == 0,
                 "local memory failure marked the backend as faulty");
     } else {
-        const int expected = buffer || allocation || error == ENOMEM || error == ENOSPC ? 1 : 0;
+        const int expected = buffer || allocation || timer || error == ENOMEM || error == ENOSPC ? 1 : 0;
         require(failedSide == -1 && failBufferAt == 0 && watchedUpstreamPort == 0 &&
-                    allocationFailures == (allocation ? 1 : 0),
+                    !failTimerAllocation && allocationFailures == (allocation || timer ? 1 : 0),
                 "session fault was not injected");
         require(detachments == expected, "unexpected session setup backoff");
         const auto report = metrics.snapshot();
@@ -389,6 +411,7 @@ int main() {
         testSessionRecovery(RecoveryFault::Connect);
         testSessionRecovery(RecoveryFault::Session);
         testSessionRecovery(RecoveryFault::Index);
+        testSessionRecovery(RecoveryFault::Timer);
     } catch (const std::exception& error) {
         std::cerr << "admission recovery failure: " << error.what() << '\n';
         return 1;
