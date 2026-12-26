@@ -9,4 +9,8 @@ if(Python3_Interpreter_FOUND)
              COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/check_peer.py"
                      "$<TARGET_FILE:fluxgate_burst_peer>")
     set_tests_properties(fluxgate_burst_peer_io PROPERTIES TIMEOUT 20)
+    add_test(NAME fluxgate_burst_measurement
+             COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/check_driver.py"
+                     "$<TARGET_FILE:fluxgate>" "$<TARGET_FILE:fluxgate_burst_peer>")
+    set_tests_properties(fluxgate_burst_measurement PROPERTIES TIMEOUT 60)
 endif()
