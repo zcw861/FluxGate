@@ -24,6 +24,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 find_package(Python3 QUIET COMPONENTS Interpreter)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_subdirectory(upstream)
+endif()
 if(Python3_Interpreter_FOUND)
     add_test(NAME fluxgate_capacity_timing
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/capacity_timing.py")
