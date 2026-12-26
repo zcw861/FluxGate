@@ -19,6 +19,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set_target_properties(fluxgate_trace PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
     target_link_libraries(fluxgate_trace PRIVATE fluxgate_core)
     target_link_options(fluxgate_trace PRIVATE
+        "LINKER:--wrap=listen" "LINKER:--wrap=epoll_wait"
         "LINKER:--wrap=accept4" "LINKER:--wrap=connect" "LINKER:--wrap=recv" "LINKER:--wrap=send")
     fluxgate_set_warnings(fluxgate_trace)
 endif()

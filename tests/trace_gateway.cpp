@@ -4,10 +4,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <netinet/in.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#include "burst/ReceiveStamp.h"
 
 namespace {
 
@@ -17,21 +19,28 @@ long long nowNs() {
     return value.tv_sec * 1000000000LL + value.tv_nsec;
 }
 
+constexpr unsigned loopbackClient = 9;
+
 struct Sample {
-    unsigned endpoint; //客户端所在子网编号1至8，或后端服务端口29001至29016。
+    unsigned endpoint; //隔离客户端编号1至8、回环客户端编号9，或后端服务端口。
     unsigned port;     //连接发起侧的临时端口。
     long long opened;
     long long read;
     long long sent;
+    long long acceptWake;
+    long long kernelReceive;
+    long long readWake;
 };
 
 //隔离实验固定使用四线程多监听。接入、连接后端、收发均在同一线程，线程退出才写文件。
 struct Trace {
     const char* directory = std::getenv("FLUXGATE_TEST_TRACE");
+    const bool local = directory && std::getenv("FLUXGATE_TEST_BURST");
     long long start = 0;
-    //10万条长连接约20万个fd。正式窗口最多5120条短连接，每条有两个端点。
+    long long wake = 0;
+    //隔离实验约20万个fd。回环实验含最多8192条短连接，两个端点均需记录。
     static constexpr int fdLimit = 262144;
-    static constexpr unsigned capacity = 16384;
+    static constexpr unsigned capacity = 18432;
     std::uint16_t slots[fdLimit]{};
     Sample records[capacity + 1]{};
     unsigned count = 0;
@@ -57,9 +66,15 @@ struct Trace {
         }
         for (unsigned i = 1; i <= count; ++i) {
             const Sample& row = records[i];
-            std::fprintf(out, "%u,%u,%lld,%lld,%lld\n", row.endpoint, row.port, row.opened, row.read, row.sent);
+            if (local) {
+                std::fprintf(out, "%u,%u,%lld,%lld,%lld,%lld,%lld,%lld\n", row.endpoint, row.port, row.opened,
+                             row.read, row.sent, row.acceptWake, row.kernelReceive, row.readWake);
+            } else {
+                std::fprintf(out, "%u,%u,%lld,%lld,%lld\n", row.endpoint, row.port, row.opened, row.read, row.sent);
+            }
         }
-        if (std::fclose(out) || overflow) {
+        const bool failed = std::ferror(out) != 0;
+        if (std::fclose(out) || failed || overflow) {
             std::fprintf(stderr, "incomplete gateway trace\n");
             std::abort();
         }
@@ -71,7 +86,7 @@ struct Trace {
             return;
         }
         //复用相同fd时只替换索引，之前那条连接的时刻仍可由离线程序核对。
-        records[++count] = {endpoint, port, timestamp, 0, 0};
+        records[++count] = {endpoint, port, timestamp, 0, 0, wake, 0, 0};
         slots[fd] = static_cast<std::uint16_t>(count);
     }
 
@@ -84,10 +99,31 @@ thread_local Trace trace;
 
 }
 
+extern "C" int __real_listen(int, int);
+extern "C" int __real_epoll_wait(int, epoll_event*, int, int);
 extern "C" int __real_accept4(int, sockaddr*, socklen_t*, int);
 extern "C" int __real_connect(int, const sockaddr*, socklen_t);
 extern "C" ssize_t __real_recv(int, void*, std::size_t, int);
 extern "C" ssize_t __real_send(int, const void*, std::size_t, int);
+
+//仅给显式选择回环计时的测试进程设置监听选项，子连接从监听端继承。
+extern "C" int __wrap_listen(int fd, int backlog) {
+    if (trace.local) {
+        const int enabled = 1;
+        if (::setsockopt(fd, SOL_SOCKET, SO_TIMESTAMPNS, &enabled, sizeof(enabled)) < 0) {
+            return -1;
+        }
+    }
+    return __real_listen(fd, backlog);
+}
+
+extern "C" int __wrap_epoll_wait(int fd, epoll_event* events, int count, int timeout) {
+    const int ready = __real_epoll_wait(fd, events, count, timeout);
+    if (ready > 0 && trace.local) {
+        trace.wake = nowNs();
+    }
+    return ready;
+}
 
 extern "C" int __wrap_accept4(int listener, sockaddr* address, socklen_t* length, int flags) {
     const int fd = __real_accept4(listener, address, length, flags);
@@ -96,7 +132,9 @@ extern "C" int __wrap_accept4(int listener, sockaddr* address, socklen_t* length
         const auto* peer = reinterpret_cast<const sockaddr_in*>(address);
         const auto ip = ntohl(peer->sin_addr.s_addr);
         const unsigned source = (ip >> 8U) & 255U;
-        if (trace.directory && now >= trace.start && (ip & 0xffff00ffU) == 0x0a490002U &&
+        if (trace.local && ip == INADDR_LOOPBACK) {
+            trace.open(fd, loopbackClient, ntohs(peer->sin_port), now);
+        } else if (trace.directory && now >= trace.start && (ip & 0xffff00ffU) == 0x0a490002U &&
             source >= 1 && source <= 8) {
             trace.open(fd, source, ntohs(peer->sin_port), now);
         }
@@ -111,8 +149,9 @@ extern "C" int __wrap_connect(int fd, const sockaddr* address, socklen_t length)
         const auto now = nowNs();
         const auto* peer = reinterpret_cast<const sockaddr_in*>(address);
         const unsigned port = ntohs(peer->sin_port);
-        if (trace.directory && now >= trace.start && ntohl(peer->sin_addr.s_addr) == 0x0a490902U &&
-            port >= 29001 && port <= 29016) {
+        const auto ip = ntohl(peer->sin_addr.s_addr);
+        const bool isolated = ip == 0x0a490902U && port >= 29001 && port <= 29016;
+        if (trace.directory && now >= trace.start && (isolated || (trace.local && ip == INADDR_LOOPBACK))) {
             sockaddr_in local{};
             socklen_t size = sizeof(local);
             if (::getsockname(fd, reinterpret_cast<sockaddr*>(&local), &size) == 0) {
@@ -125,12 +164,16 @@ extern "C" int __wrap_connect(int fd, const sockaddr* address, socklen_t length)
 }
 
 extern "C" ssize_t __wrap_recv(int fd, void* data, std::size_t length, int flags) {
-    const auto rc = __real_recv(fd, data, length, flags);
-    if (rc > 0 && !(flags & MSG_PEEK)) {
-        auto* row = trace.find(fd);
-        if (row && !row->read) {
-            row->read = nowNs();
-        }
+    auto* row = trace.find(fd);
+    if (!row || row->read || (flags & MSG_PEEK)) {
+        return __real_recv(fd, data, length, flags);
+    }
+    const auto rc = trace.local && row->endpoint == loopbackClient
+        ? burst::receive(fd, data, length, flags, row->kernelReceive)
+        : __real_recv(fd, data, length, flags);
+    if (rc > 0) {
+        row->read = nowNs();
+        row->readWake = trace.wake;
     }
     return rc;
 }

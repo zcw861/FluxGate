@@ -2,7 +2,7 @@
 """只对本轮启动的回环网关、后端和发压端做短连接集中接入实验。"""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import hashlib
 import json
 import multiprocessing as mp
@@ -14,6 +14,9 @@ import socket
 import subprocess
 import sys
 
+from unittest.mock import patch
+
+from gateway import calibrate
 from report import analyze, summarize
 from traffic import WIDTH, PERIOD_NS, busy, echo, execute, load, now, python_peer, require
 
@@ -128,7 +131,11 @@ def measure(args, cpus, case, directory):
             with ExitStack() as stack:
                 held = [stack.enter_context(lifecycle.connection(listener, port)) for _ in range(held_count)]
                 snapshot(gateway.pid, admin, held_count, baseline)
+                if args.trace_gateway:
+                    before = calibrate()
                 start = drive(directory, listener, port, held, cpus, count, args.cpp_peer)
+                if args.trace_gateway:
+                    save(directory / "clocks.json", dict(before=before, after=calibrate(), port=listener.getsockname()[1]))
                 snapshot(gateway.pid, admin, held_count, baseline)
                 # 交替由两端先关闭写方向，再验证对端已收到完整EOF。
                 for direction in (0, 1):
@@ -160,12 +167,15 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--cpp-peer", type=Path, help="Linux fluxgate_burst_peer binary, defaults to Python")
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--trace-gateway", action="store_true", help="record Linux kernel receive timestamps")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--batches", type=int, default=16)
     args = parser.parse_args()
     if args.rounds < 1 or not 1 <= args.batches <= 32:
         parser.error("use positive rounds and 1..32 batches")
     args.binary = args.binary.resolve(strict=True)
+    if args.trace_gateway and args.binary.name != "fluxgate_trace":
+        parser.error("--trace-gateway needs fluxgate_trace")
     if args.cpp_peer:
         args.cpp_peer = args.cpp_peer.resolve(strict=True)
     cpus = cpu_groups()
@@ -181,7 +191,10 @@ def main():
     runs = []
     for turn in range(1, args.rounds + 1):
         for case in ("burst", "skew"):
-            row = measure(args, cpus, case, args.output / f"{turn}-{case}")
+            directory = args.output / f"{turn}-{case}"
+            trace = {"FLUXGATE_TEST_TRACE": str(directory.resolve()), "FLUXGATE_TEST_BURST": "1"}
+            with patch.dict(os.environ, trace) if args.trace_gateway else nullcontext():
+                row = measure(args, cpus, case, directory)
             runs.append(row)
             times = row["p99_ms"]
             print(turn, case, "P99 ms", "new", times["new"], "echo", times["echo"], flush=True)

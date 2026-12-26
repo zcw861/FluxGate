@@ -5,6 +5,7 @@ import csv
 import json
 from statistics import median
 
+from gateway import GatewayTimeline
 from traffic import WIDTH, PERIOD_NS, require
 
 
@@ -23,6 +24,7 @@ def intervals(directory, start, count):
     with (directory / "peer.csv").open(newline="") as source:
         peers = [list(map(int, row)) for row in csv.reader(source)]
     require(len(clients) == len(peers) == count, "incomplete burst")
+    gateway = GatewayTimeline(directory) if (directory / "clocks.json").exists() else None
     for i, (client, peer) in enumerate(zip(clients, peers)):
         seq, port, begin, sent, received, done = client
         key, upstream, opened, data, eof, reply = peer
@@ -30,7 +32,8 @@ def intervals(directory, start, count):
         require(i == seq == key and port and upstream, f"wrong endpoints for request {i}")
         require(planned <= begin <= sent <= data <= eof <= reply <= received <= done and
                 begin <= opened <= data, f"invalid event order for request {i}")
-        yield dict(batch=i // WIDTH + 1, lateness=begin - planned, new=done - begin, planned=done - planned,
+        spans = gateway.measure(client, peer) if gateway else {}
+        yield dict(**spans, batch=i // WIDTH + 1, lateness=begin - planned, new=done - begin, planned=done - planned,
                    begin_to_send=sent - begin, send_to_peer_read=data - sent, read_to_eof=eof - data,
                    eof_to_reply=reply - eof, reply_to_client=received - reply, client_to_eof=done - received)
 
@@ -49,15 +52,16 @@ def analyze(directory, start, count):
     fields = ("begin_to_send", "send_to_peer_read", "read_to_eof", "eof_to_reply", "reply_to_client", "client_to_eof")
     slow = sorted(rows, key=lambda r: -r["new"])[:len(rows) // 100 + 1]
     stages = Counter(max(fields, key=row.get) for row in slow)
+    timed = [key for key in rows[0] if key != "batch"]
     batches = []
     for offset in range(0, count, WIDTH):
         batch = rows[offset:offset + WIDTH]
         batches.append({key: p99_ms(row[key] for row in batch) for key in ("new", "planned", "lateness")})
     return dict(requests=count, echo_samples=len(rtt), verified_bytes_each_way=count * 8 + len(probes) + payload,
-                p99_ms={**{key: p99_ms(row[key] for row in rows) for key in ("new", "planned", "lateness", *fields)},
+                p99_ms={**{key: p99_ms(row[key] for row in rows) for key in timed},
                         "echo": p99_ms(rtt)}, batch_p99_ms=batches,
                 tail=dict(count=len(slow), batches=Counter(row["batch"] for row in slow),
-                          longest_stage=stages, median_ms={k: median(r[k] for r in slow) / 1e6 for k in fields}))
+                          longest_stage=stages, median_ms={k: median(r[k] for r in slow) / 1e6 for k in timed}))
 
 
 def summarize(runs):

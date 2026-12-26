@@ -10,6 +10,35 @@ from report import analyze
 from traffic import WIDTH
 
 
+def check_stamps():
+    from gateway import clock_offset, stages
+
+    before = {"offset_ns": 1_000_000, "span_ns": 100}
+    offset = clock_offset(before, before)
+    client = [0, 38100, 10, 12, 90, 91]
+    peer = [0, 49100, 52, 61, 62, 63]
+    upstream = [46, 70, 60, 22, 0, 68]
+    # 收包时刻分别在接入之前、接入之后和本轮工作循环已经唤醒之后。
+    for arrival, expected in ((20, (20, 10, 6)), (43, (0, 7, 6)), (52, (0, 0, 4))):
+        inbound = [40, 56, 73, 8, offset + arrival, 50]
+        result = stages(client, peer, inbound, upstream, offset)
+        parts = tuple(result[k] for k in ("data_before_accept", "ready_to_poll_return", "in_batch_before_read"))
+        if parts != expected or sum(parts) != result["kernel_to_read"] or result["batch_before_accept"] != 30:
+            raise AssertionError(result)
+    for stamp in (0, offset + 11, offset + 57):
+        try:
+            stages(client, peer, [40, 56, 73, 8, stamp, 50], upstream, offset)
+        except AssertionError:
+            continue
+        raise AssertionError("invalid receive timestamp accepted")
+    for after in (dict(before, offset_ns=1_050_000), dict(before, span_ns=50_000)):
+        try:
+            clock_offset(before, after)
+        except AssertionError:
+            continue
+        raise AssertionError("unreliable clock calibration accepted")
+
+
 def check(binary, peer):
     with tempfile.TemporaryDirectory() as name:
         output = Path(name) / "run"
@@ -42,5 +71,6 @@ def check(binary, peer):
 
 
 if __name__ == "__main__":
+    check_stamps()
     check(sys.argv[1], None)
     check(sys.argv[1], sys.argv[2])
