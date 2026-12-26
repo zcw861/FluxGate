@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <iostream>
 #include <memory>
+#include <new>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sstream>
@@ -46,6 +47,24 @@ std::atomic<int> failedSide{-1};
 std::atomic<int> registrationError{0};
 std::atomic<int> watchedListener{-1};
 std::atomic<int> detachments{0};
+//只对新会话的第一个或第二个初始缓冲注入一次失败，不消耗进程的实际可用内存。
+std::atomic<std::size_t> bufferBytes{0};
+std::atomic<int> failBufferAt{0};
+}
+
+#if defined(__LP64__)
+extern "C" void* __real__Znam(std::size_t);
+extern "C" void* __wrap__Znam(std::size_t bytes) {
+    const auto allocate = __real__Znam;
+#else
+extern "C" void* __real__Znaj(std::size_t);
+extern "C" void* __wrap__Znaj(std::size_t bytes) {
+    const auto allocate = __real__Znaj;
+#endif
+    if (bytes == bufferBytes && failBufferAt > 0 && failBufferAt.fetch_sub(1) == 1) {
+        throw std::bad_alloc();
+    }
+    return allocate(bytes);
 }
 
 extern "C" int __real_epoll_ctl(int epfd, int op, int fd, epoll_event* event);
@@ -638,7 +657,9 @@ void testBackoffExpiry() {
             "concurrent expiry failed to restore idle state");
 }
 
-void testRegistrationRecovery(int side = -1, int error = 0) {
+enum class RecoveryFault { Listener, Client, Upstream, FirstBuffer, SecondBuffer };
+
+void testSessionRecovery(RecoveryFault fault, int error = 0) {
     using namespace fluxgate;
     const auto endpoint = resolveTcpEndpoint("127.0.0.1", 0);
     UniqueFd backend(createListenSocket(endpoint, 16));
@@ -662,6 +683,7 @@ void testRegistrationRecovery(int side = -1, int error = 0) {
         return UniqueFd(::accept4(backend.get(), nullptr, nullptr, SOCK_CLOEXEC));
     };
     AppConfig config;
+    config.maxConnecting = 2;
     BackendPool pool({{"test", "127.0.0.1", ntohs(addressOf(backend.get()).sin_port), 1U}});
     Metrics metrics(1);
     ConnectionBudget budget(2), dialing(2);
@@ -674,7 +696,9 @@ void testRegistrationRecovery(int side = -1, int error = 0) {
     auto first = connectClient();
     auto upstream = acceptBackend();
     require(upstream.valid(), "missing existing connection");
-    if (side < 0) {
+    const bool retryRegistration = fault == RecoveryFault::Listener;
+    const int buffer = fault == RecoveryFault::FirstBuffer ? 1 : (fault == RecoveryFault::SecondBuffer ? 2 : 0);
+    if (retryRegistration) {
         registrationFailures.store(0);
         retryListener.store(listener);
         backoff.pause();
@@ -689,7 +713,9 @@ void testRegistrationRecovery(int side = -1, int error = 0) {
         detachments = 0;
         watchedListener = listener;
         registrationError = error;
-        failedSide = side;
+        failedSide = buffer ? -1 : (fault == RecoveryFault::Client ? 0 : 1);
+        bufferBytes = config.initialBufferBytes();
+        failBufferAt = buffer;
         auto failed = connectClient();
         auto abandoned = acceptBackend();
         pollfd closed{failed.get(), POLLIN, 0};
@@ -701,11 +727,12 @@ void testRegistrationRecovery(int side = -1, int error = 0) {
     retryListener.store(-1);
     watchedListener = -1;
     require(second.valid(), "missing recovered session");
-    if (side < 0) {
+    if (retryRegistration) {
         require(registrationFailures == 2, "listener did not retry registration");
     } else {
-        const int expected = error == ENOMEM || error == ENOSPC ? 1 : 0;
-        require(failedSide == -1 && detachments == expected, "unexpected registration backoff");
+        const int expected = buffer || error == ENOMEM || error == ENOSPC ? 1 : 0;
+        require(failedSide == -1 && failBufferAt == 0, "session fault was not injected");
+        require(detachments == expected, "unexpected session setup backoff");
         const auto report = metrics.snapshot();
         require(report.find("rejected_session_setup=1 ") != std::string::npos &&
                     report.find("connect_failures=0 ") != std::string::npos,
@@ -1388,10 +1415,12 @@ int main() {
         testBackoffExpiry();
         testDirectWorkerBackoff(1);
         testDirectWorkerBackoff(17);
-        testRegistrationRecovery();
-        testRegistrationRecovery(0, ENOMEM);
-        testRegistrationRecovery(1, ENOSPC);
-        testRegistrationRecovery(1, EINVAL);
+        testSessionRecovery(RecoveryFault::Listener);
+        testSessionRecovery(RecoveryFault::Client, ENOMEM);
+        testSessionRecovery(RecoveryFault::Upstream, ENOSPC);
+        testSessionRecovery(RecoveryFault::Upstream, EINVAL);
+        testSessionRecovery(RecoveryFault::FirstBuffer);
+        testSessionRecovery(RecoveryFault::SecondBuffer);
         testWorkerAdmissionOwnership(false);
         testWorkerAdmissionOwnership(true);
         testTcpSocketFlags();

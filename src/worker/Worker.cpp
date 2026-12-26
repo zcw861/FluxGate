@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <system_error>
 #include <sys/epoll.h>
@@ -22,14 +23,15 @@ namespace {
 //会话编号从1开始，编码后的最小事件键为2。0留给eventfd，1留给监听。
 constexpr std::uint64_t listenerKey = 1;
 
-//内核无法再维护监听项时继续拨后端只会反复失败。只暂停新接入，其他会话照常收发。
-bool pauseOnEpollExhaustion(const std::exception& error, AdmissionBackoff& backoff, std::size_t worker) {
+//会话内存或内核事件槽耗尽时继续拨后端只会反复失败。只在异常路径判断，不影响正常收发。
+bool pauseOnSetupExhaustion(const std::exception& error, AdmissionBackoff& backoff, std::size_t worker) {
     const auto* cause = dynamic_cast<const std::system_error*>(&error);
-    if (!cause || (cause->code().value() != ENOMEM && cause->code().value() != ENOSPC)) {
+    const bool epollFull = cause && (cause->code().value() == ENOMEM || cause->code().value() == ENOSPC);
+    if (!epollFull && !dynamic_cast<const std::bad_alloc*>(&error)) {
         return false;
     }
     if (backoff.pause()) {
-        FG_LOG_WARN("worker=%zu admission deferred after epoll exhaustion: %s", worker, error.what());
+        FG_LOG_WARN("worker=%zu admission deferred after local resource exhaustion: %s", worker, error.what());
     }
     return true;
 }
@@ -175,13 +177,9 @@ bool Worker::updateListener(Clock::time_point& waitUntil) {
     try {
         updateFdInterest(listener_.get(), enabled ? EPOLLIN : 0U, listenerKey, listenerInterest_);
         return true;
-    } catch (const std::system_error& error) {
-        const int code = error.code().value();
-        if (enabled && listenerInterest_ == 0 && (code == ENOMEM || code == ENOSPC)) {
-            //epoll的监听槽位可能仍未恢复。延长退避，只暂停接入，原有会话继续收发。
-            if (backoff_.pause()) {
-                FG_LOG_WARN("worker=%zu listener registration deferred: %s", index_, error.what());
-            }
+    } catch (const std::exception& error) {
+        //重新挂回监听时，连构造系统错误信息也可能缺少内存。继续退避，原有会话仍能收发。
+        if (enabled && listenerInterest_ == 0 && pauseOnSetupExhaustion(error, backoff_, index_)) {
             waitUntil = std::min(waitUntil, backoff_.deadline());
             return true;
         }
@@ -312,7 +310,7 @@ void Worker::run() {
             try {
                 updateInterests(entry);
             } catch (const std::exception& error) {
-                if (!pauseOnEpollExhaustion(error, backoff_, index_)) {
+                if (!pauseOnSetupExhaustion(error, backoff_, index_)) {
                     FG_LOG_WARN("worker=%zu session=%llu epoll update failed: %s",
                                 index_, static_cast<unsigned long long>(session.id()), error.what());
                 }
@@ -525,8 +523,8 @@ void Worker::createSession(ClientConnection client) {
         created = inserted.first;
         updateInterests(created->second);
     } catch (const std::exception& error) {
-        //插入成功之后只有两端事件注册可能抛出异常。先发布退避，再回收已注册的一端和全部额度。
-        const bool deferred = created != sessions_.end() && pauseOnEpollExhaustion(error, backoff_, index_);
+        //会话、双向缓冲或索引分配可能在插入前就失败。已插入的会话还需回收已注册的端点。
+        const bool deferred = pauseOnSetupExhaustion(error, backoff_, index_);
         if (created != sessions_.end()) {
             sessions_.erase(created);
         }
@@ -566,7 +564,9 @@ Worker::UpstreamAttempt Worker::openUpstream(Backend& backend, Clock::time_point
     } catch (const std::exception& error) {
         metrics_.onConnectFailure();
         const auto* systemError = dynamic_cast<const std::system_error*>(&error);
-        if (systemError && isConnectResourceError(systemError->code().value())) {
+        //构造连接错误信息也可能分配失败，本机缺内存时不能给后端记故障或切换节点。
+        if (dynamic_cast<const std::bad_alloc*>(&error) ||
+            (systemError && isConnectResourceError(systemError->code().value()))) {
             if (backoff_.pause()) {
                 FG_LOG_WARN("worker=%zu upstream resource exhaustion: %s", index_, error.what());
             }
