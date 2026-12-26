@@ -64,6 +64,35 @@ def check_renewal(binary):
             assert field in final.split(), final
 
 
+def check_sparse_expiry(binary):
+    # 把同一线程的空闲期限错开。检查量应随实际提醒数增长，而非每次唤醒都遍历整张会话表。
+    count = 12
+    admin = management_port()
+    with gateway(binary, workers=1, reuse_port=1, management_port=admin, max_connections=count,
+                 idle_timeout_seconds=1, connect_timeout_ms=3000, latency_sample_interval=1024) as context, \
+            ExitStack() as live:
+        _, backend, port, _ = context
+        pairs = []
+        for i in range(count):
+            if i:
+                time.sleep(0.04)
+            pairs.append(live.enter_context(connection(backend, port)))
+        for pair in pairs:
+            for endpoint in pair:
+                assert endpoint.recv(1) == b"", "idle endpoint was not closed"
+
+        # 关闭套接字发生在发布本批统计之前。等最后一批发布后再读检查量，不能靠休眠猜时序。
+        wait_until(lambda: metrics(admin)['fluxgate_worker_timeout_expired_total{worker="0"}'] == str(count),
+                   "incomplete timeout counter")
+        data = metrics(admin)
+        examined = int(data['fluxgate_worker_timeout_examined_total{worker="0"}'])
+        # 全程无业务字节，建连成功最多推迟一次空闲期限。每条只需初次核对和至多一次续期核对。
+        assert count <= examined <= 2 * count, f"examined {examined} deadlines for {count} silent sessions"
+        assert data['fluxgate_session_closures_total{reason="idle_timeout"}'] == str(count)
+        assert data["fluxgate_connections_in_use"] == data["fluxgate_buffer_bytes"] == "0"
+        print(f"sparse expiry: {count} idle sessions, {examined} deadline checks", flush=True)
+
+
 def check_connect_and_idle(binary):
     admin = management_port()
     with gateway(binary, workers=1, management_port=admin, backend_backlog=0, idle_timeout_seconds=1,
@@ -101,4 +130,5 @@ def check_connect_and_idle(binary):
 
 if __name__ == "__main__":
     check_renewal(sys.argv[1])
+    check_sparse_expiry(sys.argv[1])
     check_connect_and_idle(sys.argv[1])
