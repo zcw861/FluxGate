@@ -149,7 +149,7 @@ def exercise(args, stack, process, port, admin):
     live = [stack.enter_context(open_client(port, args.idle + i)) for i in range(args.active)]
     total = args.idle + len(live)
     deadline = args.timeout * SECOND
-    start = first + deadline - SECOND
+    start = first + deadline - args.quiet_seconds * SECOND
     forwarding = 'fluxgate_sessions{state="forwarding"}'
     wait_until(lambda: gateway_metrics(admin)[forwarding] == total, "not all connections reached forwarding")
     ready = time.monotonic_ns()
@@ -157,6 +157,8 @@ def exercise(args, stack, process, port, admin):
         raise RuntimeError("ramp used the quiet interval, increase --timeout")
     before = sample(process, admin, paths)
     save(args.output / "before.json", before)
+    if time.monotonic_ns() >= start:
+        raise RuntimeError("setup overlapped the quiet interval, increase --timeout")
     stop = ready + deadline + SECOND // 2
     rows = probe(live, start, stop, args.period_ms * MILLISECOND)
     with (args.output / "requests.csv").open("w", newline="") as target:
@@ -243,6 +245,8 @@ def main():
     parser.add_argument("--idle", type=int, default=4096)
     parser.add_argument("--active", type=int, default=8)
     parser.add_argument("--timeout", type=int, default=4, help="idle timeout in seconds, allow time for ramp")
+    parser.add_argument("--quiet-seconds", type=int, default=1,
+                        help="probe this long before the first expected idle timeout")
     parser.add_argument("--rate", type=int, default=20000, help="target connections/s during the main ramp")
     parser.add_argument("--period-ms", type=int, default=2)
     parser.add_argument("--sample", type=int, default=1024)
@@ -253,7 +257,8 @@ def main():
             3 <= args.timeout <= 120 and 1 <= args.period_ms <= 100 and 1 <= args.rate <= 100000 and
             0 <= args.sample <= 1000000):
         parser.error("invalid load, timing, worker count or sampling interval")
-    if (args.idle - 100) / args.rate >= args.timeout - 2:
+    # 前100条占用一秒。余下的建连时间加平稳采样时段必须短于第一条的空闲期限。
+    if args.quiet_seconds < 1 or (args.idle - 100) / args.rate >= args.timeout - 1 - args.quiet_seconds:
         parser.error("increase --timeout or --rate to leave a quiet interval after ramp")
     if (args.timeout + 1) * 1000 * args.active > 2_000_000 * args.period_ms:
         parser.error("too many raw probe samples, use fewer active sessions or increase --period-ms")
