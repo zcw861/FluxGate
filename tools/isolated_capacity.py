@@ -155,6 +155,8 @@ def exercise(args):
                "binary_sha256": hashlib.sha256(args.binary.read_bytes()).hexdigest(),
                "checked": checked, "preflight": plan,
                "roles": {name: network_info(prefix) for name, prefix in networks.items()}}
+        if args.cpp_upstream:
+            env["upstream_sha256"] = hashlib.sha256(Path(args.cpp_upstream).read_bytes()).hexdigest()
         env["cgroups"] = cgroup_limits()
         save(out / "environment.json", env)
 
@@ -164,13 +166,15 @@ def exercise(args):
 
         backends = []
         for i, port in enumerate(ports):
-            server = launch("upstream", args.backend_cpus,
-                            [sys.executable, "-B", ROOT / "tools/async_upstream.py", "--host", BACKEND,
-                             "--port", port, "--name", f"node-{i + 1}", "--payloads", "--idle-timeout", 60,
-                             *(["--warmup-gc"] if args.collect_after_warmup else []),
-                             *(["--trace-output", out / f"backend-{i}.json"] if args.trace_short else [])],
-                            f"backend-{i}.log")
-            backends.append(server)
+            # 两组都保持相同数量的服务进程、端口与CPU集合，只替换测试后端程序。
+            if args.cpp_upstream:
+                cmd = [args.cpp_upstream, BACKEND, port, i + 1]
+            else:
+                cmd = [sys.executable, "-B", ROOT / "tools/async_upstream.py", "--host", BACKEND,
+                       "--port", port, "--name", f"node-{i + 1}", "--payloads", "--idle-timeout", 60,
+                       *(["--warmup-gc"] if args.collect_after_warmup else []),
+                       *(["--trace-output", out / f"backend-{i}.json"] if args.trace_short else [])]
+            backends.append(launch("upstream", args.backend_cpus, cmd, f"backend-{i}.log"))
 
         wait_until(lambda: all("listening on" in (out / f"backend-{i}.log").read_text()
                                for i in range(endpoints)), "test backends not ready")
@@ -259,14 +263,16 @@ def exercise(args):
             raise AssertionError("gateway did not stop cleanly")
         final = final_gateway_metrics(out / "gateway.log")
         check_totals(final, connections + expected)
+        # 先核对测试后端正常运行并退出，再进行离线关联。异常退出不能被当成完整的一轮。
+        for server in backends:
+            if server.poll() is not None:
+                raise AssertionError("test backend stopped before shutdown")
+            server.terminate()
+        for server in backends:
+            if server.wait(timeout=12):
+                raise AssertionError("test backend stopped abnormally")
         if args.trace_short:
             from soak_trace import report
-            # 等测试后端退出并落盘，才能核对每个客户端请求和对应的后端。
-            for server in backends:
-                server.terminate()
-            for server in backends:
-                if server.wait(timeout=12):
-                    raise AssertionError("tracing backend stopped abnormally")
             timing = report(out, SHARDS, endpoints, expected // SHARDS)
             if args.trace_gateway:
                 import gateway_trace
@@ -287,6 +293,7 @@ def main():
     parser.add_argument("--setup-window", type=int, default=24)
     parser.add_argument("--burst", type=int, choices=(0, 256), default=0)
     parser.add_argument("--sample", type=int, default=0)
+    parser.add_argument("--cpp-upstream", help="path to the Linux fluxgate_test_upstream test binary")
     parser.add_argument("--collect-after-warmup", action="store_true",
                         help="run one extra collection on test backends before the measurement window")
     parser.add_argument("--trace-gateway", action="store_true",
@@ -300,6 +307,10 @@ def main():
         if args.binary.name != "fluxgate_trace":
             parser.error("--trace-gateway requires the fluxgate_trace test binary")
         args.trace_short = True
+    if args.cpp_upstream:
+        if args.collect_after_warmup or args.trace_short:
+            parser.error("the C++ upstream does not support Python GC or request tracing")
+        args.cpp_upstream = str(Path(args.cpp_upstream).resolve(strict=True))
     if not (2 <= args.duration <= 20 and 2 <= args.setup_window <= 25 and 2 <= args.backends <= 16):
         parser.error("duration 2–20, setup window 2–25, backends 2–16")
     args.binary = args.binary.resolve(strict=True)
