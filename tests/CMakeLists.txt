@@ -26,6 +26,7 @@ endif()
 find_package(Python3 QUIET COMPONENTS Interpreter)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_subdirectory(upstream)
+    add_subdirectory(burst)
 endif()
 if(Python3_Interpreter_FOUND)
     add_test(NAME fluxgate_capacity_timing
