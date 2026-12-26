@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from capacity import ab_jobs
 import worker_scaling as scaling
 
 
@@ -34,10 +35,23 @@ class WorkerScaling(unittest.TestCase):
 
         self.assertEqual(arguments().gateway_cpus, [0, 1, 2, 3])
         self.assertEqual(arguments("--gateway-cpus", "4", "--allow-shared").gateway_cpus, [4])
-        for invalid in (("--workers", "4", "4"), ("--workers", "129"), ("--concurrency", "3"),
+        four = arguments("--load-cpus", "1", "3", "5", "7")
+        self.assertEqual((four.gateway_cpus, four.backend_cpus), ([0, 2], [4, 6]))
+        for invalid in (("--load-cpus", "1", "2", "3"), ("--load-cpus", "1", "2", "3", "4", "--concurrency", "6"),
+                        ("--load-cpus", "4", "5", "6", "7", "--backend-cpus", "3", "4", "--allow-shared"),
+                        ("--workers", "4", "4"), ("--workers", "129"), ("--concurrency", "3"),
                         ("--gateway-cpus", "4"), ("--gateway-cpus", "9"), ("--load-cpus", "6", "6")):
             with self.subTest(invalid=invalid), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 arguments(*invalid)
+
+    def test_driver_split(self):
+        ports = [5000, 5001]
+        self.assertEqual(ab_jobs(ports, "short", 256, [8, 9, 10, 11]),
+                         [(5000, 8, 3000, 64), (5001, 9, 3000, 64), (5000, 10, 3000, 64), (5001, 11, 3000, 64)])
+        self.assertEqual(ab_jobs(ports, "mixed", 32, [10, 11]), [(5000, 10, 20000, 16), (5001, 11, 2400, 16)])
+        for name, concurrency in (("mixed", 32), ("short", 6), ("short", 0)):
+            with self.subTest(profile=name, clients=concurrency), self.assertRaises(ValueError):
+                ab_jobs(ports, name, concurrency, [8, 9, 10, 11])
 
     def test_extra_connections_are_not_requests(self):
         row = dict(attempts=12000, failures=0, effective_gateway=dict(workers=2, reuse_port=1),

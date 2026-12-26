@@ -159,17 +159,30 @@ def read_ab_run(out, index, expected, clock_shift_ms, *, wall_seconds=None):
     return elapsed, failures, samples
 
 
-def ab_profile(out, ports, profile, concurrency, load_cpus, *, warmup=False):
-    path = "/warm" if warmup else ("/large" if profile == "large" else "/small")
+def ab_jobs(ports, profile, concurrency, load_cpus):
+    """各发压进程的目标、CPU、请求数和并发。比较发压能力时保持总负载与两端比例。"""
     counts = {"keepalive": (20000, 20000), "short": (6000, 6000),
               "large": (1000, 1000), "mixed": (20000, 2400)}[profile]
+    drivers = len(load_cpus)
+    if len(ports) != 2 or (drivers != 2 and (drivers != 4 or profile != "short")):
+        raise ValueError("four load processes are only supported for two-target short runs")
+    if concurrency < drivers or concurrency % drivers:
+        raise ValueError("concurrency must divide evenly across load processes")
+    # 直连时交替指向两个后端，经网关时两个端口相同。每个进程使用独立计时文件。
+    return [(ports[i % 2], cpu, counts[i % 2] // (drivers // 2), concurrency // drivers)
+            for i, cpu in enumerate(load_cpus)]
+
+
+def ab_profile(out, ports, profile, concurrency, load_cpus, *, warmup=False):
+    path = "/warm" if warmup else ("/large" if profile == "large" else "/small")
+    jobs = ab_jobs(ports, profile, concurrency, load_cpus)
     children, launched, finished = [], [], []
     clock_offset = time.time_ns() - time.monotonic_ns()
     with ExitStack() as resources:
-        for i, port in enumerate(ports):
+        for i, (port, cpu, requests, clients) in enumerate(jobs):
             keepalive = profile in ("keepalive", "large") or (profile == "mixed" and i == 0)
-            command = ["taskset", "-c", str(load_cpus[i]), "ab", "-q", "-r", "-s", "8", "-n", str(counts[i]),
-                       "-c", str(concurrency // 2), "-g", str(out / f"latency-{i}.tsv")]
+            command = ["taskset", "-c", str(cpu), "ab", "-q", "-r", "-s", "8", "-n", str(requests),
+                       "-c", str(clients), "-g", str(out / f"latency-{i}.tsv")]
             if keepalive:
                 command.append("-k")
             command.append(f"http://{LOOPBACK}:{port}{path}")
@@ -186,7 +199,7 @@ def ab_profile(out, ports, profile, concurrency, load_cpus, *, warmup=False):
 
     attempts, failures, latencies = 0, 0, []
     ends = []
-    for i, expected in enumerate(counts):
+    for i, (_, _, expected, _) in enumerate(jobs):
         elapsed, failed, samples = read_ab_run(out, i, expected, clock_shift_ms,
                                                wall_seconds=finished[i] - launched[i])
         ends.append(launched[i] + elapsed)

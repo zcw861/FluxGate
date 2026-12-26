@@ -141,21 +141,25 @@ def arguments():
     parser.add_argument("--allow-shared", action="store_true", help="permit gateway CPUs shared with test drivers")
     parser.add_argument("--gateway-cpus", nargs="+", type=int)
     parser.add_argument("--backend-cpus", nargs=2, type=int)
-    parser.add_argument("--load-cpus", nargs=2, type=int)
+    parser.add_argument("--load-cpus", nargs="+", type=int, help="two or four distinct ApacheBench CPUs")
     args = parser.parse_args()
     if args.rounds < 1 or not 0 <= args.sample_interval <= 1_000_000:
         parser.error("invalid round count or sampling interval")
-    if not 2 <= args.concurrency <= 4096 or args.concurrency % 2:
-        parser.error("concurrency must be even and between 2 and 4096")
+    drivers = len(args.load_cpus) if args.load_cpus else 2
+    if drivers not in (2, 4):
+        parser.error("provide two or four load CPUs")
+    if not drivers <= args.concurrency <= 4096 or args.concurrency % drivers:
+        parser.error("concurrency must be divisible by the load process count and at most 4096")
     if any(n < 1 or n > 128 for n in args.workers):
         parser.error("workers must be in 1..128")
     allowed = sorted(os.sched_getaffinity(0))
-    args.backend_cpus = args.backend_cpus or allowed[-4:-2]
-    args.load_cpus = args.load_cpus or allowed[-2:]
+    # 显式指定四路发压时，从剩余CPU分配两个后端，避免悄悄与发压进程共用。
+    args.load_cpus = args.load_cpus or [cpu for cpu in allowed if cpu not in (args.backend_cpus or [])][-2:]
+    args.backend_cpus = args.backend_cpus or [cpu for cpu in allowed if cpu not in args.load_cpus][-2:]
     test = args.backend_cpus + args.load_cpus
     args.gateway_cpus = args.gateway_cpus or [cpu for cpu in allowed if cpu not in test]
-    if len(set(test)) != 4 or not args.gateway_cpus or not set(args.gateway_cpus + test) <= set(allowed):
-        parser.error("provide four distinct test CPUs and available gateway CPUs")
+    if len(set(test)) != drivers + 2 or not args.gateway_cpus or not set(args.gateway_cpus + test) <= set(allowed):
+        parser.error("use distinct backend and load CPUs and provide available gateway CPUs")
     if not args.allow_shared and set(test).intersection(args.gateway_cpus):
         parser.error("overlapping CPU assignments require --allow-shared")
     for items in (args.workers, args.placements, args.gateway_cpus):
