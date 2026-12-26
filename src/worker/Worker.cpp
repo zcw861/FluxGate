@@ -69,8 +69,7 @@ Worker::Worker(std::size_t index, const AppConfig& config, BackendPool& backendP
       drainDeadline_(Clock::time_point::max()),
       queue_(listener_.valid() ? 1 : std::min(config.pendingPerWorker, config.maxConnections)),
       sessionPool_(std::min(config.sessionCachePerWorker, config.maxConnections), forwardingCounters_.memory),
-      nextSessionId_(1),
-      nextSessionDeadline_(Clock::time_point::max()) {
+      nextSessionId_(1) {
     if (!epollFd_.valid()) {
         throw epollError("epoll_create1 failed");
     }
@@ -202,7 +201,6 @@ void Worker::run() {
     }
     FG_LOG_INFO("worker=%zu started", index_);
     std::vector<epoll_event> events(config_.maxEvents);
-    nextSessionDeadline_ = Clock::time_point::max();
     bool moreAdmissions = false;
     const auto fixedLimit = std::min<std::size_t>(16, config_.maxEvents);
     bool deadlineReached = false;
@@ -219,7 +217,8 @@ void Worker::run() {
         if (deadline != Clock::time_point::max() && sessions_.empty() && queue_.empty()) {
             break;
         }
-        auto waitUntil = std::min(nextSessionDeadline_, deadline);
+        const auto sessionWake = deadlines_.next();
+        auto waitUntil = std::min(sessionWake, deadline);
         if (listener_.valid() && !updateListener(waitUntil)) {
             break;
         }
@@ -238,7 +237,7 @@ void Worker::run() {
         if (deadlineReached || !running_.load()) {
             break;
         }
-        const bool deadlineDue = now >= nextSessionDeadline_;
+        const bool deadlineDue = now >= sessionWake;
         if (deadlineDue) {
             //超时处理不接管新连接，前后数量之差就是本批关闭数。单写者每批发布一次，
             //避免逐会话原子操作。关闭观测时沿用epoll返回后的时刻，不再读钟。
@@ -538,12 +537,15 @@ void Worker::createSession(ClientConnection client) {
             std::move(backend), config_.bufferSize, startedAt, retried, std::move(connectingPermit),
             &forwardingCounters_.memory, config_.bufferInitialSize, std::move(buffers));
         const auto inserted = sessions_.emplace(sessionId, RegisteredSession{std::move(session), 0, 0,
-                                                                            attempt.healthGeneration});
+                                                                            attempt.healthGeneration, 0});
         if (!inserted.second) {
             throw std::runtime_error("session id still in use");
         }
         created = inserted.first;
         updateInterests(created->second);
+        //unordered_map扩容只会使迭代器失效，已有节点的地址稳定。把堆登记放在最后，
+        //分配失败时无需撤销已发布的定时项，直接复用会话注册的异常清理路径。
+        deadlines_.add(created->second, sessionDeadline(*created->second.session));
     } catch (const std::exception& error) {
         //会话、双向缓冲或索引分配可能在插入前就失败。已插入的会话还需回收已注册的端点。
         const bool deferred = pauseOnSetupExhaustion(error, backoff_, index_);
@@ -564,7 +566,6 @@ void Worker::createSession(ClientConnection client) {
     }
 
     const auto& session = *created->second.session;
-    nextSessionDeadline_ = std::min(nextSessionDeadline_, sessionDeadline(session));
     FG_LOG_DEBUG("worker=%zu session=%llu client=%s backend=%s(%s)",
                  index_, static_cast<unsigned long long>(sessionId), session.clientAddress().c_str(),
                  session.backend().name().c_str(), session.backend().endpoint().text.c_str());
@@ -685,6 +686,8 @@ void Worker::updateInterests(RegisteredSession& entry) {
 void Worker::closeSession(Sessions::iterator entry, SessionResult reason) {
     const auto id = entry->first;
     const bool connecting = entry->second.session->connecting();
+    //先摘除指向会话节点的定时项，再允许会话编号、内存或描述符被复用。
+    deadlines_.remove(entry->second);
     sessions_.erase(entry);
     metrics_.onClosed(reason, connecting);
 
@@ -697,18 +700,19 @@ Worker::Clock::time_point Worker::sessionDeadline(const ProxySession& session) c
                             std::chrono::seconds(config_.idleTimeoutSeconds));
 }
 
-//有 I/O 活动时空闲截止时间只会后移，到点后再核对实际活动时间。
+//堆中保存下一次需要核对的时刻。建连成功和有效收发只会推迟期限，
+//因此不用在每个读写事件中调整堆。旧提醒到点时才读取真实的建连和空闲期限。
 std::size_t Worker::expireSessions(Clock::time_point now) {
-    const auto examined = sessions_.size();
-    nextSessionDeadline_ = Clock::time_point::max();
-    for (auto it = sessions_.begin(); it != sessions_.end();) {
-        const auto entry = it++;
-        auto& session = *entry->second.session;
+    std::size_t examined = 0;
+    while (auto* record = deadlines_.due(now)) {
+        ++examined;
+        auto& session = *record->session;
         const auto deadline = sessionDeadline(session);
         if (deadline > now) {
-            nextSessionDeadline_ = std::min(nextSessionDeadline_, deadline);
+            deadlines_.postponeFirst(deadline);
             continue;
         }
+        const auto entry = sessions_.find(session.id());
         if (session.connectTimedOut(std::chrono::milliseconds(config_.connectTimeoutMs), now)) {
             recordBackendFailure(session.backend(), ETIMEDOUT, entry->second.healthGeneration);
             metrics_.onConnectFailure();

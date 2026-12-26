@@ -19,6 +19,7 @@
 #include "metrics/Metrics.h"
 #include "session/ProxySession.h"
 #include "session/SessionPool.h"
+#include "worker/DeadlineHeap.h"
 #include "worker/SpscQueue.h"
 
 namespace fluxgate {
@@ -59,6 +60,7 @@ private:
         std::uint32_t clientInterest;
         std::uint32_t upstreamInterest;
         std::uint64_t healthGeneration; //本次上游尝试所属的健康代次，切换后跟随新节点。
+        std::size_t timerIndex; //会话在所属线程最小堆中的位置，仅在注册成功后使用。
     };
 
     using Sessions = std::unordered_map<std::uint64_t, RegisteredSession>;
@@ -112,7 +114,7 @@ private:
     SessionPool sessionPool_; //必须先构造，保证sessions_中的删除器始终能归还存储。
     Sessions sessions_; //以会话编号索引，事件不依赖可能复用的 fd 数字。
     std::uint64_t nextSessionId_;        //仅由 Worker 线程访问，无需原子变量。
-    Clock::time_point nextSessionDeadline_;
+    DeadlineHeap<RegisteredSession, &RegisteredSession::timerIndex> deadlines_;
 };
 
 }
