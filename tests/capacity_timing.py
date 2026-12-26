@@ -31,6 +31,25 @@ class CapacityTiming(unittest.TestCase):
             with self.subTest(seconds=seconds), self.assertRaises(capacity.ClockAdjustment):
                 self.read([0], seconds)
 
+    def test_duration_uses_process_wall_upper_bound(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "latency-0.tsv").write_text("ttime\n4\n", encoding="utf-8")
+
+            def run(duration, count=1):
+                (root / "ab-0.log").write_text(
+                    f"Time taken for tests: {duration} seconds\nComplete requests: {count}\nFailed requests: 0\n",
+                    encoding="utf-8")
+                return capacity.read_ab_run(root, 0, 1, 0.01, wall_seconds=0.7)
+
+            for duration in ("-3.304", "0.000", "4.001"):
+                with self.subTest(duration=duration), self.assertRaises(capacity.ClockAdjustment):
+                    run(duration)
+            self.assertEqual(run("0.701"), (0.701, 0, [4.0]))
+            for invalid in (("missing", 1), ("0.30", -1)):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    run(*invalid)
+
     def test_counts_agree_with_tsv(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

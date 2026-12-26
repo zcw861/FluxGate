@@ -107,8 +107,10 @@ def collect_load(args, proc, name, keepalive, idle_count):
         return summary
 
 
-def result_value(text, label, converter, optional=False):
-    match = re.search(r"^\s*" + re.escape(label) + r"\s+([\d.]+)", text, re.MULTILINE)
+def result_value(text, label, converter, optional=False, *, signed=False):
+    # 只允许明确需要检查时钟回拨的字段带符号。请求数等字段仍按原约束解析。
+    number = r"([+-]?[\d.]+)" if signed else r"([\d.]+)"
+    match = re.search(r"^\s*" + re.escape(label) + r"\s+" + number, text, re.MULTILINE)
     if match is not None:
         return converter(match[1])
     if optional:

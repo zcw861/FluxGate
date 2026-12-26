@@ -137,15 +137,20 @@ def observe(proxy, backends):
         sample()
 
 
-def read_ab_run(out, index, expected, clock_shift_ms):
+def read_ab_run(out, index, expected, clock_shift_ms, *, wall_seconds=None):
     """核对一条发压进程的摘要与逐请求结果，缺样本时不能用剩余的快请求判定达标。"""
     raw = (out / f"ab-{index}.log").read_text(encoding="utf-8")
-    elapsed = result_value(raw, "Time taken for tests:", float)
+    # 系统实时时钟可能在发压期间回拨又恢复，首尾偏差很小也可能得到负总时长。
+    elapsed = result_value(raw, "Time taken for tests:", float, signed=True)
     completed = result_value(raw, "Complete requests:", int)
     failed = result_value(raw, "Failed requests:", int)
     non_2xx = result_value(raw, "Non-2xx responses:", int, optional=True)
     if completed > expected or failed > completed or non_2xx > completed:
         raise ValueError(f"invalid ApacheBench counts in {out}/ab-{index}.log")
+    # 父进程从启动前到子进程退出后的单调时钟区间是实际发压时长的上界。
+    # 正向跳变也可能制造不可能的总时长，沿用首尾校时检查的2毫秒容差。
+    if wall_seconds is not None and elapsed > wall_seconds + 0.002:
+        raise ClockAdjustment(clock_shift_ms, f"ab-{index} duration {elapsed}s exceeds process wall {wall_seconds}s")
     path = out / f"latency-{index}.tsv"
     samples = list(read_ab_latencies(path, elapsed, clock_shift_ms))
     if len(samples) != completed:
@@ -158,7 +163,7 @@ def ab_profile(out, ports, profile, concurrency, load_cpus, *, warmup=False):
     path = "/warm" if warmup else ("/large" if profile == "large" else "/small")
     counts = {"keepalive": (20000, 20000), "short": (6000, 6000),
               "large": (1000, 1000), "mixed": (20000, 2400)}[profile]
-    children, launched = [], []
+    children, launched, finished = [], [], []
     clock_offset = time.time_ns() - time.monotonic_ns()
     with ExitStack() as resources:
         for i, port in enumerate(ports):
@@ -172,6 +177,7 @@ def ab_profile(out, ports, profile, concurrency, load_cpus, *, warmup=False):
             children.append(resources.enter_context(managed_process(command, out / f"ab-{i}.log")))
         for child in children:
             child.wait(timeout=30)
+            finished.append(time.monotonic())
     clock_shift_ms = (time.time_ns() - time.monotonic_ns() - clock_offset) / 1e6
     if abs(clock_shift_ms) > 2:
         raise ClockAdjustment(clock_shift_ms)
@@ -181,7 +187,8 @@ def ab_profile(out, ports, profile, concurrency, load_cpus, *, warmup=False):
     attempts, failures, latencies = 0, 0, []
     ends = []
     for i, expected in enumerate(counts):
-        elapsed, failed, samples = read_ab_run(out, i, expected, clock_shift_ms)
+        elapsed, failed, samples = read_ab_run(out, i, expected, clock_shift_ms,
+                                               wall_seconds=finished[i] - launched[i])
         ends.append(launched[i] + elapsed)
         attempts += expected
         failures += failed
