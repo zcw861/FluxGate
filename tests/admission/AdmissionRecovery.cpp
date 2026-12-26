@@ -203,10 +203,11 @@ fluxgate::UniqueFd acceptUpstream(int fd) {
 }
 
 char receiveByte(const fluxgate::UniqueFd& target) {
-    char value;
     pollfd ready{target.get(), POLLIN, 0};
-    require(::poll(&ready, 1, 2000) == 1 && ::recv(target.get(), &value, 1, 0) == 1,
-            "session did not deliver a byte");
+    require(::poll(&ready, 1, 2000) == 1, "session did not become readable within the timeout");
+    //就绪也可能是对端关闭。只有实际读到一个字节才算成功，不能在超时检查后再次阻塞。
+    char value{};
+    require(::recv(target.get(), &value, 1, MSG_DONTWAIT) == 1, "ready session did not deliver a byte");
     return value;
 }
 
