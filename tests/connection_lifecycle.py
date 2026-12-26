@@ -36,13 +36,26 @@ def wait_until(check, message, timeout=IO_TIMEOUT):
     raise AssertionError(message)
 
 
+def reserve_gateway_ports(held, admin):
+    # 管理端口由调用者预先选定。先占住它，再分配数据端口和后端，防止内核重用同一编号。
+    def reserve(port):
+        sock = held.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+        sock.bind((ADDRESS, port))
+        return sock.getsockname()[1]
+
+    if admin:
+        reserve(admin)
+    return reserve(0)
+
+
 @contextmanager
 def gateway(binary, *, backend_backlog=socket.SOMAXCONN, prefill_backend=False, backend_listening=True,
             health_timeout_ms=100, health_interval_ms=60000, health_failure_threshold=3,
             health_success_threshold=2, health_max_in_flight=4, health_passive_threshold=None, extra_backends=(),
             backend_http_path=None, nofile_soft=None, **server_settings):
     with tempfile.TemporaryDirectory(prefix="fluxgate-lifecycle-") as directory, ExitStack() as connections:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as backend:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as backend, ExitStack() as held:
+            port = reserve_gateway_ports(held, server_settings.get("management_port"))
             backend.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
             backend.bind((ADDRESS, 0))
             if backend_listening:
@@ -50,9 +63,6 @@ def gateway(binary, *, backend_backlog=socket.SOMAXCONN, prefill_backend=False, 
             backend.settimeout(IO_TIMEOUT)
             if prefill_backend:
                 connections.enter_context(socket.create_connection(backend.getsockname(), timeout=IO_TIMEOUT))
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as port_reservation:
-                port_reservation.bind((ADDRESS, 0))
-                port = port_reservation.getsockname()[1]
 
             settings = dict(
                 listen_host=ADDRESS,
@@ -90,6 +100,8 @@ resource.setrlimit(resource.RLIMIT_NOFILE, (int(sys.argv[1]), hard))
 os.execv(sys.argv[2], sys.argv[2:])
 """, str(nofile_soft), *command]
             with log.open("wb") as output:
+                # 配置生成期间保持两个端口的占用，直到即将由被测网关自行绑定。
+                held.close()
                 process = subprocess.Popen(
                     command,
                     stdout=output,
@@ -726,6 +738,24 @@ def management_get(port, path):
         return reply.status, reply.getheader("Content-Type"), reply.read().decode("utf-8")
     finally:
         client.close()
+
+
+def test_gateway_port_reservations(_binary):
+    admin = management_port()
+    with ExitStack() as held, socket.socket() as backend:
+        data_port = reserve_gateway_ports(held, admin)
+        backend.bind((ADDRESS, 0))
+        assert len({data_port, admin, backend.getsockname()[1]}) == 3
+        # 不靠随机碰撞触发回归。启动前，管理与业务端口均应拒绝第二次绑定。
+        for port in (admin, data_port):
+            with socket.socket() as other:
+                try:
+                    other.bind((ADDRESS, port))
+                except OSError as error:
+                    if error.errno != errno.EADDRINUSE:
+                        raise
+                else:
+                    raise AssertionError(f"test port {port} was released before gateway startup")
 
 
 def test_listener_configuration(binary):
@@ -1406,12 +1436,12 @@ def test_management_waits_for_first_probe(binary):
 
 
 def test_backend_drain_reload(binary, workers=2):
-    admin_port = management_port()
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as spare:
         spare.bind((ADDRESS, 0))
         spare.listen()
         spare.settimeout(IO_TIMEOUT)
         extra = (("spare", spare.getsockname()[1]),)
+        admin_port = management_port()
         with gateway(binary, workers=workers, management_port=admin_port,
                      extra_backends=extra) as (process, first, port, log):
             probe, _ = spare.accept()
@@ -1574,7 +1604,8 @@ if __name__ == "__main__":
                  test_connect_timeout, test_connect_retry, test_passive_ejection_and_recovery, test_http_health_probe,
                  test_idle_timeout, test_parallel_health_probe,
                  test_health_probe_budget_and_rotation, test_stop_with_pending_probe,
-                 test_graceful_shutdown, test_shutdown_deadline, test_listener_configuration, test_management,
+                 test_graceful_shutdown, test_shutdown_deadline, test_gateway_port_reservations,
+                 test_listener_configuration, test_management,
                  test_global_rate,
                  test_source_rate,
                  test_source_limit,
