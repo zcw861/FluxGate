@@ -620,6 +620,67 @@ void testSharedSourceAdmission() {
     require(budget.unused(), "admission leaked global permits");
 }
 
+//实测来源表的顺序链表和地址索引在分配失败时的回收。allocation为0时只验证配置满表。
+void testSourceMemoryPressure(bool observe, int allocation) {
+    using namespace fluxgate;
+    AppConfig config;
+    config.sourceMaxConnections = 1;
+    config.sourceTableCapacity = 1;
+    config.admissionObserveOnly = observe;
+    Metrics metrics;
+    ConnectionBudget budget(1);
+    AdmissionBackoff backoff;
+    ClientAcceptor acceptor(config, metrics, budget, backoff, true);
+    UniqueFd listener(createListenSocket("127.0.0.1", 0, 8));
+    sockaddr_in address{};
+    socklen_t length = sizeof(address);
+    require(::getsockname(listener.get(), reinterpret_cast<sockaddr*>(&address), &length) == 0,
+            "missing source test listener");
+    const auto connectFrom = [&](const char* host) {
+        UniqueFd peer(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+        sockaddr_in source{};
+        source.sin_family = AF_INET;
+        require(::inet_pton(AF_INET, host, &source.sin_addr) == 1 &&
+                    ::bind(peer.get(), reinterpret_cast<sockaddr*>(&source), sizeof(source)) == 0 &&
+                    ::connect(peer.get(), reinterpret_cast<sockaddr*>(&address), length) == 0,
+                "could not connect from test source");
+        return peer;
+    };
+    if (allocation) {
+        auto first = connectFrom("127.0.0.1");
+        ClientConnection failed;
+        failAllocationAt = allocation;
+        const auto result = acceptor.acceptOne(listener.get(), failed);
+        require(failAllocationAt == 0, "source entry allocation fault was not injected");
+        require(result == AcceptResult::Stop && backoff.active(), "source allocation did not pause admission");
+        const auto report = metrics.snapshot();
+        require(report.find("rejected_resource_exhaustion=1 ") != std::string::npos &&
+                    report.find("observed_source_table=0 ") != std::string::npos &&
+                    report.find("rejected_source_table=0 ") != std::string::npos,
+                "memory exhaustion was counted as configured source capacity");
+        //推进测试时钟到截止时刻，不依赖线程调度或固定时长的睡眠。
+        backoff.deadline([] { return AdmissionBackoff::Clock::time_point::max(); });
+    }
+    require(budget.unused() && !backoff.active(), "failed source setup retained admission capacity");
+    {
+        auto peer = connectFrom("127.0.0.1");
+        ClientConnection client;
+        require(acceptor.acceptOne(listener.get(), client) == AcceptResult::Ready && client.sourcePermit,
+                "a new source could not be admitted after recovery");
+    }
+    {
+        auto peer = connectFrom("127.0.0.2");
+        ClientConnection client;
+        const auto result = acceptor.acceptOne(listener.get(), client);
+        require(result == (observe ? AcceptResult::Ready : AcceptResult::Skip) && !backoff.active(),
+                "configured source capacity triggered resource protection");
+        const auto report = metrics.snapshot();
+        require(report.find(observe ? "observed_source_table=1 " : "rejected_source_table=1 ") != std::string::npos,
+                "full source table lost its policy counter");
+    }
+    require(budget.unused(), "source table checks leaked global permits");
+}
+
 //退避先于线程启动。在监听队列中预先放入一条或超过一批的连接。
 //到期后必须自行恢复，不依赖新的连接唤醒，读空队列不计入批次额度。
 void testDirectWorkerBackoff(std::size_t count) {
@@ -1481,6 +1542,11 @@ int main() {
         testDispatchNotifications();
         testWorkerListeners();
         testSharedSourceAdmission();
+        for (bool observe : {true, false}) {
+            testSourceMemoryPressure(observe, 0);
+            testSourceMemoryPressure(observe, 1);
+            testSourceMemoryPressure(observe, 2);
+        }
         testBackoffExpiry();
         testDirectWorkerBackoff(1);
         testDirectWorkerBackoff(17);

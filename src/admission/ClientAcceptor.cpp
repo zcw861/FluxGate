@@ -42,14 +42,20 @@ AcceptResult ClientAcceptor::acceptOne(int listener, ClientConnection& client) {
     }
 
     metrics_.onAccepted();
-    if (!reserve(client, address)) {
-        return AcceptResult::Skip;
-    }
+    auto failure = RejectReason::ResourceExhaustion;
     try {
+        if (!reserve(client, address)) {
+            return AcceptResult::Skip;
+        }
+        failure = RejectReason::SocketSetup;
         client.address = peerAddress(address);
     } catch (const std::bad_alloc&) {
-        metrics_.onRejected(RejectReason::SocketSetup);
-        return AcceptResult::Skip;
+        //只观察限流也不能跳过真实的内存不足。reserve已释放策略锁，再发布全局暂停和日志。
+        metrics_.onRejected(failure);
+        if (backoff_.pause()) {
+            FG_LOG_WARN("admission deferred after local memory exhaustion");
+        }
+        return AcceptResult::Stop;
     }
     return AcceptResult::Ready;
 }
@@ -75,12 +81,8 @@ bool ClientAcceptor::reserve(ClientConnection& client, const sockaddr_storage& a
         return true;
     }
 
-    SourceTable::Entry* source = nullptr;
-    try {
-        source = sources_.lookup(address, now);
-    } catch (const std::bad_alloc&) {
-        //新增条目无法分配时与容量耗尽使用同一策略。
-    }
+    //只有配置的条目数达到上限才走满表策略。分配失败由接入层统一处理。
+    auto* source = sources_.lookup(address, now);
     if (!source) {
         return !metrics_.rejectLimit(RejectReason::SourceTable, observe);
     }
