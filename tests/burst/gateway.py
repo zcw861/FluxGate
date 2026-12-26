@@ -2,7 +2,6 @@
 
 from collections import defaultdict
 import csv
-import json
 import time
 
 from traffic import require
@@ -55,11 +54,25 @@ def stages(client, peer, incoming, outgoing, offset):
                 return_to_client=received - returned)
 
 
+def peer_stages(sent, opened, data, stamp, offset, forward_to_peer=None):
+    # 客户端和网关都在send之前记时。数据可能在回显端调用accept前已进入本机内核。
+    arrival = stamp - offset
+    require(stamp > 0 and sent <= arrival <= data, "invalid peer receive timestamp")
+    ready = max(arrival, opened)
+    result = dict(send_to_peer_kernel=arrival - sent, peer_kernel_to_read=data - arrival,
+                  peer_before_accept=ready - arrival, peer_after_accept=data - ready)
+    if forward_to_peer is not None:
+        # 同时跟踪网关时，还能验证到达时刻位于首次转发和对端读完之间。
+        forwarded = data - forward_to_peer
+        require(forwarded <= arrival, "peer packet arrived before gateway forwarding")
+        result["forward_to_peer_kernel"] = arrival - forwarded
+    return result
+
+
 class GatewayTimeline:
-    def __init__(self, directory):
-        info = json.loads((directory / "clocks.json").read_text())
-        self.offset = clock_offset(info["before"], info["after"])
-        self.backend_port = info["port"]
+    def __init__(self, directory, port, offset):
+        self.offset = offset
+        self.backend_port = port
         self.records = defaultdict(list)
         for file in directory.glob("gateway-*.csv"):
             with file.open(newline="") as source:

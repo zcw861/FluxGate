@@ -11,7 +11,7 @@ from traffic import WIDTH
 
 
 def check_stamps():
-    from gateway import clock_offset, stages
+    from gateway import clock_offset, peer_stages, stages
 
     before = {"offset_ns": 1_000_000, "span_ns": 100}
     offset = clock_offset(before, before)
@@ -31,6 +31,20 @@ def check_stamps():
         except AssertionError:
             continue
         raise AssertionError("invalid receive timestamp accepted")
+    # 同时测量网关和回显端。收包可早于接入、与接入同时、也可晚于接入。
+    for arrival, expected in ((52, (3, 6)), (55, (0, 6)), (60, (0, 1))):
+        result = peer_stages(12, 55, 61, offset + arrival, offset, 10)
+        parts = result["peer_before_accept"], result["peer_after_accept"]
+        pending = result["peer_kernel_to_read"]
+        if (parts != expected or sum(parts) != pending or result["send_to_peer_kernel"] + pending != 49
+                or result["forward_to_peer_kernel"] + pending != 10):
+            raise AssertionError(result)
+    for stamp in (0, offset + 11, offset + 50, offset + 62):
+        try:
+            peer_stages(12, 55, 61, stamp, offset, 10)
+        except AssertionError:
+            continue
+        raise AssertionError("invalid peer receive timestamp accepted")
     for after in (dict(before, offset_ns=1_050_000), dict(before, span_ns=50_000)):
         try:
             clock_offset(before, after)
@@ -39,14 +53,22 @@ def check_stamps():
         raise AssertionError("unreliable clock calibration accepted")
 
 
-def check(binary, peer):
+def check(binary, peer, timed=False, retry_clock=True):
     with tempfile.TemporaryDirectory() as name:
         output = Path(name) / "run"
         cmd = [sys.executable, "-B", Path(__file__).with_name("measure.py"), "--binary", binary,
                "--rounds", "1", "--batches", "3", "--output", output]
         if peer:
-            cmd.extend(["--cpp-peer", peer])
-        subprocess.run(cmd, check=True, timeout=25)
+            cmd.extend(["--trace-peer" if timed else "--cpp-peer", peer])
+        result = subprocess.run(cmd, timeout=25, stderr=subprocess.PIPE, text=True)
+        if result.stderr:
+            print(result.stderr, end="", file=sys.stderr)
+        # 只允许功能回归在明确的校时中断后用新目录重试一次。压测和其他错误均原样失败。
+        clock_errors = ("AssertionError: realtime clock changed during the run",
+                        "AssertionError: clock calibration interrupted")
+        if result.returncode and timed and retry_clock and result.stderr.rstrip().endswith(clock_errors):
+            return check(binary, peer, timed=True, retry_clock=False)
+        result.check_returncode()
         summary = json.loads((output / "summary.json").read_text())
         if set(summary) != {"burst", "skew"}:
             raise AssertionError(summary)
@@ -59,6 +81,20 @@ def check(binary, peer):
             return analyze(directory, row["start_ns"], row["requests"])
         if replay()["p99_ms"] != row["p99_ms"]:
             raise AssertionError("replay does not match")
+        if timed:
+            if "peer_kernel_to_read" not in row["p99_ms"] or "kernel_to_read" in row["p99_ms"]:
+                raise AssertionError("unexpected clock source")
+            table = directory / "peer.csv"
+            raw = table.read_text()
+            head, rest = raw.split("\n", 1)
+            for invalid in (head.rsplit(",", 1)[0], head.rsplit(",", 1)[0] + ",0"):
+                table.write_text(invalid + "\n" + rest)
+                try:
+                    replay()
+                except AssertionError:
+                    continue
+                raise AssertionError("missing peer timestamp accepted")
+            table.write_text(raw)
         file = directory / "load0.json"
         clients = json.loads(file.read_text())
         for invalid in (clients[:-1], [clients[1], *clients[1:]]):
@@ -74,3 +110,4 @@ if __name__ == "__main__":
     check_stamps()
     check(sys.argv[1], None)
     check(sys.argv[1], sys.argv[2])
+    check(sys.argv[1], sys.argv[3], timed=True)

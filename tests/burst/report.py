@@ -5,7 +5,7 @@ import csv
 import json
 from statistics import median
 
-from gateway import GatewayTimeline
+from gateway import GatewayTimeline, clock_offset, peer_stages
 from traffic import WIDTH, PERIOD_NS, require
 
 
@@ -24,15 +24,27 @@ def intervals(directory, start, count):
     with (directory / "peer.csv").open(newline="") as source:
         peers = [list(map(int, row)) for row in csv.reader(source)]
     require(len(clients) == len(peers) == count, "incomplete burst")
-    gateway = GatewayTimeline(directory) if (directory / "clocks.json").exists() else None
+    gateway = peer_offset = None
+    if (directory / "clocks.json").exists():
+        clocks = read(directory / "clocks.json")
+        offset = clock_offset(clocks["before"], clocks["after"])
+        # 早期计时目录只含网关记录，没有两个独立开关。
+        if clocks.get("trace_gateway", True):
+            gateway = GatewayTimeline(directory, clocks["port"], offset)
+        if clocks.get("trace_peer", False):
+            peer_offset = offset
+        require(gateway or peer_offset is not None, "missing clock source")
     for i, (client, peer) in enumerate(zip(clients, peers)):
         seq, port, begin, sent, received, done = client
-        key, upstream, opened, data, eof, reply = peer
+        require(len(peer) == (7 if peer_offset is not None else 6), "unexpected peer timestamp columns")
+        key, upstream, opened, data, eof, reply = peer[:6]
         planned = start + (i // WIDTH) * PERIOD_NS
         require(i == seq == key and port and upstream, f"wrong endpoints for request {i}")
         require(planned <= begin <= sent <= data <= eof <= reply <= received <= done and
                 begin <= opened <= data, f"invalid event order for request {i}")
-        spans = gateway.measure(client, peer) if gateway else {}
+        spans = gateway.measure(client, peer[:6]) if gateway else {}
+        if peer_offset is not None:
+            spans.update(peer_stages(sent, opened, data, peer[6], peer_offset, spans.get("forward_to_peer")))
         yield dict(**spans, batch=i // WIDTH + 1, lateness=begin - planned, new=done - begin, planned=done - planned,
                    begin_to_send=sent - begin, send_to_peer_read=data - sent, read_to_eof=eof - data,
                    eof_to_reply=reply - eof, reply_to_client=received - reply, client_to_eof=done - received)

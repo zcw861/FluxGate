@@ -13,6 +13,9 @@
 #include <utility>
 #include <vector>
 #include "base/UniqueFd.h"
+#ifdef FLUXGATE_TRACE_PEER
+#include "ReceiveStamp.h"
+#endif
 
 namespace {
 using fluxgate::UniqueFd;
@@ -52,11 +55,20 @@ struct Frame {
     std::size_t used = 0;
     std::size_t sent = 0;
     bool writing = false;
+#ifdef FLUXGATE_TRACE_PEER
+    //只记第一次成功读取携带的时间戳。分段到达时，后续字节和FIN不能覆盖它。
+    long long kernelStamp = 0;
+#endif
 
     //必须读到完整序号和客户端的写端关闭后才回复。一次读完数据不代表读到了EOF。
     bool readRequest() {
         for (;;) {
+#ifdef FLUXGATE_TRACE_PEER
+            const auto n = used ? ::recv(peer.get(), bytes + used, sizeof(bytes) - used, 0)
+                                : burst::receive(peer.get(), bytes, sizeof(bytes), 0, kernelStamp);
+#else
             const auto n = ::recv(peer.get(), bytes + used, sizeof(bytes) - used, 0);
+#endif
             if (n > 0) {
                 used += static_cast<std::size_t>(n);
                 require(used <= 8, "oversized request");
@@ -115,6 +127,12 @@ void run(int listener, unsigned count) {
     length = sizeof(listening);
     require(::getsockopt(listener, SOL_SOCKET, SO_ACCEPTCONN, &listening, &length) == 0 && listening,
             "socket must be listening");
+#ifdef FLUXGATE_TRACE_PEER
+    //在本轮短连接发起前设置。子连接继承监听选项，才能观察已到达但尚未被接入的数据。
+    const int enabled = 1;
+    require(::setsockopt(listener, SOL_SOCKET, SO_TIMESTAMPNS, &enabled, sizeof(enabled)) == 0,
+            "SO_TIMESTAMPNS failed");
+#endif
     const UniqueFd epoll(::epoll_create1(EPOLL_CLOEXEC));
     require(epoll.valid(), "epoll_create1 failed");
     watch(epoll.get(), listener, 0);
@@ -176,7 +194,13 @@ void run(int listener, unsigned count) {
 
     for (unsigned i = 0; i < count; ++i) {
         const auto& row = frames[index[i]];
+#ifdef FLUXGATE_TRACE_PEER
+        require(row.kernelStamp > 0, "missing peer receive timestamp");
+        std::printf("%u,%u,%lld,%lld,%lld,%lld,%lld\n", i, row.port, row.accepted, row.received, row.eof,
+                    row.reply, row.kernelStamp);
+#else
         std::printf("%u,%u,%lld,%lld,%lld,%lld\n", i, row.port, row.accepted, row.received, row.eof, row.reply);
+#endif
     }
     require(!std::ferror(stdout) && std::fflush(stdout) == 0, "failed to save timings");
 }

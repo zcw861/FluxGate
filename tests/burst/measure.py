@@ -131,11 +131,15 @@ def measure(args, cpus, case, directory):
             with ExitStack() as stack:
                 held = [stack.enter_context(lifecycle.connection(listener, port)) for _ in range(held_count)]
                 snapshot(gateway.pid, admin, held_count, baseline)
-                if args.trace_gateway:
+                timed = args.trace_gateway or args.trace_peer is not None
+                if timed:
                     before = calibrate()
-                start = drive(directory, listener, port, held, cpus, count, args.cpp_peer)
-                if args.trace_gateway:
-                    save(directory / "clocks.json", dict(before=before, after=calibrate(), port=listener.getsockname()[1]))
+                start = drive(directory, listener, port, held, cpus, count, args.trace_peer or args.cpp_peer)
+                if timed:
+                    # 两个接收端用同一台机器的时钟，一次校准即可比较四个收发时刻。
+                    save(directory / "clocks.json", dict(before=before, after=calibrate(), port=listener.getsockname()[1],
+                                                        trace_gateway=args.trace_gateway,
+                                                        trace_peer=args.trace_peer is not None))
                 snapshot(gateway.pid, admin, held_count, baseline)
                 # 交替由两端先关闭写方向，再验证对端已收到完整EOF。
                 for direction in (0, 1):
@@ -165,7 +169,9 @@ def measure(args, cpus, case, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--cpp-peer", type=Path, help="Linux fluxgate_burst_peer binary, defaults to Python")
+    peer = parser.add_mutually_exclusive_group()
+    peer.add_argument("--cpp-peer", type=Path, help="Linux fluxgate_burst_peer binary, defaults to Python")
+    peer.add_argument("--trace-peer", type=Path, help="fluxgate_burst_peer_trace with kernel receive timestamps")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--trace-gateway", action="store_true", help="record Linux kernel receive timestamps")
     parser.add_argument("--rounds", type=int, default=3)
@@ -178,16 +184,22 @@ def main():
         parser.error("--trace-gateway needs fluxgate_trace")
     if args.cpp_peer:
         args.cpp_peer = args.cpp_peer.resolve(strict=True)
+    if args.trace_peer:
+        args.trace_peer = args.trace_peer.resolve(strict=True)
     cpus = cpu_groups()
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if 0 <= soft < 8192:
         resource.setrlimit(resource.RLIMIT_NOFILE, (8192, hard))
     args.output.mkdir(parents=True)
-    digests = {str(f): hashlib.sha256(f.read_bytes()).hexdigest() for f in (args.binary, args.cpp_peer) if f}
+    binaries = (args.binary, args.cpp_peer, args.trace_peer)
+    digests = {str(f): hashlib.sha256(f.read_bytes()).hexdigest() for f in binaries if f}
+    columns = ["id", "port", "accept", "read", "eof", "reply"]
+    if args.trace_peer:
+        columns.append("kernel_receive_realtime_ns")
     save(args.output / "environment.json",
          dict(parameters=vars(args), cpus=cpus, kernel=platform.release(), python=sys.version, sha256=digests,
               width=WIDTH, period_ns=PERIOD_NS, client_columns=["id", "port", "begin", "send", "reply", "eof"],
-              peer_columns=["id", "port", "accept", "read", "eof", "reply"]))
+              peer_columns=columns))
     runs = []
     for turn in range(1, args.rounds + 1):
         for case in ("burst", "skew"):
