@@ -21,6 +21,7 @@ import time
 from acceptance import (LOOPBACK, add_gateway_arguments, check_gateway, gateway_config,
                         gateway_options, managed_process, reserve_ports, wait_tcp)
 from baseline import process_sample, result_value
+import tcp_stats
 
 
 PROFILES = {
@@ -254,7 +255,7 @@ def run_case(args, profile, concurrency, variant, out, body_root, *, observer=No
     effective = None
     *backend_ports, proxy_port, admin = reserve_ports(4)
     configs = [out / f"backend-{i}.conf" for i in range(2)]
-    with ExitStack() as resources:
+    with tcp_stats.observe(out) as tcp, ExitStack() as resources:
         backends = []
         for i, (config, port) in enumerate(zip(configs, backend_ports)):
             backend_config(config, port, body_root)
@@ -321,6 +322,7 @@ def run_case(args, profile, concurrency, variant, out, body_root, *, observer=No
                "successful_rps": (attempts - failures) / duration,
                "p99_ms": latencies[math.ceil(len(latencies) * .99) - 1] if latencies else None,
                "upstream_request_mib_s": received / duration / MIB, "upstream_response_mib_s": sent / duration / MIB}
+    metrics["tcp"] = tcp
     if details is not None:
         metrics["scheduler"] = details
         metrics["upstream"] = dict(responses=served, request_bytes=received, response_bytes=sent)
@@ -419,6 +421,12 @@ def write_report(path, rows, summary):
                      f"{r['successful_rps']:.1f} | {r.get('p99_ms', '—')} | {r['worst_p99_ms']} | "
                      f"{r['failures']} | {'是' if r['qualifies'] else '否'} |")
     lines.insert(2, "同进程预热后测量。" if summary["mode"] == "warm" else "每个组合重新启动，未执行预热。")
+    overflow = [row["directory"] for row in rows if row.get("tcp", {}).get("time_wait_overflows")]
+    unknown = sum(row.get("tcp", {}).get("time_wait_overflows") is None for row in rows)
+    if overflow or unknown:
+        lines += ["", "## TCP环境提示", "",
+                  f"{len(overflow)}轮出现TIME_WAIT记录溢出，{unknown}轮缺少有效溢出计数。"
+                  "计数覆盖整个网络命名空间。明细见逐轮目录中的tcp.json，容量判断仍按失败率与P99执行。"]
     if summary["cold_start_goal_met"]:
         lines += ["", "## 256并发短连接冷启动逐轮P99不超过30ms且容量达标", ""]
         for name, met in summary["cold_start_goal_met"].items():

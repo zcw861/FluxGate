@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import capacity
+import tcp_stats
 
 
 class CapacityTiming(unittest.TestCase):
@@ -113,6 +114,31 @@ class CapacityTiming(unittest.TestCase):
             self.assertEqual(exit_code.exception.code, 1)
             self.assertFalse(json.loads((out / "summary.json").read_text())["qualified"])
             self.assertIn("81", (out / "REPORT.md").read_text(encoding="utf-8"))
+
+    def test_tcp_counters_follow_column_names(self):
+        files = {"/proc/net/sockstat": "TCP: inuse 4 tw 12 alloc 5\n",
+                 "/proc/net/netstat": "TcpExt: ListenDrops TCPTimeWaitOverflow\nTcpExt: 1 9\n",
+                 "/proc/net/snmp": "Tcp: RetransSegs ActiveOpens\nTcp: 32 9\n",
+                 "/proc/sys/net/ipv4/tcp_max_tw_buckets": "65536\n"}
+        with patch.object(tcp_stats, "_text", side_effect=lambda path: files.get(path, "")):
+            first = tcp_stats.snapshot()
+        self.assertEqual((first["time_wait"], first["time_wait_limit"], first["time_wait_overflows"]), (12, 65536, 9))
+        last = dict(first, time_wait=10, time_wait_overflows=14, retransmitted_segments=0)
+        change = tcp_stats.delta(first, last)
+        self.assertEqual((change["time_wait_end"], change["time_wait_overflows"], change["listen_drops"]), (10, 5, 0))
+        self.assertIsNone(change["listen_overflows"])
+        self.assertIsNone(change["retransmitted_segments"])
+        with self.assertRaises(ValueError):
+            tcp_stats.delta(first, dict(last, namespace="different"))
+        self.assertEqual(tcp_stats._fields("TcpExt: A B\nTcpExt: 2\n", "TcpExt"), {})
+
+    def test_invalid_attempt_retains_tcp_record(self):
+        with patch.object(tcp_stats, "_text", return_value=""), tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            with self.assertRaises(capacity.ClockAdjustment), tcp_stats.observe(directory):
+                raise capacity.ClockAdjustment(8.1)
+            record = json.loads((directory / "tcp.json").read_text())
+            self.assertIsNone(record["changes"]["time_wait_overflows"])
 
     def test_retry_keeps_bad_run(self):
         invalid = StringIO()
