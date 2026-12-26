@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <iostream>
+#include <memory>
 #include <new>
 #include <poll.h>
 #include <stdexcept>
@@ -179,6 +180,108 @@ void testSourceMemoryPressure(bool observe, int allocation) {
     require(budget.unused(), "source table checks leaked global permits");
 }
 
+sockaddr_in loopbackAddress(int fd) {
+    sockaddr_in value{};
+    socklen_t length = sizeof(value);
+    require(::getsockname(fd, reinterpret_cast<sockaddr*>(&value), &length) == 0, "getsockname failed");
+    return value;
+}
+
+fluxgate::UniqueFd connectLoopback(const sockaddr_in& address) {
+    fluxgate::UniqueFd peer(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    require(::connect(peer.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0,
+            "client connect failed");
+    return peer;
+}
+
+fluxgate::UniqueFd acceptUpstream(int fd) {
+    pollfd ready{fd, POLLIN, 0};
+    require(::poll(&ready, 1, 2500) == 1, "listener did not recover");
+    fluxgate::UniqueFd upstream(::accept4(fd, nullptr, nullptr, SOCK_CLOEXEC));
+    require(upstream.valid(), "upstream accept failed");
+    return upstream;
+}
+
+char receiveByte(const fluxgate::UniqueFd& target) {
+    char value;
+    pollfd ready{target.get(), POLLIN, 0};
+    require(::poll(&ready, 1, 2000) == 1 && ::recv(target.get(), &value, 1, 0) == 1,
+            "session did not deliver a byte");
+    return value;
+}
+
+void transferByte(const fluxgate::UniqueFd& source, const fluxgate::UniqueFd& target, char expected) {
+    require(::send(source.get(), &expected, 1, MSG_NOSIGNAL) == 1 && receiveByte(target) == expected,
+            "session did not forward the expected byte");
+}
+
+//两个独立回环端口让客户端确定落在哪个工作线程，共用同一份接入策略和暂停期限。
+void testSharedPauseWhileForwarding() {
+    using namespace fluxgate;
+    AppConfig config;
+    config.maxConnecting = 4;
+    UniqueFd backend(createListenSocket("127.0.0.1", 0, 16));
+    BackendPool pool({{"test", "127.0.0.1", ntohs(loopbackAddress(backend.get()).sin_port), 1U}});
+    Metrics metrics(2);
+    ConnectionBudget budget(4), dialing(4);
+    BufferBudget buffers(8 * config.initialBufferBytes());
+    AdmissionBackoff backoff;
+    ClientAcceptor acceptor(config, metrics, budget, backoff, true);
+    sockaddr_in addresses[2];
+    UniqueFd peers[2], upstreams[2];
+    std::unique_ptr<Worker> workers[2];
+    for (std::size_t i = 0; i < 2; ++i) {
+        UniqueFd listener(createListenSocket("127.0.0.1", 0, 16));
+        addresses[i] = loopbackAddress(listener.get());
+        workers[i].reset(new Worker(i, config, pool, metrics, backoff, dialing, buffers,
+                                    std::move(listener), &acceptor));
+        workers[i]->start();
+        peers[i] = connectLoopback(addresses[i]);
+        upstreams[i] = acceptUpstream(backend.get());
+        transferByte(peers[i], upstreams[i], 'a');
+    }
+
+    //将测试截止时间放到足够远，保证即使进程一度被调度出去，收发也确实在暂停内完成。
+    //到期测试由testBackoffExpiry与真实100毫秒监听重试覆盖，这里不靠睡眠猜测事件顺序。
+    backoff.pause(AdmissionBackoff::Clock::now() + std::chrono::seconds(30));
+    UniqueFd queued[] = {connectLoopback(addresses[0]), connectLoopback(addresses[1])};
+    for (std::size_t i = 0; i < 2; ++i) {
+        transferByte(peers[i], upstreams[i], 'b');
+        transferByte(upstreams[i], peers[i], 'c');
+    }
+    pollfd pending{backend.get(), POLLIN, 0};
+    require(backoff.active() && ::poll(&pending, 1, 0) == 0 && budget.inUse() == 2 &&
+                metrics.snapshot().find("accepted=2 ") == 0,
+            "a worker admitted a client or dialed the backend during a shared pause");
+
+    //直接推进测试读钟，再唤醒两条事件循环。只靠已有的监听积压恢复接入。
+    backoff.deadline([] { return AdmissionBackoff::Clock::time_point::max(); });
+    for (auto& worker : workers) {
+        worker->wake();
+    }
+    UniqueFd recovered[] = {acceptUpstream(backend.get()), acceptUpstream(backend.get())};
+    //两条后端连接的到达顺序不确定，分别发送标记，再核对回复只回到正确的客户端。
+    require(::send(queued[0].get(), "x", 1, MSG_NOSIGNAL) == 1 &&
+                ::send(queued[1].get(), "y", 1, MSG_NOSIGNAL) == 1, "queued client was lost");
+    unsigned seen = 0;
+    for (auto& connection : recovered) {
+        const char value = receiveByte(connection);
+        require(value == 'x' || value == 'y', "invalid request on a recovered connection");
+        const unsigned slot = value == 'x' ? 0U : 1U;
+        seen |= 1U << slot;
+        transferByte(connection, queued[slot], value);
+    }
+    require(seen == 3 && metrics.snapshot().find("accepted=4 ") == 0,
+            "queued connections were not admitted exactly once");
+    for (auto& worker : workers) {
+        worker->stop();
+        worker->join();
+    }
+    require(budget.unused() && dialing.unused() && buffers.inUse() == 0 &&
+                pool.routing()->backends.front().backend->activeConnections() == 0,
+            "shared pause leaked permits, buffers or upstream leases");
+}
+
 enum class RecoveryFault { Listener, Client, Upstream, FirstBuffer, SecondBuffer, Connect, Session, Index };
 
 void testSessionRecovery(RecoveryFault fault, int error = 0) {
@@ -186,27 +289,10 @@ void testSessionRecovery(RecoveryFault fault, int error = 0) {
     const auto endpoint = resolveTcpEndpoint("127.0.0.1", 0);
     UniqueFd backend(createListenSocket(endpoint, 16));
     auto listeners = createWorkerListeners(endpoint, 1, 16, 0);
-    const auto addressOf = [](int fd) {
-        sockaddr_in value{};
-        socklen_t length = sizeof(value);
-        require(::getsockname(fd, reinterpret_cast<sockaddr*>(&value), &length) == 0, "getsockname failed");
-        return value;
-    };
-    auto address = addressOf(listeners.front().get());
-    const auto connectClient = [&] {
-        UniqueFd peer(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
-        require(::connect(peer.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0,
-                "client connect failed");
-        return peer;
-    };
-    const auto acceptBackend = [&] {
-        pollfd ready{backend.get(), POLLIN, 0};
-        require(::poll(&ready, 1, 2500) == 1, "listener did not recover");
-        return UniqueFd(::accept4(backend.get(), nullptr, nullptr, SOCK_CLOEXEC));
-    };
+    const auto address = loopbackAddress(listeners.front().get());
     AppConfig config;
     config.maxConnecting = 2;
-    BackendPool pool({{"test", "127.0.0.1", ntohs(addressOf(backend.get()).sin_port), 1U}});
+    BackendPool pool({{"test", "127.0.0.1", ntohs(loopbackAddress(backend.get()).sin_port), 1U}});
     Metrics metrics(1);
     ConnectionBudget budget(2), dialing(2);
     BufferBudget buffers(4 * config.initialBufferBytes());
@@ -215,9 +301,9 @@ void testSessionRecovery(RecoveryFault fault, int error = 0) {
     const int listener = listeners.front().get();
     Worker worker(0, config, pool, metrics, backoff, dialing, buffers, std::move(listeners.front()), &acceptor);
     worker.start();
-    auto first = connectClient();
-    auto upstream = acceptBackend();
-    require(upstream.valid(), "missing existing connection");
+    auto first = connectLoopback(address);
+    auto upstream = acceptUpstream(backend.get());
+    transferByte(first, upstream, 'a');
     allocationFailures = 0;
     const bool retryRegistration = fault == RecoveryFault::Listener;
     const bool connectError = fault == RecoveryFault::Connect;
@@ -229,42 +315,31 @@ void testSessionRecovery(RecoveryFault fault, int error = 0) {
         backoff.pause();
         worker.wake();
     } else {
-        //先核对真实收发，确保首条会话的两端均已注册，注入只会命中新会话。
-        char byte;
-        pollfd ready{upstream.get(), POLLIN, 0};
-        require(::send(first.get(), "a", 1, MSG_NOSIGNAL) == 1 &&
-                    ::poll(&ready, 1, 2000) == 1 && ::recv(upstream.get(), &byte, 1, 0) == 1 && byte == 'a',
-                "existing session did not become ready");
         detachments = 0;
         watchedListener = listener;
         registrationError = error;
         failedSide = fault == RecoveryFault::Client ? 0 : (fault == RecoveryFault::Upstream ? 1 : -1);
         if (connectError || allocation) {
             failAfterConnect = allocation;
-            watchedUpstreamPort = addressOf(backend.get()).sin_port;
+            watchedUpstreamPort = loopbackAddress(backend.get()).sin_port;
         }
         bufferBytes = config.initialBufferBytes();
         failBufferAt = buffer;
-        auto failed = connectClient();
+        auto failed = connectLoopback(address);
         if (!connectError) {
-            auto abandoned = acceptBackend();
-            require(abandoned.valid(), "injected session never reached the backend");
+            acceptUpstream(backend.get());
         }
+        char byte;
         pollfd closed{failed.get(), POLLIN, 0};
         require(::poll(&closed, 1, 2000) == 1 && ::recv(failed.get(), &byte, 1, 0) == 0,
                 "failed session did not release its client");
     }
-    auto next = connectClient();
-    auto second = acceptBackend();
+    auto next = connectLoopback(address);
+    auto second = acceptUpstream(backend.get());
     retryListener.store(-1);
     watchedListener = -1;
-    require(second.valid(), "missing recovered session");
     //收到后端连接还不能证明会话初始化成功，恢复后的新连接也必须实际完成收发。
-    char response;
-    pollfd recovered{next.get(), POLLIN, 0};
-    require(::send(second.get(), "r", 1, MSG_NOSIGNAL) == 1 && ::poll(&recovered, 1, 2000) == 1 &&
-                ::recv(next.get(), &response, 1, 0) == 1 && response == 'r',
-            "recovered session did not forward the response");
+    transferByte(second, next, 'r');
     if (retryRegistration) {
         require(registrationFailures == 2, "listener did not retry registration");
     } else if (connectError) {
@@ -286,11 +361,7 @@ void testSessionRecovery(RecoveryFault fault, int error = 0) {
                     report.find("connect_failures=0 ") != std::string::npos,
                 "registration failure was attributed to the backend");
     }
-    require(::send(first.get(), "s", 1, MSG_NOSIGNAL) == 1, "existing client disconnected");
-    pollfd data{upstream.get(), POLLIN, 0};
-    char value;
-    require(::poll(&data, 1, 2000) == 1 && ::recv(upstream.get(), &value, 1, 0) == 1 && value == 's',
-            "listener registration failure interrupted a session");
+    transferByte(first, upstream, 's');
     worker.stop();
     worker.join();
     require(budget.unused() && dialing.unused() && buffers.inUse() == 0 &&
@@ -307,6 +378,7 @@ int main() {
             testSourceMemoryPressure(observe, 1);
             testSourceMemoryPressure(observe, 2);
         }
+        testSharedPauseWhileForwarding();
         testSessionRecovery(RecoveryFault::Listener);
         testSessionRecovery(RecoveryFault::Client, ENOMEM);
         testSessionRecovery(RecoveryFault::Upstream, ENOSPC);
