@@ -50,6 +50,49 @@ std::atomic<int> detachments{0};
 //只对新会话的第一个或第二个初始缓冲注入一次失败，不消耗进程的实际可用内存。
 std::atomic<std::size_t> bufferBytes{0};
 std::atomic<int> failBufferAt{0};
+//在当前线程指定第几次分配失败，避免影响主线程和其他连接。
+thread_local int failAllocationAt = 0;
+std::atomic<int> allocationFailures{0};
+std::atomic<in_port_t> watchedUpstreamPort{0};
+std::atomic<int> failAfterConnect{0};
+}
+
+#if defined(__LP64__)
+extern "C" void* __real__Znwm(std::size_t);
+extern "C" void* __wrap__Znwm(std::size_t bytes) {
+    const auto allocate = __real__Znwm;
+#else
+extern "C" void* __real__Znwj(std::size_t);
+extern "C" void* __wrap__Znwj(std::size_t bytes) {
+    const auto allocate = __real__Znwj;
+#endif
+    if (failAllocationAt > 0 && --failAllocationAt == 0) {
+        ++allocationFailures;
+        throw std::bad_alloc();
+    }
+    return allocate(bytes);
+}
+
+extern "C" int __real_connect(int fd, const sockaddr* address, socklen_t length);
+
+extern "C" int __wrap_connect(int fd, const sockaddr* address, socklen_t length) {
+    if (address && length >= sizeof(sockaddr_in) && address->sa_family == AF_INET) {
+        auto port = reinterpret_cast<const sockaddr_in*>(address)->sin_port;
+        if (port && watchedUpstreamPort.compare_exchange_strong(port, 0)) {
+            const int allocation = failAfterConnect.load();
+            if (allocation == 0) {
+                errno = ENOMEM;
+                return -1;
+            }
+            //上游已拨出才注入新会话或索引分配故障，避免依赖标准库生成错误文本的方式。
+            const int result = __real_connect(fd, address, length);
+            if (result == 0 || errno == EINPROGRESS) {
+                failAllocationAt = allocation;
+            }
+            return result;
+        }
+    }
+    return __real_connect(fd, address, length);
 }
 
 #if defined(__LP64__)
@@ -657,7 +700,7 @@ void testBackoffExpiry() {
             "concurrent expiry failed to restore idle state");
 }
 
-enum class RecoveryFault { Listener, Client, Upstream, FirstBuffer, SecondBuffer };
+enum class RecoveryFault { Listener, Client, Upstream, FirstBuffer, SecondBuffer, Connect, Session, Index };
 
 void testSessionRecovery(RecoveryFault fault, int error = 0) {
     using namespace fluxgate;
@@ -696,7 +739,10 @@ void testSessionRecovery(RecoveryFault fault, int error = 0) {
     auto first = connectClient();
     auto upstream = acceptBackend();
     require(upstream.valid(), "missing existing connection");
+    allocationFailures = 0;
     const bool retryRegistration = fault == RecoveryFault::Listener;
+    const bool connectError = fault == RecoveryFault::Connect;
+    const int allocation = fault == RecoveryFault::Session ? 1 : (fault == RecoveryFault::Index ? 2 : 0);
     const int buffer = fault == RecoveryFault::FirstBuffer ? 1 : (fault == RecoveryFault::SecondBuffer ? 2 : 0);
     if (retryRegistration) {
         registrationFailures.store(0);
@@ -713,13 +759,20 @@ void testSessionRecovery(RecoveryFault fault, int error = 0) {
         detachments = 0;
         watchedListener = listener;
         registrationError = error;
-        failedSide = buffer ? -1 : (fault == RecoveryFault::Client ? 0 : 1);
+        failedSide = fault == RecoveryFault::Client ? 0 : (fault == RecoveryFault::Upstream ? 1 : -1);
+        if (connectError || allocation) {
+            failAfterConnect = allocation;
+            watchedUpstreamPort = addressOf(backend.get()).sin_port;
+        }
         bufferBytes = config.initialBufferBytes();
         failBufferAt = buffer;
         auto failed = connectClient();
-        auto abandoned = acceptBackend();
+        if (!connectError) {
+            auto abandoned = acceptBackend();
+            require(abandoned.valid(), "injected session never reached the backend");
+        }
         pollfd closed{failed.get(), POLLIN, 0};
-        require(abandoned.valid() && ::poll(&closed, 1, 2000) == 1 && ::recv(failed.get(), &byte, 1, 0) == 0,
+        require(::poll(&closed, 1, 2000) == 1 && ::recv(failed.get(), &byte, 1, 0) == 0,
                 "failed session did not release its client");
     }
     auto next = connectClient();
@@ -727,11 +780,27 @@ void testSessionRecovery(RecoveryFault fault, int error = 0) {
     retryListener.store(-1);
     watchedListener = -1;
     require(second.valid(), "missing recovered session");
+    //收到后端连接还不能证明会话初始化成功，恢复后的新连接也必须实际完成收发。
+    char response;
+    pollfd recovered{next.get(), POLLIN, 0};
+    require(::send(second.get(), "r", 1, MSG_NOSIGNAL) == 1 && ::poll(&recovered, 1, 2000) == 1 &&
+                ::recv(next.get(), &response, 1, 0) == 1 && response == 'r',
+            "recovered session did not forward the response");
     if (retryRegistration) {
         require(registrationFailures == 2, "listener did not retry registration");
+    } else if (connectError) {
+        const auto report = metrics.snapshot();
+        require(watchedUpstreamPort == 0 && detachments == 1,
+                "missing backoff while reporting a failed connection");
+        require(report.find("rejected_resource_exhaustion=1 ") != std::string::npos &&
+                    report.find("connect_failures=1 ") != std::string::npos &&
+                    pool.routing()->backends.front().backend->failedConnections() == 0,
+                "local memory failure marked the backend as faulty");
     } else {
-        const int expected = buffer || error == ENOMEM || error == ENOSPC ? 1 : 0;
-        require(failedSide == -1 && failBufferAt == 0, "session fault was not injected");
+        const int expected = buffer || allocation || error == ENOMEM || error == ENOSPC ? 1 : 0;
+        require(failedSide == -1 && failBufferAt == 0 && watchedUpstreamPort == 0 &&
+                    allocationFailures == (allocation ? 1 : 0),
+                "session fault was not injected");
         require(detachments == expected, "unexpected session setup backoff");
         const auto report = metrics.snapshot();
         require(report.find("rejected_session_setup=1 ") != std::string::npos &&
@@ -1421,6 +1490,9 @@ int main() {
         testSessionRecovery(RecoveryFault::Upstream, EINVAL);
         testSessionRecovery(RecoveryFault::FirstBuffer);
         testSessionRecovery(RecoveryFault::SecondBuffer);
+        testSessionRecovery(RecoveryFault::Connect);
+        testSessionRecovery(RecoveryFault::Session);
+        testSessionRecovery(RecoveryFault::Index);
         testWorkerAdmissionOwnership(false);
         testWorkerAdmissionOwnership(true);
         testTcpSocketFlags();

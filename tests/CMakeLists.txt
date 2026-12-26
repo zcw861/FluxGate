@@ -10,7 +10,9 @@ target_link_options(fluxgate_tests PRIVATE
     "LINKER:--wrap=write"
     "LINKER:--wrap=listen"
     "LINKER:--wrap=epoll_ctl"
-    # Linux的operator new[](size_t)在64位和32位下分别使用下列符号。
+    "LINKER:--wrap=connect"
+    # Linux的operator new和new[]在64位和32位下分别使用下列符号。
+    "LINKER:--wrap=_Znwm" "LINKER:--wrap=_Znwj"
     "LINKER:--wrap=_Znam" "LINKER:--wrap=_Znaj"
 )
 add_test(NAME fluxgate_tests COMMAND fluxgate_tests)
