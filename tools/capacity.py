@@ -3,7 +3,7 @@
 
 import argparse
 import asyncio
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import csv
 import hashlib
 import json
@@ -228,7 +228,7 @@ async def slow_profile(out, ports, concurrency):
     return len(records), len(records) - len(values), values, duration
 
 
-def run_case(args, profile, concurrency, variant, out, body_root):
+def run_case(args, profile, concurrency, variant, out, body_root, *, observer=None):
     out.mkdir()
     clock_shift_ms = None
     effective = None
@@ -277,18 +277,21 @@ def run_case(args, profile, concurrency, variant, out, body_root):
             if ab_profile(warm, ports, profile, concurrency, args.load_cpus, warmup=True)[1]:
                 raise RuntimeError(f"warmup failed, see {warm}")
 
-        with observe(proxy, backends) as samples:
+        # 可选的调度观测在发压区间外设置线程布局和读取指标，不改变原有负载和计时。
+        probe = observer(proxy, backends, admin, out) if observer else nullcontext()
+        with probe as details, observe(proxy, backends) as samples:
             if profile == "slow":
                 attempts, failures, latencies, duration = asyncio.run(slow_profile(out, ports, concurrency))
             else:
                 attempts, failures, latencies, duration, clock_shift_ms = ab_profile(out, ports, profile, concurrency,
                                                                                       args.load_cpus)
 
-    received = sent = 0
+    received = sent = served = 0
     for config in configs:
         for line in config.with_suffix(".access").read_text(encoding="utf-8").splitlines():
             status, request_bytes, response_bytes = map(int, line.split())
             if status == 200:
+                served += 1
                 received += request_bytes
                 sent += response_bytes
     latencies.sort()
@@ -298,6 +301,9 @@ def run_case(args, profile, concurrency, variant, out, body_root):
                "successful_rps": (attempts - failures) / duration,
                "p99_ms": latencies[math.ceil(len(latencies) * .99) - 1] if latencies else None,
                "upstream_request_mib_s": received / duration / MIB, "upstream_response_mib_s": sent / duration / MIB}
+    if details is not None:
+        metrics["scheduler"] = details
+        metrics["upstream"] = dict(responses=served, request_bytes=received, response_bytes=sent)
     if effective is not None:
         metrics["effective_gateway"] = effective
     for role in ("proxy", "backends"):
@@ -347,11 +353,11 @@ def summarize(rows, *, warmup=False):
     return summary
 
 
-def clock_checked_case(args, profile, concurrency, variant, out, body_root, invalid):
+def clock_checked_case(args, profile, concurrency, variant, out, body_root, invalid, *, observer=None):
     for attempt in range(3):
         attempt_dir = out.with_name(f"{out.name}-retry{attempt}") if attempt else out
         try:
-            result = run_case(args, profile, concurrency, variant, attempt_dir, body_root)
+            result = run_case(args, profile, concurrency, variant, attempt_dir, body_root, observer=observer)
             result["directory"] = attempt_dir.name
             return result
         except ClockAdjustment as error:

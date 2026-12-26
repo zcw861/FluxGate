@@ -35,6 +35,8 @@ if(Python3_Interpreter_FOUND)
             COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/check_worker_stats.py"
                     "$<TARGET_FILE:fluxgate>")
         set_tests_properties(fluxgate_worker_stats PROPERTIES TIMEOUT 30)
+        add_test(NAME fluxgate_worker_scaling
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/check_worker_scaling.py")
     endif()
     add_test(NAME fluxgate_capacity_timing
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/capacity_timing.py")
