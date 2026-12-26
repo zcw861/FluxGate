@@ -25,6 +25,7 @@ endif()
 
 find_package(Python3 QUIET COMPONENTS Interpreter)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_subdirectory(worker)
     add_subdirectory(admission)
     add_subdirectory(metrics)
     add_subdirectory(upstream)

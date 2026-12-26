@@ -1,0 +1,6 @@
+# 用人工时间核对堆调整与最小期限，不依赖系统调度或真实等待。
+add_executable(fluxgate_deadline_heap DeadlineHeap.cpp)
+target_link_libraries(fluxgate_deadline_heap PRIVATE fluxgate_options)
+fluxgate_set_warnings(fluxgate_deadline_heap)
+add_test(NAME fluxgate_deadline_heap COMMAND fluxgate_deadline_heap)
+set_tests_properties(fluxgate_deadline_heap PROPERTIES TIMEOUT 30)
