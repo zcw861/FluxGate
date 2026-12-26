@@ -11,6 +11,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import capacity
 import tcp_stats
+import isolated_loopback
 
 
 class CapacityTiming(unittest.TestCase):
@@ -139,6 +140,31 @@ class CapacityTiming(unittest.TestCase):
                 raise capacity.ClockAdjustment(8.1)
             record = json.loads((directory / "tcp.json").read_text())
             self.assertIsNone(record["changes"]["time_wait_overflows"])
+
+    def test_private_loopback_guards(self):
+        down = [dict(ifname="lo", flags=["LOOPBACK"])]
+        up = [dict(ifname="lo", flags=["LOOPBACK", "UP"])]
+        isolated_loopback.check_namespace("parent", "child", 1, down, setup=True)
+        isolated_loopback.check_namespace("parent", "child", 1, up, setup=False)
+        for ns, pid, links in (("parent", 1, down), ("child", 2, down), ("child", 1, up),
+                               ("child", 1, []), ("child", 1, down + [dict(ifname="eth0")])):
+            with self.subTest(ns=ns, pid=pid, links=links), self.assertRaises(RuntimeError):
+                isolated_loopback.check_namespace("parent", ns, pid, links, setup=True)
+        status = "NoNewPrivs: 1\nCapInh: 0\nCapPrm: 0\nCapEff: 0\nCapBnd: 0\nCapAmb: 0\n"
+        isolated_loopback.check_permissions(status)
+        for wrong in (status.replace("Privs: 1", "Privs: 0"), status.replace("CapEff: 0", "CapEff: 10")):
+            with self.assertRaises(RuntimeError):
+                isolated_loopback.check_permissions(wrong)
+
+    def test_private_retry_gets_a_new_network(self):
+        replies = [dict(clock_shift_ms=3, reason="jump"), dict(result={"p99_ms": 12})]
+        invalid = StringIO()
+        with patch.object(isolated_loopback, "measure", side_effect=replies) as run:
+            result = capacity.clock_checked_case(None, "short", 256, "current", Path("new"), None, invalid,
+                                                 runner=capacity.fresh_case)
+        self.assertEqual([call.args[4] for call in run.call_args_list], [Path("new"), Path("new-retry1")])
+        self.assertEqual(result["directory"], "new-retry1")
+        self.assertEqual(json.loads(invalid.getvalue())["reason"], "jump")
 
     def test_retry_keeps_bad_run(self):
         invalid = StringIO()

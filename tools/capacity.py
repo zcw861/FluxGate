@@ -375,11 +375,20 @@ def summarize(rows, *, warmup=False):
     return summary
 
 
-def clock_checked_case(args, profile, concurrency, variant, out, body_root, invalid, *, observer=None):
+def fresh_case(args, profile, concurrency, variant, out, body_root, *, schedule=None):
+    from isolated_loopback import measure
+    reply = measure(args, profile, concurrency, variant, out, body_root, schedule)
+    if "result" not in reply:
+        raise ClockAdjustment(reply["clock_shift_ms"], reply["reason"])
+    return reply["result"]
+
+
+def clock_checked_case(args, profile, concurrency, variant, out, body_root, invalid, *, runner=None):
+    run = runner or (fresh_case if getattr(args, "fresh_network", False) else run_case)
     for attempt in range(3):
         attempt_dir = out.with_name(f"{out.name}-retry{attempt}") if attempt else out
         try:
-            result = run_case(args, profile, concurrency, variant, attempt_dir, body_root, observer=observer)
+            result = run(args, profile, concurrency, variant, attempt_dir, body_root)
             result["directory"] = attempt_dir.name
             return result
         except ClockAdjustment as error:
@@ -473,6 +482,7 @@ def main():
     parser.add_argument("--variants", nargs="+", choices=VARIANTS, default=list(VARIANTS))
     parser.add_argument("--require-qualified", action="store_true", help="exit 1 after saving any failed capacity check")
     parser.add_argument("--warmup", action="store_true", help="run one excluded round before each short test")
+    parser.add_argument("--fresh-network", action="store_true", help="use a new Linux loopback namespace per attempt")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rounds", type=int, default=3)
     add_gateway_arguments(parser, compare=True)
@@ -517,7 +527,7 @@ def main():
     (args.output / "environment.json").write_text(json.dumps({"binaries": metadata, "rounds": args.rounds,
         "gateway": {"previous": args.previous_settings, "current": args.current_settings},
         "nginx_stream_workers": args.workers, "kernel": os.uname().release, "argv": sys.argv,
-        "profiles": args.profiles, "variants": args.variants, "warmup": args.warmup,
+        "profiles": args.profiles, "variants": args.variants, "warmup": args.warmup, "fresh_network": args.fresh_network,
         "gateway_cpus": args.gateway_cpus, "backend_cpus": args.backend_cpus, "load_cpus": args.load_cpus,
         "include_deferred": args.include_deferred, "nginx": subprocess.getoutput("nginx -v")}, indent=2) + "\n",
         encoding="utf-8")

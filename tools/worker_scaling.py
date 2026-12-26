@@ -13,7 +13,7 @@ import sys
 import time
 
 from acceptance import final_gateway_metrics, gateway_metrics, wait_until
-from capacity import binary_info, clock_checked_case, process_group
+from capacity import binary_info, clock_checked_case, fresh_case, process_group, run_case
 import worker_stats
 
 
@@ -149,6 +149,7 @@ def arguments():
     parser.add_argument("--reuse-port", choices=["0", "1", "auto"], default="1")
     parser.add_argument("--sample-interval", type=int, default=0, help="enable per-worker admission counters")
     parser.add_argument("--skip-direct", action="store_true")
+    parser.add_argument("--fresh-network", action="store_true", help="use a new Linux loopback namespace per attempt")
     parser.add_argument("--allow-shared", action="store_true", help="permit gateway CPUs shared with test drivers")
     parser.add_argument("--gateway-cpus", nargs="+", type=int)
     parser.add_argument("--backend-cpus", nargs=2, type=int)
@@ -211,9 +212,13 @@ def main():
                             options={"latency_sample_interval": args.sample_interval})
             case = argparse.Namespace(**versions, current_settings=settings, previous_settings=settings, warmup=False,
                                       gateway_cpus=args.gateway_cpus, backend_cpus=args.backend_cpus, load_cpus=args.driver_cpus)
-            observe = partial(scheduler, layout=layout, count=count, placement=placement, sample=args.sample_interval)
+            plan = dict(count=count, placement=placement, sample=args.sample_interval)
+            if args.fresh_network:
+                runner = partial(fresh_case, schedule=plan)
+            else:
+                runner = partial(run_case, observer=partial(scheduler, layout=layout, **plan))
             row = clock_checked_case(case, "short", args.concurrency, variant, folder, args.output, invalid,
-                                     observer=observe)
+                                     runner=runner)
             row.update(round=turn, workers=count, placement=placement)
             # 发压进程还花时间启动和写出结果。以包含这些操作的观测窗口归一化，
             # 不要除以只覆盖请求的短区间，避免将初始化和写文件的CPU开销全部计入请求。
