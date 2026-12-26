@@ -15,6 +15,7 @@ import time
 from acceptance import (LOOPBACK, check_gateway, final_gateway_metrics, gateway_config, gateway_metrics,
                         managed_process, reserve_ports, wait_tcp, wait_until)
 from soak_resources import client_source, inspect_resources
+import isolated_loopback
 import tcp_stats
 import worker_stats
 
@@ -194,9 +195,18 @@ def affinity(cpus):
     return ["taskset", "-c", ",".join(map(str, cpus))] if cpus else []
 
 
-def run(args):
+def check_isolated_tcp(tcp, out):
+    # 任意一项不可读取也不能把该轮当作已验证的隔离对照。保留失败时的原始计数。
+    for name in ("time_wait_start", "time_wait_overflows", "listen_drops", "listen_overflows"):
+        if tcp.get(name) != 0:
+            raise RuntimeError(f"invalid isolated TCP counter {name}={tcp.get(name)}, see {out}/tcp.json")
+
+
+def run(args, network=None):
     out = args.output
     out.mkdir(parents=True, exist_ok=False)
+    if network is not None:
+        save(out / "network.json", network)
     total = args.idle + args.active
     resources = inspect_resources(total, client_pairs=8, backend_count=8, short_per_second=0, buffer_size=4096)
     hashes = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in (args.binary, args.backend)}
@@ -231,6 +241,8 @@ def run(args):
                     c2b_bytes=result["requests"] * len(REQUEST), b2c_bytes=result["requests"] * REPLY_SIZE)
     if any(final[key] != value for key, value in expected.items()):
         raise RuntimeError(f"incomplete or misclassified traffic {final}")
+    if network is not None:
+        check_isolated_tcp(tcp, out)
     result.update(effective=effective, tcp=tcp)
     save(out / "result.json", result)
     return result
@@ -241,6 +253,8 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--backend", type=Path, required=True, help="path to fluxgate_test_upstream")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--fresh-network", action="store_true",
+                        help="use a private loopback with a TIME_WAIT limit of at least 262144")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--idle", type=int, default=4096)
     parser.add_argument("--active", type=int, default=8)
@@ -262,7 +276,11 @@ def main():
         parser.error("increase --timeout or --rate to leave a quiet interval after ramp")
     if (args.timeout + 1) * 1000 * args.active > 2_000_000 * args.period_ms:
         parser.error("too many raw probe samples, use fewer active sessions or increase --period-ms")
-    print(json.dumps(run(args)))
+    if args.fresh_network:
+        result = isolated_loopback.launch("timeout", dict(arguments=vars(args)))
+    else:
+        result = run(args)
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":

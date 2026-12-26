@@ -12,12 +12,16 @@ import sys
 
 def measure(args, profile, concurrency, variant, directory, body_root, schedule):
     # 按单次尝试新建，校时异常之后也不复用上一次的连接表。父进程始终留在原网络。
-    parent = os.readlink("/proc/self/ns/net")
     request = dict(arguments=vars(args), profile=profile, concurrency=concurrency, variant=variant,
                    directory=directory, body_root=body_root, schedule=schedule)
+    return launch("capacity", request)
+
+
+def launch(workload, request):
+    parent = os.readlink("/proc/self/ns/net")
     command = ["unshare", "--user", "--map-current-user", "--keep-caps", "--net", "--pid",
                "--fork", "--kill-child", "--mount-proc", sys.executable, "-I", "-B", str(Path(__file__).resolve()),
-               "setup", parent]
+               "setup", parent, workload]
     reply = subprocess.run(command, input=json.dumps(request, default=str), stdout=subprocess.PIPE,
                            check=True, text=True)
     return json.loads(reply.stdout)
@@ -36,6 +40,31 @@ def check_permissions(status):
     caps = ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")
     if any(int(fields[key], 16) for key in caps) or int(fields["NoNewPrivs"]) != 1:
         raise RuntimeError("unexpected process privileges in private loopback")
+
+
+def prepare_timeout_network():
+    # 10万条代理会话每条包含两段TCP。只在核实隔离的临时回环内提高上限，
+    # 保留更大的原值。写入受限或读回不一致时终止，不回退到宿主网络。
+    path = Path("/proc/sys/net/ipv4/tcp_max_tw_buckets")
+    previous = int(path.read_text())
+    if previous < 262144:
+        path.write_text("262144\n", encoding="ascii")
+        if int(path.read_text()) != 262144:
+            raise RuntimeError("private TIME_WAIT limit did not take effect")
+    return previous
+
+
+def run_timeout(request, namespace, parent, previous):
+    # 权限检查完成后才导入负载工具，复用同一份预检、计时和资源核对逻辑。
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import timeout_load
+    args = argparse.Namespace(**request["arguments"])
+    for key in ("binary", "backend", "output"):
+        setattr(args, key, Path(getattr(args, key)))
+    info = dict(parent=parent, namespace=namespace, uid=os.geteuid(), loopback_only=True,
+                capabilities_dropped=True, initial_time_wait_limit=previous)
+    with redirect_stdout(sys.stderr):
+        return timeout_load.run(args, network=info)
 
 
 def run_request(request, namespace, parent):
@@ -71,19 +100,26 @@ def run_request(request, namespace, parent):
 
 
 def main():
-    operation, parent = sys.argv[1:]
-    if operation not in ("setup", "measure"):
+    operation, parent, workload, *saved = sys.argv[1:]
+    if operation not in ("setup", "measure") or workload not in ("capacity", "timeout"):
         raise ValueError("invalid private loopback step")
     namespace = os.readlink("/proc/self/ns/net")
     links = json.loads(subprocess.check_output(["ip", "-j", "link"]))
     check_namespace(parent, namespace, os.getpid(), links, setup=operation == "setup")
     if operation == "setup":
+        previous = prepare_timeout_network() if workload == "timeout" else 0
         subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
         # exec保持私有空间的首进程身份。首进程退出时，内核回收该空间内的剩余进程。
         os.execvp("setpriv", ["setpriv", "--bounding-set=-all", "--inh-caps=-all", "--ambient-caps=-all",
-                              "--no-new-privs", sys.executable, "-I", "-B", __file__, "measure", parent])
+                              "--no-new-privs", sys.executable, "-I", "-B", __file__, "measure", parent, workload,
+                              str(previous)])
     check_permissions(Path("/proc/self/status").read_text())
-    print(json.dumps(run_request(json.load(sys.stdin), namespace, parent)))
+    request = json.load(sys.stdin)
+    if workload == "timeout":
+        result = run_timeout(request, namespace, parent, int(saved[0]))
+    else:
+        result = run_request(request, namespace, parent)
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":
