@@ -139,10 +139,10 @@ def check_gateway(binary, config, log):
 
 
 def gateway_config(port, management, backend_ports, *, workers=4, limit=4096, timeout_ms=5000, backlog=4096,
-                   reuse_port="auto", options=None):
+                   reuse_port="auto", options=None, buffer_size=65536, idle_seconds=60):
     header = (f"[server]\nlisten_host = {LOOPBACK}\nlisten_port = {port}\nmanagement_port = {management}\n"
               f"workers = {workers}\nbacklog = {backlog}\nmax_connections = {limit}\n"
-              f"buffer_size = 65536\nconnect_timeout_ms = 3000\nidle_timeout_seconds = 60\n"
+              f"buffer_size = {buffer_size}\nconnect_timeout_ms = 3000\nidle_timeout_seconds = {idle_seconds}\n"
               f"shutdown_timeout_ms = {timeout_ms}\nstats_interval_seconds = 0\nlog_level = info\n")
     # 省略auto可让尚不支持reuse_port的旧版继续读取同一套配置。
     if reuse_port != "auto":

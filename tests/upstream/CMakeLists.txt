@@ -5,6 +5,8 @@ target_link_libraries(fluxgate_test_upstream PRIVATE fluxgate_core)
 fluxgate_set_warnings(fluxgate_test_upstream)
 
 if(Python3_Interpreter_FOUND)
+    add_test(NAME fluxgate_timeout_load
+             COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/check_timeout_load.py")
     add_test(NAME fluxgate_test_upstream_io
              COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/check_upstream.py"
                      "$<TARGET_FILE:fluxgate_test_upstream>")
