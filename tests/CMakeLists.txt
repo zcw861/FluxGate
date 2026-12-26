@@ -32,6 +32,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 if(Python3_Interpreter_FOUND)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test(NAME fluxgate_worker_deadlines
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/worker/check_deadlines.py"
+                    "$<TARGET_FILE:fluxgate>")
+        set_tests_properties(fluxgate_worker_deadlines PROPERTIES TIMEOUT 30)
         add_test(NAME fluxgate_worker_stats
             COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/check_worker_stats.py"
                     "$<TARGET_FILE:fluxgate>")
