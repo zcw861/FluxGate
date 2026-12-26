@@ -1,0 +1,5 @@
+# 独立对照不进入默认构建、自动回归或安装，避免在功能测试期间占满CPU。
+add_executable(fluxgate_counter_bench EXCLUDE_FROM_ALL CounterBench.cpp)
+set_target_properties(fluxgate_counter_bench PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+target_link_libraries(fluxgate_counter_bench PRIVATE fluxgate_core)
+fluxgate_set_warnings(fluxgate_counter_bench)
