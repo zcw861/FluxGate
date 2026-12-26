@@ -3,9 +3,11 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <new>
+#include <pthread.h>
 #include <stdexcept>
 #include <system_error>
 #include <sys/epoll.h>
@@ -190,6 +192,14 @@ bool Worker::updateListener(Clock::time_point& waitUntil) {
 
 //Worker 在 I/O 就绪或最近截止时间到达时继续执行。
 void Worker::run() {
+    //只在所属线程启动时命名。编号与日志及管理指标一致，诊断工具无需猜测线程创建顺序。
+    //配置最多128个Worker，最长名称fg-worker-127可放入Linux的15字节名称限制。
+    char name[32];
+    std::snprintf(name, sizeof(name), "fg-worker-%zu", index_);
+    const int nameError = ::pthread_setname_np(::pthread_self(), name);
+    if (nameError != 0) {
+        FG_LOG_WARN("worker=%zu cannot set thread name, error=%d", index_, nameError);
+    }
     FG_LOG_INFO("worker=%zu started", index_);
     std::vector<epoll_event> events(config_.maxEvents);
     nextSessionDeadline_ = Clock::time_point::max();

@@ -502,9 +502,24 @@ def test_http_health_probe(binary):
         wait_until(lambda: state() == 200, "HTTP backend did not recover")
 
 
+def check_worker_names(process, workers):
+    expected = sorted(f"fg-worker-{index}" for index in range(workers))
+
+    def names_ready():
+        try:
+            names = [path.read_text().strip() for path in Path(f"/proc/{process.pid}/task").glob("*/comm")]
+        except FileNotFoundError:
+            # 管理线程可能刚好退出，下一轮重新获取线程清单。
+            return False
+        return sorted(name for name in names if name.startswith("fg-worker-")) == expected
+
+    wait_until(names_ready, "missing or duplicate worker names")
+
+
 def test_worker_dispatch_under_idle_skew(binary):
     # 按批轮转只适用于单监听，显式覆盖四Worker默认值。
-    with gateway(binary, workers=4, reuse_port=0) as (_, backend, port, log), ExitStack() as connections:
+    with gateway(binary, workers=4, reuse_port=0) as (process, backend, port, log), ExitStack() as connections:
+        check_worker_names(process, 4)
         def open_session():
             client, upstream = connections.enter_context(connection(backend, port))
             client_port = client.getsockname()[1]
@@ -905,6 +920,7 @@ def test_reuse_port(binary):
     with gateway(binary, workers=4, management_port=admin, latency_sample_interval=1,
                  source_max_connections=64, source_table_capacity=1, shutdown_timeout_ms=2000,
                  log_level="info") as (process, backend, port, log):
+        check_worker_names(process, 4)
         with ExitStack() as held:
             peers = [held.enter_context(connection(backend, port)) for _ in range(64)]
             for client, upstream in peers:
