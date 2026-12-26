@@ -5,6 +5,8 @@ target_link_libraries(fluxgate_burst_peer PRIVATE fluxgate_options)
 fluxgate_set_warnings(fluxgate_burst_peer)
 
 if(Python3_Interpreter_FOUND)
+    add_test(NAME fluxgate_isolated_burst_report
+             COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/check_isolated_report.py")
     add_test(NAME fluxgate_burst_peer_io
              COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/check_peer.py"
                      "$<TARGET_FILE:fluxgate_burst_peer>")
