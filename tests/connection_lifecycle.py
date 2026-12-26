@@ -544,7 +544,9 @@ def test_worker_dispatch_under_idle_skew(binary):
 
 
 def test_idle_timeout(binary):
-    with gateway(binary, idle_timeout_seconds=1) as (process, backend, port, log):
+    admin = management_port()
+    with gateway(binary, idle_timeout_seconds=1, workers=1, management_port=admin,
+                 latency_sample_interval=1024) as (process, backend, port, log):
         descriptors = Path(f"/proc/{process.pid}/fd")
         baseline_count = len(list(descriptors.iterdir()))
         with connection(backend, port) as (client, _):
@@ -556,6 +558,18 @@ def test_idle_timeout(binary):
                    "idle timeout left descriptors open")
         assert "closed: idle_timeout" in log.read_text(encoding="utf-8")
         assert 0.7 <= elapsed < 1.8, f"one-second idle timeout took {elapsed:.3f} s"
+        # 即使本条连接未抽中，低频超时处理仍按整批计数，不能乘以抽样间隔。
+        status, _, text = management_get(admin, "/metrics")
+        assert status == 200
+        data = dict(line.rsplit(" ", 1) for line in text.splitlines() if not line.startswith("#"))
+        prefix = "fluxgate_worker_timeout_"
+        label = '{worker="0"}'
+        assert int(data[prefix + "examined_total" + label]) >= 1
+        assert int(data[prefix + "expired_total" + label]) == 1
+        count = int(data[prefix + "seconds_count" + label])
+        assert count >= 1 and float(data[prefix + "seconds_sum" + label]) > 0
+        buckets = [int(value) for key, value in data.items() if key.startswith(prefix + "seconds_bucket{")]
+        assert len(buckets) == 21 and buckets == sorted(buckets) and buckets[-1] == count
         print(f"idle timeout elapsed {elapsed:.3f} s", flush=True)
 
 
@@ -1336,7 +1350,7 @@ def test_management(binary):
             assert status == 200 and "version=0.0.4" in content_type
             assert "fluxgate_queue_wait_seconds" not in metrics, "sampling should be opt-in"
             assert "fluxgate_worker_admitted_total" not in metrics, "scheduling counters require observation"
-            for prefix in ("fluxgate_worker_listener_", "fluxgate_listener_", "fluxgate_ready_io_",
+            for prefix in ("fluxgate_worker_listener_", "fluxgate_worker_timeout_", "fluxgate_listener_", "fluxgate_ready_io_",
                            "fluxgate_first_upstream_write_", "fluxgate_forward_to_response_"):
                 assert prefix not in metrics, "direct listener observations require sampling"
             for sample in (

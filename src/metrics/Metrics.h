@@ -60,6 +60,10 @@ struct ForwardingCounters {
     LatencyHistogram firstUpstreamWrite;
     LatencyHistogram forwardToResponse;
     LatencyHistogram loopWork;
+    //超时处理整批计量。examined含重新核对后仍然有效的会话，expired只含本批真正关闭的会话。
+    LatencyHistogram timeoutWork;
+    std::atomic<std::uint64_t> timeoutExamined{0};
+    std::atomic<std::uint64_t> timeoutExpired{0};
     //多监听下的事件处理与接入。记录线程实际看到就绪事件之后的用时。
     LatencyHistogram readyIo;
     LatencyHistogram listenerDelay;

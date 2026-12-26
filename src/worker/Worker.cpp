@@ -240,7 +240,19 @@ void Worker::run() {
         }
         const bool deadlineDue = now >= nextSessionDeadline_;
         if (deadlineDue) {
-            expireSessions(now);
+            //超时处理不接管新连接，前后数量之差就是本批关闭数。单写者每批发布一次，
+            //避免逐会话原子操作。关闭观测时沿用epoll返回后的时刻，不再读钟。
+            const auto before = sessions_.size();
+            const auto examined = expireSessions(now);
+            if (metrics_.latencyEnabled()) {
+                auto& counters = forwardingCounters_;
+                counters.timeoutWork.observe(Clock::now() - now);
+                auto& checked = counters.timeoutExamined;
+                auto& expired = counters.timeoutExpired;
+                checked.store(checked.load(std::memory_order_relaxed) + examined, std::memory_order_relaxed);
+                expired.store(expired.load(std::memory_order_relaxed) + (before - sessions_.size()),
+                              std::memory_order_relaxed);
+            }
         }
 
         //通常复用epoll返回后的时刻。超时清理单独排除在读写用时之外。
@@ -686,7 +698,8 @@ Worker::Clock::time_point Worker::sessionDeadline(const ProxySession& session) c
 }
 
 //有 I/O 活动时空闲截止时间只会后移，到点后再核对实际活动时间。
-void Worker::expireSessions(Clock::time_point now) {
+std::size_t Worker::expireSessions(Clock::time_point now) {
+    const auto examined = sessions_.size();
     nextSessionDeadline_ = Clock::time_point::max();
     for (auto it = sessions_.begin(); it != sessions_.end();) {
         const auto entry = it++;
@@ -704,6 +717,7 @@ void Worker::expireSessions(Clock::time_point now) {
             closeSession(entry, SessionResult::IdleTimeout);
         }
     }
+    return examined;
 }
 
 void Worker::setFdEvents(int fd, int operation, std::uint32_t events, std::uint64_t key) {

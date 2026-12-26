@@ -236,6 +236,8 @@ void Metrics::writePrometheus(std::ostream& stream) const {
     workerCounter("fluxgate_worker_batch_yields_total", &ForwardingCounters::batchYields);
     workerCounter("fluxgate_worker_wakeups_total", &ForwardingCounters::wakeups);
     workerCounter("fluxgate_worker_wake_signals_total", &ForwardingCounters::wakeSignals);
+    workerCounter("fluxgate_worker_timeout_examined_total", &ForwardingCounters::timeoutExamined);
+    workerCounter("fluxgate_worker_timeout_expired_total", &ForwardingCounters::timeoutExpired);
 
     //连接阶段按进程合并，避免为每个后端或来源地址生成时间序列。
     const auto precision = stream.precision();
@@ -263,11 +265,15 @@ void Metrics::writePrometheus(std::ostream& stream) const {
     writeStage("fluxgate_ready_io_seconds", &ForwardingCounters::readyIo);
     writeStage("fluxgate_listener_delay_seconds", &ForwardingCounters::listenerDelay);
     writeStage("fluxgate_listener_work_seconds", &ForwardingCounters::listenerWork);
-    stream << "# TYPE fluxgate_worker_loop_seconds histogram\n";
-    for (std::size_t i = 0; i < workerCount_; ++i) {
-        writeHistogram(stream, "fluxgate_worker_loop_seconds", forwardingCounters_[i].loopWork.snapshot(),
-                       "worker=\"" + std::to_string(i) + "\"");
-    }
+    const auto writeWorkerStage = [&](const char* name, LatencyHistogram ForwardingCounters::*member) {
+        stream << "# TYPE " << name << " histogram\n";
+        for (std::size_t i = 0; i < workerCount_; ++i) {
+            writeHistogram(stream, name, (forwardingCounters_[i].*member).snapshot(),
+                           "worker=\"" + std::to_string(i) + "\"");
+        }
+    };
+    writeWorkerStage("fluxgate_worker_loop_seconds", &ForwardingCounters::loopWork);
+    writeWorkerStage("fluxgate_worker_timeout_seconds", &ForwardingCounters::timeoutWork);
     stream.precision(precision);
 }
 

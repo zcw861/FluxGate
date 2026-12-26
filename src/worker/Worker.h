@@ -84,7 +84,7 @@ private:
     SessionResult retryUpstream(RegisteredSession& entry);
     void updateInterests(RegisteredSession& entry); //根据会话状态修改 epoll 注册。
     void closeSession(Sessions::iterator entry, SessionResult reason);
-    void expireSessions(Clock::time_point now); //检查到期会话并安排下一次唤醒。
+    std::size_t expireSessions(Clock::time_point now); //安排下一次唤醒，返回实际核对过期限的会话数。
     Clock::time_point sessionDeadline(const ProxySession& session) const;
     void setFdEvents(int fd, int operation, std::uint32_t events, std::uint64_t key);
     void updateFdInterest(int fd, std::uint32_t events, std::uint64_t key, std::uint32_t& installed);
