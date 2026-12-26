@@ -30,6 +30,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_subdirectory(burst)
 endif()
 if(Python3_Interpreter_FOUND)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test(NAME fluxgate_worker_stats
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/check_worker_stats.py"
+                    "$<TARGET_FILE:fluxgate>")
+        set_tests_properties(fluxgate_worker_stats PROPERTIES TIMEOUT 30)
+    endif()
     add_test(NAME fluxgate_capacity_timing
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/capacity_timing.py")
     add_test(NAME fluxgate_soak_resources
