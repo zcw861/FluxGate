@@ -11,11 +11,13 @@
 #include <system_error>
 #include <unordered_map>
 #include <utility>
+#include "ShortTrace.h"
 #include "base/UniqueFd.h"
 #include "net/Net.h"
 
 namespace {
 using fluxgate::UniqueFd;
+using fixture::ShortTrace;
 constexpr std::size_t maxHeader = 512;
 
 int checked(int rc, const char* name) {
@@ -53,9 +55,12 @@ std::string payloadResponse() {
 }
 
 struct Connection {
-    explicit Connection(UniqueFd socket) : fd(std::move(socket)) {}
+    Connection(UniqueFd socket, unsigned port, ShortTrace& trace)
+        : fd(std::move(socket)), peerPort(port), timing(trace) {}
 
     UniqueFd fd;
+    unsigned peerPort;
+    ShortTrace& timing;
     std::string input;
     std::string small;
     std::size_t sent = 0;
@@ -69,6 +74,7 @@ struct Connection {
         if (end == std::string::npos) {
             return input.size() < maxHeader;
         }
+        const auto received = timing.enabled() ? ShortTrace::now() : 0;
         //只允许压测工具的固定头部与简单路径，拒绝请求体、额外头字段及需要JSON转义的字符。
         const auto sep = input.find(' ', 4);
         if (input.compare(0, 5, "GET /") || sep >= end) {
@@ -88,6 +94,9 @@ struct Connection {
         }
         const std::string body = "{\"backend\":\"" + node + "\",\"path\":\"" + path + "\"}";
         small = header("application/json", body.size(), closeAfter) + body;
+        if (timing.enabled() && path.compare(0, 7, "/short/") == 0) {
+            timing.record(path, peerPort, received);
+        }
         return true;
     }
 
@@ -140,7 +149,7 @@ void watch(int epoll, int operation, int fd, std::uint32_t events) {
     checked(::epoll_ctl(epoll, operation, fd, &event), "epoll_ctl");
 }
 
-void serve(const std::string& host, std::uint16_t port, const std::string& node) {
+void serve(const std::string& host, std::uint16_t port, const std::string& node, ShortTrace& timing) {
     sigset_t signals;
     ::sigemptyset(&signals);
     ::sigaddset(&signals, SIGTERM);
@@ -173,7 +182,10 @@ void serve(const std::string& host, std::uint16_t port, const std::string& node)
             if (fd == listener.get()) {
                 //水平触发会继续通知未接完的连接。限制每批接入，给已经在收发的会话留机会。
                 for (int n = 0; n < 64; ++n) {
-                    UniqueFd peer(::accept4(fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC));
+                    sockaddr_in source{};
+                    socklen_t length = sizeof(source);
+                    UniqueFd peer(::accept4(fd, timing.enabled() ? reinterpret_cast<sockaddr*>(&source) : nullptr,
+                                            timing.enabled() ? &length : nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC));
                     if (!peer.valid()) {
                         if (errno == EAGAIN || errno == EWOULDBLOCK) {
                             break;
@@ -185,7 +197,7 @@ void serve(const std::string& host, std::uint16_t port, const std::string& node)
                     }
                     const int key = peer.get();
                     watch(epoll.get(), EPOLL_CTL_ADD, key, EPOLLIN);
-                    clients.emplace(key, Connection(std::move(peer)));
+                    clients.emplace(key, Connection(std::move(peer), ntohs(source.sin_port), timing));
                 }
                 continue;
             }
@@ -205,14 +217,16 @@ void serve(const std::string& host, std::uint16_t port, const std::string& node)
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 4 || (std::string(argv[1]) != "127.0.0.1" && std::string(argv[1]) != "10.73.9.2")) {
-            throw std::invalid_argument("expected loopback or isolated backend IP, port and node number");
+        if ((argc != 4 && argc != 5) || (std::string(argv[1]) != "127.0.0.1" && std::string(argv[1]) != "10.73.9.2")) {
+            throw std::invalid_argument("expected loopback or isolated backend IP, port, node number and optional trace file");
         }
         const unsigned index = number(argv[3], 16);
         if (!index) {
             throw std::invalid_argument("expected a node number in 1..16");
         }
-        serve(argv[1], static_cast<std::uint16_t>(number(argv[2], 65535)), "node-" + std::to_string(index));
+        ShortTrace timing(argc == 5 ? argv[4] : nullptr);
+        serve(argv[1], static_cast<std::uint16_t>(number(argv[2], 65535)), "node-" + std::to_string(index), timing);
+        timing.save();
     } catch (const std::exception& error) {
         std::cerr << error.what() << std::endl;
         return 1;

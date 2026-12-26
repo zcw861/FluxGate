@@ -169,6 +169,8 @@ def exercise(args):
             # 两组都保持相同数量的服务进程、端口与CPU集合，只替换测试后端程序。
             if args.cpp_upstream:
                 cmd = [args.cpp_upstream, BACKEND, port, i + 1]
+                if args.trace_short:
+                    cmd.append(out / f"backend-{i}.json")
             else:
                 cmd = [sys.executable, "-B", ROOT / "tools/async_upstream.py", "--host", BACKEND,
                        "--port", port, "--name", f"node-{i + 1}", "--payloads", "--idle-timeout", 60,
@@ -308,8 +310,8 @@ def main():
             parser.error("--trace-gateway requires the fluxgate_trace test binary")
         args.trace_short = True
     if args.cpp_upstream:
-        if args.collect_after_warmup or args.trace_short:
-            parser.error("the C++ upstream does not support Python GC or request tracing")
+        if args.collect_after_warmup:
+            parser.error("the C++ upstream does not support Python GC")
         args.cpp_upstream = str(Path(args.cpp_upstream).resolve(strict=True))
     if not (2 <= args.duration <= 20 and 2 <= args.setup_window <= 25 and 2 <= args.backends <= 16):
         parser.error("duration 2–20, setup window 2–25, backends 2–16")

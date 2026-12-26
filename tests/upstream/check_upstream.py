@@ -1,10 +1,12 @@
 """C++隔离后端的接口回归。使用与容量测试相同的请求和逐字节响应。"""
 
+import json
 from pathlib import Path
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 from acceptance import LOOPBACK, managed_process, wait_until
@@ -76,6 +78,33 @@ def main(binary):
             server.terminate()
             if server.wait(timeout=3):
                 raise AssertionError(log.read_text())
+
+        # 只应记录短请求。时间必须落在发压端的实测区间内，端口用于匹配网关上游连接。
+        trace = Path(folder) / "trace.json"
+        with managed_process([binary, LOOPBACK, "0", "2", str(trace)], log) as server:
+            wait_until(lambda: "listening on" in log.read_text() or server.poll() is not None, "startup")
+            address = LOOPBACK, int(log.read_text().splitlines()[0].rsplit(":", 1)[1])
+            samples = {}
+            intervals = []
+            for sequence in (0, 1):
+                with socket.create_connection(address, timeout=2) as peer:
+                    peer.sendall(request("/warmup/9"))
+                    expect(peer, "/warmup/9")
+                    path = f"/short/1/{sequence}"
+                    samples[path] = peer.getsockname()[1]
+                    start = time.monotonic_ns()
+                    peer.sendall(request(path, True))
+                    expect(peer, path, True)
+                    intervals.append((start, time.monotonic_ns()))
+            server.terminate()
+            if server.wait(timeout=3):
+                raise AssertionError(log.read_text())
+        data = json.loads(trace.read_text())
+        if data["ports"] != samples or data["gc_ns"] or len(data["requests"]) != 2:
+            raise AssertionError(data)
+        for i, (shard, seq, received, reply) in enumerate(data["requests"]):
+            if (shard, seq) != (1, i) or not intervals[i][0] <= received <= reply <= intervals[i][1]:
+                raise AssertionError(data)
 
 
 if __name__ == "__main__":
