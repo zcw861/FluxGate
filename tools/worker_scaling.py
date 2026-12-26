@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""用两路本机HTTP短连接测量工作线程数量、核心布局和调度成本。"""
+"""用本机HTTP短连接测量工作线程数量、核心布局和调度成本。"""
 
 import argparse
 from contextlib import contextmanager
@@ -18,7 +18,7 @@ import worker_stats
 
 
 def children_cpu():
-    # 观测区间内只有两路发压子进程退出并被等待。网关与Nginx在区间结束后才退出。
+    # 观测区间内只有发压子进程退出并被等待。网关与Nginx在区间结束后才退出。
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     return usage.ru_utime + usage.ru_stime
 
@@ -142,13 +142,18 @@ def arguments():
     parser.add_argument("--gateway-cpus", nargs="+", type=int)
     parser.add_argument("--backend-cpus", nargs=2, type=int)
     parser.add_argument("--load-cpus", nargs="+", type=int, help="two or four distinct ApacheBench CPUs")
+    parser.add_argument("--load-processes", type=int, choices=(2, 4),
+                        help="default one per load CPU, use 4 with two CPUs to isolate process count")
     args = parser.parse_args()
     if args.rounds < 1 or not 0 <= args.sample_interval <= 1_000_000:
         parser.error("invalid round count or sampling interval")
-    drivers = len(args.load_cpus) if args.load_cpus else 2
-    if drivers not in (2, 4):
+    cpu_count = len(args.load_cpus) if args.load_cpus else 2
+    if cpu_count not in (2, 4):
         parser.error("provide two or four load CPUs")
-    if not drivers <= args.concurrency <= 4096 or args.concurrency % drivers:
+    args.load_processes = args.load_processes or cpu_count
+    if args.load_processes < cpu_count:
+        parser.error("provide at least one process per load CPU")
+    if not args.load_processes <= args.concurrency <= 4096 or args.concurrency % args.load_processes:
         parser.error("concurrency must be divisible by the load process count and at most 4096")
     if any(n < 1 or n > 128 for n in args.workers):
         parser.error("workers must be in 1..128")
@@ -158,13 +163,15 @@ def arguments():
     args.backend_cpus = args.backend_cpus or [cpu for cpu in allowed if cpu not in args.load_cpus][-2:]
     test = args.backend_cpus + args.load_cpus
     args.gateway_cpus = args.gateway_cpus or [cpu for cpu in allowed if cpu not in test]
-    if len(set(test)) != drivers + 2 or not args.gateway_cpus or not set(args.gateway_cpus + test) <= set(allowed):
+    if len(set(test)) != cpu_count + 2 or not args.gateway_cpus or not set(args.gateway_cpus + test) <= set(allowed):
         parser.error("use distinct backend and load CPUs and provide available gateway CPUs")
     if not args.allow_shared and set(test).intersection(args.gateway_cpus):
         parser.error("overlapping CPU assignments require --allow-shared")
     for items in (args.workers, args.placements, args.gateway_cpus):
         if len(items) != len(set(items)):
             parser.error("duplicate workers, placements or CPU identifiers")
+    # 只允许显式指定的四路进程共用两个发压CPU。拓扑、进程到CPU的映射分别留档。
+    args.driver_cpus = args.load_cpus * (args.load_processes // cpu_count)
     return args
 
 
@@ -191,13 +198,13 @@ def main():
             settings = dict(workers=count, reuse_port=args.reuse_port, limit=4096,
                             options={"latency_sample_interval": args.sample_interval})
             case = argparse.Namespace(**versions, current_settings=settings, previous_settings=settings, warmup=False,
-                                      gateway_cpus=args.gateway_cpus, backend_cpus=args.backend_cpus, load_cpus=args.load_cpus)
+                                      gateway_cpus=args.gateway_cpus, backend_cpus=args.backend_cpus, load_cpus=args.driver_cpus)
             observe = partial(scheduler, layout=layout, count=count, placement=placement, sample=args.sample_interval)
             row = clock_checked_case(case, "short", args.concurrency, variant, folder, args.output, invalid,
                                      observer=observe)
             row.update(round=turn, workers=count, placement=placement)
             # 发压进程还花时间启动和写出结果。以包含这些操作的观测窗口归一化，
-            # 不要除以只覆盖请求的短区间，否则两路发压可能被误算成占用超过两个CPU。
+            # 不要除以只覆盖请求的短区间，避免将初始化和写文件的CPU开销全部计入请求。
             measured = row["scheduler"]
             window = measured["observation_ns"]
             row["load_cores"] = measured["load_cpu_seconds"] * 1e9 / window

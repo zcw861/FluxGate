@@ -37,7 +37,14 @@ class WorkerScaling(unittest.TestCase):
         self.assertEqual(arguments("--gateway-cpus", "4", "--allow-shared").gateway_cpus, [4])
         four = arguments("--load-cpus", "1", "3", "5", "7")
         self.assertEqual((four.gateway_cpus, four.backend_cpus), ([0, 2], [4, 6]))
-        for invalid in (("--load-cpus", "1", "2", "3"), ("--load-cpus", "1", "2", "3", "4", "--concurrency", "6"),
+        self.assertEqual(four.driver_cpus, [1, 3, 5, 7])
+        shared = arguments("--load-cpus", "1", "3", "--load-processes", "4")
+        self.assertEqual(shared.driver_cpus, [1, 3, 1, 3])
+        self.assertEqual((shared.gateway_cpus, shared.backend_cpus), ([0, 2, 4, 5], [6, 7]))
+        self.assertEqual(arguments("--load-processes", "4").driver_cpus, [6, 7, 6, 7])
+        for invalid in (("--load-cpus", "1", "3", "5", "7", "--load-processes", "2"),
+                        ("--load-processes", "4", "--concurrency", "6"),
+                        ("--load-cpus", "1", "2", "3"), ("--load-cpus", "1", "2", "3", "4", "--concurrency", "6"),
                         ("--load-cpus", "4", "5", "6", "7", "--backend-cpus", "3", "4", "--allow-shared"),
                         ("--workers", "4", "4"), ("--workers", "129"), ("--concurrency", "3"),
                         ("--gateway-cpus", "4"), ("--gateway-cpus", "9"), ("--load-cpus", "6", "6")):
