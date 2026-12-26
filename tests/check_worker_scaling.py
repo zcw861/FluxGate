@@ -60,6 +60,23 @@ class WorkerScaling(unittest.TestCase):
             with self.subTest(profile=name, clients=concurrency), self.assertRaises(ValueError):
                 ab_jobs(ports, name, concurrency, [8, 9, 10, 11])
 
+    def test_cpu_and_admission_summary(self):
+        def row(a, b):
+            workers = [dict(admitted=a, kernel_ns=20, user_ns=3), dict(admitted=b, kernel_ns=40, user_ns=1)]
+            return dict(workers=2, placement="free", variant="current", failures=0, p99_ms=2, successful_rps=10,
+                        proxy_cpu_us_per_success=1, load_cores=2, backend_cores=1, scheduler=dict(workers=workers))
+
+        # 每轮先计算差距再取中位数，不能先合并各线程，否则会抵消轮换偏载。
+        rows = [row(60, 40), row(40, 60)]
+        totals, = scaling.summary(rows)
+        self.assertEqual((totals["admission_spread_pct"], totals["kernel_ns"], totals["user_ns"]), (40, 60, 4))
+        self.assertIsNone(totals["migrations"])
+        self.assertIsNone(scaling.admission_spread([]))
+        self.assertIsNone(scaling.admission_spread([dict(admitted=0)]))
+        self.assertIsNone(scaling.admission_spread([{}]))
+        del rows[0]["scheduler"]["workers"][1]["admitted"]
+        self.assertIsNone(scaling.summary(rows)[0]["admission_spread_pct"])
+
     def test_extra_connections_are_not_requests(self):
         row = dict(attempts=12000, failures=0, effective_gateway=dict(workers=2, reuse_port=1),
                    upstream=dict(responses=12000, request_bytes=1056000, response_bytes=2292000),

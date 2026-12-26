@@ -84,6 +84,10 @@ def place_workers(process, layout, count, placement):
 def snapshot(path):
     # stat的第二列是带括号的名称，名称本身可能含空格或右括号。第22列是启动时刻。
     fields = (path / "stat").read_text().rsplit(")", 1)[1].split()
+    # 第14、15列分别是用户态和内核态时钟节拍。计数精度低于schedstat，单独保留。
+    ticks = os.sysconf("SC_CLK_TCK")
+    user_ns = int(fields[11]) * 1_000_000_000 // ticks
+    kernel_ns = int(fields[12]) * 1_000_000_000 // ticks
     status = (path / "status").read_text()
     switches = {key: int(value) for key, value in re.findall(
         r"^(voluntary_ctxt_switches|nonvoluntary_ctxt_switches):\s*(\d+)$", status, re.MULTILINE)}
@@ -97,11 +101,11 @@ def snapshot(path):
         cpu_ns, wait_ns, _ = map(int, (path / "schedstat").read_text().split())
         source = "schedstat"
     except FileNotFoundError:
-        cpu_ns = (int(fields[11]) + int(fields[12])) * 1_000_000_000 // os.sysconf("SC_CLK_TCK")
+        cpu_ns = (int(fields[11]) + int(fields[12])) * 1_000_000_000 // ticks
         wait_ns = None
         source = "stat"
     return dict(tid=int(path.name), start_ticks=int(fields[19]), cpus=sorted(os.sched_getaffinity(int(path.name))),
-                source=source, cpu_ns=cpu_ns, wait_ns=wait_ns,
+                source=source, cpu_ns=cpu_ns, wait_ns=wait_ns, user_ns=user_ns, kernel_ns=kernel_ns,
                 voluntary=switches["voluntary_ctxt_switches"], involuntary=switches["nonvoluntary_ctxt_switches"],
                 migrations=int(migrations[1]) if migrations else None)
 
@@ -112,7 +116,12 @@ def delta(before, after):
     if any(before[key] != after[key] for key in fixed):
         raise ValueError("task identity, affinity or CPU clock changed")
     row = {key: before[key] for key in fixed}
-    for field in ("cpu_ns", "wait_ns", "voluntary", "involuntary", "migrations"):
+    for field in ("cpu_ns", "wait_ns", "voluntary", "involuntary", "migrations", "user_ns", "kernel_ns"):
+        # 旧版原始快照没有分态数据，复算时保留原结构。只有一端缺失就不能对照。
+        if field in ("user_ns", "kernel_ns") and field not in before and field not in after:
+            continue
+        if field not in before or field not in after:
+            raise ValueError(f"missing {field} counter")
         a, b = before[field], after[field]
         if (a is None) != (b is None) or (a is not None and b < a):
             raise ValueError(f"invalid {field} counter")

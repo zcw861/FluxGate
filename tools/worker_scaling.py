@@ -104,6 +104,15 @@ def schedule(counts, placements, variants, rounds, direct):
             yield turn + 1, 0, "direct", "direct"
 
 
+def admission_spread(workers):
+    """每轮先求接管最多和最少线程的差占平均接管数的百分比。未开启采样时不推算。"""
+    if not workers or any("admitted" not in worker for worker in workers):
+        return None
+    counts = [worker["admitted"] for worker in workers]
+    total = sum(counts)
+    return (max(counts) - min(counts)) * len(counts) * 100 / total if total else None
+
+
 def summary(rows):
     groups = {}
     for row in rows:
@@ -119,8 +128,10 @@ def summary(rows):
         for name in ("successful_rps", "p99_ms", "proxy_cpu_us_per_success", "load_cores", "backend_cores"):
             values = [row[name] for row in group]
             item[name] = median(values) if None not in values else None
-        for field in ("cpu_ns", "wait_ns", "voluntary", "involuntary", "migrations"):
-            values = [[w[field] for w in row["scheduler"]["workers"]] for row in group]
+        spread = [admission_spread(row["scheduler"]["workers"]) for row in group]
+        item["admission_spread_pct"] = median(spread) if None not in spread else None
+        for field in ("cpu_ns", "wait_ns", "voluntary", "involuntary", "migrations", "user_ns", "kernel_ns"):
+            values = [[w.get(field) for w in row["scheduler"]["workers"]] for row in group]
             item[field] = median(sum(v) for v in values) if count and all(None not in v for v in values) else None
         results.append(item)
     return results
@@ -184,6 +195,7 @@ def main():
     args.output.mkdir(parents=True)
     layout = worker_stats.topology(args.gateway_cpus)
     environment = dict(parameters=vars(args), kernel=os.uname().release, argv=sys.argv,
+                       clock_ticks=os.sysconf("SC_CLK_TCK"),
                        topology=worker_stats.topology(os.sched_getaffinity(0)),
                        binaries={key: binary_info(path, None) for key, path in versions.items()})
     (args.output / "environment.json").write_text(json.dumps(environment, default=str, indent=2) + "\n")

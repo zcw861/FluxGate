@@ -29,6 +29,13 @@ class WorkerStats(unittest.TestCase):
                      voluntary=4, involuntary=3, migrations=None)
         tick = stats.delta(first, dict(first, cpu_ns=58, wait_ns=10))
         self.assertEqual((tick["cpu_ns"], tick["wait_ns"], tick["migrations"]), (41, 1, None))
+        updated = dict(first, user_ns=30, kernel_ns=90)
+        split = stats.delta(updated, dict(updated, user_ns=40, kernel_ns=160))
+        self.assertEqual((split["user_ns"], split["kernel_ns"]), (10, 70))
+        with self.assertRaises(ValueError):
+            stats.delta(updated, dict(updated, kernel_ns=80))
+        with self.assertRaises(ValueError):
+            stats.delta(first, updated)
         for change in (dict(start_ticks=11), dict(tid=456), dict(cpus=[0]), dict(cpu_ns=9),
                        dict(migrations=0), dict(source="stat")):
             with self.subTest(change=change), self.assertRaises(ValueError):
@@ -48,6 +55,7 @@ class WorkerStats(unittest.TestCase):
                 self.assertEqual(client.recv(1), b"b")
             rows = [stats.delta(start, stats.snapshot(task)) for start, task in zip(before, workers)]
             self.assertEqual([row["cpus"] for row in rows], stats.masks(layout, 2, "spread"))
+            self.assertTrue(all(row["user_ns"] >= 0 and row["kernel_ns"] >= 0 for row in rows))
             self.assertEqual(os.sched_getaffinity(process.pid), allowed)
         self.assertEqual(os.sched_getaffinity(0), allowed)
 
